@@ -18,6 +18,8 @@ import { getGatewayHttpUrl } from '../services/gatewayAuthService'
 
 export interface TranslateStreamOptions {
   isDraft?: boolean
+  /** When true, request is keyed in finalControllers by utterance.id and never cancels sibling deltas. */
+  nonCancellingDelta?: boolean
   operatingMode?: 'translate' | 'conversation'
   sourceLangOverride?: string
 }
@@ -65,9 +67,10 @@ export class GatewayTranslationEngine {
     options?: TranslateStreamOptions
   ): Promise<void> {
     const isDraft = Boolean(options?.isDraft)
+    const nonCancellingDelta = Boolean(options?.nonCancellingDelta)
     const controller = new AbortController()
 
-    if (isDraft) {
+    if (isDraft && !nonCancellingDelta) {
       // Live draft previews only cancel an earlier draft on the SAME channel
       this.cancelDraftPreview(utterance.channelId)
       this.draftControllers.set(utterance.channelId, {
@@ -75,7 +78,7 @@ export class GatewayTranslationEngine {
         controller
       })
     } else {
-      // Committed paragraphs NEVER cancel other committed paragraphs
+      // Committed paragraphs and sentence-deltas NEVER cancel sibling paragraphs/deltas
       const existingSameId = this.finalControllers.get(utterance.id)
       if (existingSameId) {
         existingSameId.abort()
@@ -138,6 +141,8 @@ export class GatewayTranslationEngine {
           speakerLabel: utterance.speakerLabel,
           dialogueHistory: dialogueHistory.slice(-4).map((turn) => ({
             speakerLabel: turn.speakerLabel,
+            sourceLang: turn.sourceLang,
+            targetLang: turn.targetLang,
             sourceText: turn.sourceText,
             translatedText: turn.translatedText
           })),
@@ -169,6 +174,8 @@ export class GatewayTranslationEngine {
       let firstTokenTimestamp = 0
       let timeToFirstToken = 0
       let accumulatedText = ''
+      let resolvedSourceLang = effectiveSourceLang
+      let resolvedTargetLang = targetLang
       let tokenIdx = 0
       const streamTokens: TranslationToken[] = []
 
@@ -196,10 +203,38 @@ export class GatewayTranslationEngine {
           }
 
           if (!dataLine) continue
-          const parsed = JSON.parse(dataLine) as { text?: string; message?: string }
+          const parsed = JSON.parse(dataLine) as {
+            text?: string
+            message?: string
+            detectedSourceLang?: string
+            effectiveTargetLang?: string
+          }
 
           if (eventType === 'error') {
             throw new Error(parsed.message || 'Gateway translation stream error')
+          }
+
+          if (eventType === 'replace' && typeof parsed.text === 'string' && parsed.text.trim()) {
+            accumulatedText = parsed.text
+            const replacementToken: TranslationToken = {
+              id: `${translationId}-replace-${tokenIdx}`,
+              text: parsed.text,
+              index: tokenIdx,
+              timestampMs: Date.now()
+            }
+            streamTokens.length = 0
+            streamTokens.push(replacementToken)
+            tokenIdx++
+            callbacks.onToken(replacementToken, accumulatedText)
+          }
+
+          if (eventType === 'done') {
+            if (typeof parsed.detectedSourceLang === 'string' && parsed.detectedSourceLang.trim()) {
+              resolvedSourceLang = parsed.detectedSourceLang.trim().toLowerCase()
+            }
+            if (typeof parsed.effectiveTargetLang === 'string' && parsed.effectiveTargetLang.trim()) {
+              resolvedTargetLang = parsed.effectiveTargetLang.trim().toLowerCase()
+            }
           }
 
           if (eventType === 'token' && parsed.text) {
@@ -248,6 +283,8 @@ export class GatewayTranslationEngine {
 
       const finalResult: TranslationResult = {
         ...initialResult,
+        sourceLang: resolvedSourceLang,
+        targetLang: resolvedTargetLang,
         translatedText: trimmedFinalText,
         tokens: finalWordTokens,
         isStreaming: false,

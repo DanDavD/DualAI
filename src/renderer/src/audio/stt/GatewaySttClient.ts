@@ -35,22 +35,76 @@ export interface RelayedWord {
 export interface DeepgramSpeakerSegment {
   speakerId?: string
   speakerLabel: string
+  speakerConfidence?: number
   text: string
   tokens: TranscriptToken[]
   averageConfidence: number
   language?: string
 }
 
+const SINGLE_CHAR_OR_DIGIT_WORD_REGEX = /^(?:[\p{L}]|\d+)$/u
+
+/**
+ * Smooths transient 1-2 word Deepgram diarization speaker-ID blips flanked by the same speaker
+ * (e.g. [S0, S1, S0] -> [S0, S0, S0], or low-confidence [S0, S1, S1, S0] -> [S0, S0, S0, S0])
+ * without erasing genuine multi-word speaker interruptions.
+ */
+function smoothDiarizationBlips(words: RelayedWord[]): Array<number | undefined> {
+  const speakers: Array<number | undefined> = words.map((w) =>
+    typeof w.speaker === 'number' && Number.isFinite(w.speaker) ? w.speaker : undefined
+  )
+  const n = speakers.length
+  if (n < 3) return speakers
+
+  // Pass 1: 1-word ABA blip [S0, S1, S0] -> [S0, S0, S0]
+  for (let i = 1; i < n - 1; i++) {
+    const prev = speakers[i - 1]
+    const curr = speakers[i]
+    const next = speakers[i + 1]
+    if (prev !== undefined && next !== undefined && prev === next && curr !== undefined && curr !== prev) {
+      speakers[i] = prev
+    }
+  }
+
+  // Pass 2: 2-word low-confidence ABBA blip [S0, S1, S1, S0] when speaker_confidence < 0.72
+  for (let i = 1; i < n - 2; i++) {
+    const prev = speakers[i - 1]
+    const next = speakers[i + 2]
+    if (
+      prev !== undefined &&
+      next !== undefined &&
+      prev === next &&
+      speakers[i] !== undefined &&
+      speakers[i] === speakers[i + 1] &&
+      speakers[i] !== prev
+    ) {
+      const c1 = words[i].speaker_confidence
+      const c2 = words[i + 1].speaker_confidence
+      const isLowConf =
+        (typeof c1 === 'number' && c1 < 0.72) || (typeof c2 === 'number' && c2 < 0.72)
+      if (isLowConf) {
+        speakers[i] = prev
+        speakers[i + 1] = prev
+      }
+    }
+  }
+
+  return speakers
+}
+
 /**
  * Splits a single Deepgram Results word array into ordered contiguous speaker runs
  * so mid-frame speaker interruptions (e.g. Speaker 0 -> Speaker 1) emit separate
  * utterances and trigger immediate 0ms paragraph separation in ParagraphTurnAccumulator.
+ * Clamps word languages to `allowedLanguages` when provided and excludes isolated single-letter
+ * spelled tokens ("a l a l I n a") from language voting and mid-frame language splits.
  */
 export function splitDeepgramWordsBySpeaker(params: {
   words: RelayedWord[]
   fallbackTranscript: string
   fallbackConfidence: number
   alternativeLanguages?: string[]
+  allowedLanguages?: string[]
   channelId: ChannelId
   utteranceIdPrefix: string
   confidenceThreshold: number
@@ -60,17 +114,33 @@ export function splitDeepgramWordsBySpeaker(params: {
     fallbackTranscript,
     fallbackConfidence,
     alternativeLanguages,
+    allowedLanguages,
     channelId,
     utteranceIdPrefix,
     confidenceThreshold
   } = params
 
+  const allowedSet =
+    Array.isArray(allowedLanguages) && allowedLanguages.length > 0
+      ? new Set(
+          allowedLanguages
+            .map((l) => (l || '').trim().toLowerCase().split(/[-_]/)[0])
+            .filter(Boolean)
+        )
+      : null
+
+  const clampLang = (lang?: string): string | undefined => {
+    if (typeof lang !== 'string' || !lang.trim()) return undefined
+    const base = lang.trim().toLowerCase().split(/[-_]/)[0]
+    if (!base) return undefined
+    if (allowedSet && !allowedSet.has(base)) return undefined
+    return base
+  }
+
   const defaultLabel = channelId === 'channel_a' ? 'Channel A (Mic)' : 'Speaker 1'
   const fallbackAltLang =
-    Array.isArray(alternativeLanguages) &&
-    typeof alternativeLanguages[0] === 'string' &&
-    alternativeLanguages[0].trim()
-      ? alternativeLanguages[0].trim().toLowerCase().split(/[-_]/)[0]
+    Array.isArray(alternativeLanguages)
+      ? alternativeLanguages.map((l) => clampLang(l)).find((l): l is string => Boolean(l))
       : undefined
 
   if (!Array.isArray(words) || words.length === 0) {
@@ -88,6 +158,8 @@ export function splitDeepgramWordsBySpeaker(params: {
     ]
   }
 
+  const smoothedSpeakers = smoothDiarizationBlips(words)
+
   interface MutableRun {
     speakerNum?: number
     language?: string
@@ -96,9 +168,15 @@ export function splitDeepgramWordsBySpeaker(params: {
   }
 
   const SENTENCE_END_WORD_REGEX = /[.!?。？！]["”'»)]*$/
-  const normalizeWordLang = (lang?: string): string | undefined => {
-    if (typeof lang !== 'string' || !lang.trim()) return undefined
-    return lang.trim().toLowerCase().split(/[-_]/)[0] || undefined
+  const isLanguageVotableToken = (rawText: string): boolean => {
+    const bare = rawText.replace(/[^\p{L}\p{N}]/gu, '')
+    if (!bare) return false
+    return !SINGLE_CHAR_OR_DIGIT_WORD_REGEX.test(bare)
+  }
+  const normalizeWordLang = (w: RelayedWord): string | undefined => {
+    const textPiece = (w.punctuated_word || w.word || '').trim()
+    if (!isLanguageVotableToken(textPiece)) return undefined
+    return clampLang(w.language)
   }
   const recordRunLang = (run: MutableRun, lang?: string): void => {
     if (!lang) return
@@ -115,8 +193,8 @@ export function splitDeepgramWordsBySpeaker(params: {
     const w = words[i]
     const textPiece = (w.punctuated_word || w.word || '').trim()
     if (!textPiece) continue
-    const speakerNum = typeof w.speaker === 'number' && Number.isFinite(w.speaker) ? w.speaker : undefined
-    const wordLang = normalizeWordLang(w.language)
+    const speakerNum = smoothedSpeakers[i]
+    const wordLang = normalizeWordLang(w)
     const lastRun = runs[runs.length - 1]
     if (!lastRun) {
       const created: MutableRun = { speakerNum, langCounts: new Map(), words: [w] }
@@ -142,9 +220,9 @@ export function splitDeepgramWordsBySpeaker(params: {
       const prevWord = lastRun.words[lastRun.words.length - 1]
       const prevText = (prevWord?.punctuated_word || prevWord?.word || '').trim()
       const prevEndedSentence = SENTENCE_END_WORD_REGEX.test(prevText)
-      const nextWordLang = i + 1 < words.length ? normalizeWordLang(words[i + 1].language) : undefined
-      // Split on language switch at sentence boundary OR >= 2 consecutive words in new language
-      // (requires >= 2 words of prior dominant language so opening cognates like "No," never false-split)
+      const nextWordLang = i + 1 < words.length ? normalizeWordLang(words[i + 1]) : undefined
+      // Split on language switch at sentence boundary OR >= 2 consecutive real words in new language
+      // (requires >= 2 words of prior dominant language so opening cognates/spellings never false-split)
       if (prevEndedSentence || nextWordLang === wordLang) {
         isMidFrameLanguageSwitch = true
       }
@@ -171,18 +249,26 @@ export function splitDeepgramWordsBySpeaker(params: {
     const speakerLabel = speakerId ? `Speaker ${speakerId}` : defaultLabel
 
     let confSum = 0
+    let speakerConfSum = 0
+    let speakerConfCount = 0
     const langVotes = new Map<string, number>()
     let lastVotedLang: string | undefined
     const tokens: TranscriptToken[] = run.words.map((w, idx) => {
       const conf = typeof w.confidence === 'number' ? w.confidence : 0.88
       const roundedConf = Math.round(conf * 100) / 100
       confSum += roundedConf
-      if (typeof w.language === 'string' && w.language.trim()) {
-        const baseLang = w.language.trim().toLowerCase().split(/[-_]/)[0]
-        if (baseLang) {
-          langVotes.set(baseLang, (langVotes.get(baseLang) || 0) + 1)
-          lastVotedLang = baseLang
-        }
+      const spkConf =
+        typeof w.speaker_confidence === 'number' && Number.isFinite(w.speaker_confidence)
+          ? Math.round(w.speaker_confidence * 100) / 100
+          : undefined
+      if (spkConf !== undefined) {
+        speakerConfSum += spkConf
+        speakerConfCount += 1
+      }
+      const votableLang = normalizeWordLang(w)
+      if (votableLang) {
+        langVotes.set(votableLang, (langVotes.get(votableLang) || 0) + 1)
+        lastVotedLang = votableLang
       }
       return {
         id: `${utteranceIdPrefix}-r${runIdx}-${idx}`,
@@ -192,11 +278,12 @@ export function splitDeepgramWordsBySpeaker(params: {
         startTimeMs: Math.round((w.start || 0) * 1000),
         endTimeMs: Math.round((w.end || 0) * 1000),
         isPunctuated: Boolean(w.punctuated_word),
-        speakerId
+        speakerId,
+        speakerConfidence: spkConf
       }
     })
 
-    // Majority vote over word languages avoids false switches from opening cognates ("No", "Doctor", "OK")
+    // Majority vote over real prose word languages avoids false switches from cognates & spelled letters
     let detectedLang: string | undefined = fallbackAltLang
     if (langVotes.size > 0) {
       let bestCount = -1
@@ -220,6 +307,8 @@ export function splitDeepgramWordsBySpeaker(params: {
     segments.push({
       speakerId,
       speakerLabel,
+      speakerConfidence:
+        speakerConfCount > 0 ? Math.round((speakerConfSum / speakerConfCount) * 100) / 100 : undefined,
       text: joined,
       tokens,
       averageConfidence:
@@ -304,7 +393,7 @@ export class GatewaySttClient {
         operatingMode: this.config.operatingMode || 'conversation',
         domainId: (this.config.domainId as DomainId) || 'general',
         confidenceThreshold: this.config.confidenceThreshold,
-        sameLanguageSettleMs: 2200
+        sameLanguageSettleMs: 4500
       },
       {
         onUnifiedDraft: (snap) => this.callbacks.onUnifiedDraft?.(snap),
@@ -611,11 +700,15 @@ export class GatewaySttClient {
       const isFinal = Boolean(data.is_final || data.speech_final)
       const isSpeechFinal = Boolean(data.speech_final)
       const baseUtteranceId = this.currentUtteranceId || `${this.channelId}-${Date.now()}`
+      const allowedLanguages = [this.config.language, this.config.targetLanguage].filter(
+        (l): l is string => Boolean(l && l.trim())
+      )
       const speakerSegments = splitDeepgramWordsBySpeaker({
         words: alternative.words || [],
         fallbackTranscript: alternative.transcript,
         fallbackConfidence: alternative.confidence,
         alternativeLanguages: alternative.languages,
+        allowedLanguages,
         channelId: this.channelId,
         utteranceIdPrefix: baseUtteranceId,
         confidenceThreshold: this.config.confidenceThreshold
@@ -652,6 +745,7 @@ export class GatewaySttClient {
           channelId: this.channelId,
           speakerId: seg.speakerId,
           speakerLabel: seg.speakerLabel,
+          speakerConfidence: seg.speakerConfidence,
           language: resolvedLanguage,
           text: seg.text,
           tokens: seg.tokens,

@@ -2,11 +2,11 @@
  * DUALAI - Compact Floating Mini View Overlay (Apple Liquid Glass)
  * Frameless, translucent, alwaysOnTop Electron overlay engineered for pure reading clarity
  * above full-screen Zoom, Microsoft Teams, and Google Meet sessions at any window size.
- * Features an auto-hiding floating glass pill and a compact right-anchored settings submenu
- * with live Text Color picker, Opacity, Text Size, Visible Lines, Spacing, Font & Click-Through.
+ * Retains full session translation history (up to 1,000 turns) with fullscreen-parity upward
+ * scrolling, automatic scroll-up pause, a floating "Jump to latest" pill, and live hydration.
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react'
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import {
   GripHorizontal,
   X,
@@ -14,7 +14,8 @@ import {
   Unlock,
   Settings,
   PictureInPicture2,
-  Trash2
+  Trash2,
+  ArrowDownCircle
 } from 'lucide-react'
 import {
   HudSettings,
@@ -32,10 +33,13 @@ import {
   resolveLineSpacingMetrics,
   sanitizeWorkspaceDisplaySettings
 } from '../../utils/typographyPreferences'
+import { highlightCriticalEntities } from '../../utils/entityHighlighter'
 import { AppleSwitch } from '../UI/AppleSwitch'
 import { formatPlatformShortcut, isWindows } from '../../utils/platform'
 
 const STORAGE_KEY_HUD = 'dualai_hud_settings'
+const MAX_HUD_HISTORY_LINES = 1000
+const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 36
 
 const SHORT_FONT_LABELS: Record<string, string> = {
   system_sans: 'SF Pro',
@@ -79,10 +83,32 @@ interface HudLine {
   speakerLabel: string
   sourceText: string
   translatedText: string
+  sourceLang?: string
+  targetLang?: string
   originalColor?: string
   translationColor?: string
   isInterim: boolean
   timestampMs: number
+}
+
+function payloadToHudLine(payload: TranscriptPayload, prevItem?: HudLine): HudLine | null {
+  const id = payload.id || `${payload.speakerId}-${payload.timestampMs}`
+  const cleanSource = (payload.sourceText || '').trim()
+  const cleanTranslated = (payload.translatedText || '').trim()
+  if (!cleanSource && !cleanTranslated) return null
+
+  return {
+    id,
+    speakerLabel: payload.speakerLabel || prevItem?.speakerLabel || 'Speaker 1',
+    sourceText: cleanSource || prevItem?.sourceText || '',
+    translatedText: cleanTranslated || prevItem?.translatedText || '',
+    sourceLang: payload.sourceLang || prevItem?.sourceLang,
+    targetLang: payload.targetLang || prevItem?.targetLang,
+    originalColor: payload.originalColor || prevItem?.originalColor,
+    translationColor: payload.translationColor || prevItem?.translationColor,
+    isInterim: payload.isInterim,
+    timestampMs: payload.timestampMs || prevItem?.timestampMs || Date.now()
+  }
 }
 
 export const TeleprompterHud: React.FC = () => {
@@ -90,18 +116,69 @@ export const TeleprompterHud: React.FC = () => {
   const [showControls, setShowControls] = useState<boolean>(false)
   const [isHovered, setIsHovered] = useState<boolean>(false)
   const [lines, setLines] = useState<HudLine[]>([])
+  const [isAutoScrollActive, setIsAutoScrollActive] = useState<boolean>(true)
+  const [unreadCount, setUnreadCount] = useState<number>(0)
+
   const scrollRef = useRef<HTMLDivElement>(null)
+  const feedContentRef = useRef<HTMLDivElement>(null)
   const submenuRef = useRef<HTMLDivElement>(null)
   const settingsBtnRef = useRef<HTMLButtonElement>(null)
+  const settingsRef = useRef<HudSettings>(settings)
+  const isAutoScrollActiveRef = useRef<boolean>(true)
+  const programmaticScrollUntilRef = useRef<number>(0)
+  const lastScrollTopRef = useRef<number>(0)
+  const knownLineOrderRef = useRef<string[]>([])
+  const knownLineIdsRef = useRef<Set<string>>(new Set())
+
+  settingsRef.current = settings
+
+  const setAutoScrollState = useCallback((active: boolean) => {
+    isAutoScrollActiveRef.current = active
+    setIsAutoScrollActive((prev) => (prev === active ? prev : active))
+  }, [])
+
+  const restoreClickThroughIfNeeded = useCallback(() => {
+    if (settingsRef.current.isClickThrough) {
+      void window.electronAPI?.setHudClickThrough?.(true)
+    }
+  }, [])
+
+  const pinToBottom = useCallback((smooth: boolean = false) => {
+    const el = scrollRef.current
+    if (!el) return
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight)
+    if (!smooth && Math.abs(el.scrollTop - targetTop) < 1) {
+      return
+    }
+    programmaticScrollUntilRef.current = performance.now() + (smooth ? 550 : 140)
+    if (smooth) {
+      el.scrollTo({ top: targetTop, behavior: 'smooth' })
+    } else {
+      el.scrollTop = targetTop
+      lastScrollTopRef.current = el.scrollTop
+    }
+  }, [])
+
+  const scrollToLatest = useCallback(() => {
+    setAutoScrollState(true)
+    setUnreadCount(0)
+    pinToBottom(true)
+    // Button unmounts immediately on click; restore pass-through if click-through is enabled
+    restoreClickThroughIfNeeded()
+  }, [pinToBottom, restoreClickThroughIfNeeded, setAutoScrollState])
 
   useEffect(() => {
     document.documentElement.style.backgroundColor = 'transparent'
     document.body.style.backgroundColor = 'transparent'
   }, [])
 
-  // Close compact settings submenu on outside click or Escape
+  // Close compact settings submenu on outside click or Escape (restoring click-through cleanly)
   useEffect(() => {
     if (!showControls) return
+    const closePopover = (): void => {
+      setShowControls(false)
+      restoreClickThroughIfNeeded()
+    }
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node
       if (
@@ -110,11 +187,11 @@ export const TeleprompterHud: React.FC = () => {
         settingsBtnRef.current &&
         !settingsBtnRef.current.contains(target)
       ) {
-        setShowControls(false)
+        closePopover()
       }
     }
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowControls(false)
+      if (e.key === 'Escape') closePopover()
     }
     document.addEventListener('mousedown', handleOutside)
     document.addEventListener('keydown', handleEsc)
@@ -122,7 +199,7 @@ export const TeleprompterHud: React.FC = () => {
       document.removeEventListener('mousedown', handleOutside)
       document.removeEventListener('keydown', handleEsc)
     }
-  }, [showControls])
+  }, [showControls, restoreClickThroughIfNeeded])
 
   const updateSettings = useCallback((partial: Partial<HudSettings>) => {
     setSettings((prev) => {
@@ -149,35 +226,79 @@ export const TeleprompterHud: React.FC = () => {
   useEffect(() => {
     const cleanups: Array<() => void> = []
 
+    const resetLocalHistory = (): void => {
+      knownLineOrderRef.current = []
+      knownLineIdsRef.current.clear()
+      setLines([])
+      setUnreadCount(0)
+      setAutoScrollState(true)
+    }
+
+    if (window.electronAPI?.onHudHistorySync) {
+      cleanups.push(
+        window.electronAPI.onHudHistorySync((items: TranscriptPayload[]) => {
+          const hydrated: HudLine[] = []
+          const nextIds = new Set<string>()
+          const nextOrder: string[] = []
+          for (const item of items.slice(-MAX_HUD_HISTORY_LINES)) {
+            const line = payloadToHudLine(item)
+            if (line && !nextIds.has(line.id)) {
+              nextIds.add(line.id)
+              nextOrder.push(line.id)
+              hydrated.push(line)
+            }
+          }
+          knownLineIdsRef.current = nextIds
+          knownLineOrderRef.current = nextOrder
+          setLines(hydrated)
+          setUnreadCount(0)
+          setAutoScrollState(true)
+          requestAnimationFrame(() => {
+            pinToBottom(false)
+          })
+        })
+      )
+    }
+
     if (window.electronAPI?.onHudTranscript) {
       cleanups.push(
         window.electronAPI.onHudTranscript((payload: TranscriptPayload) => {
-          const id = payload.id || `${payload.speakerId}-${payload.timestampMs}`
-          const cleanSource = (payload.sourceText || '').trim()
-          const cleanTranslated = (payload.translatedText || '').trim()
-          if (!cleanSource && !cleanTranslated) return
+          const validated = payloadToHudLine(payload)
+          if (!validated) return
+
+          const id = validated.id
+          const isBrandNewTurn = !knownLineIdsRef.current.has(id)
+          if (isBrandNewTurn) {
+            knownLineIdsRef.current.add(id)
+            knownLineOrderRef.current.push(id)
+            while (knownLineOrderRef.current.length > MAX_HUD_HISTORY_LINES) {
+              const evicted = knownLineOrderRef.current.shift()
+              if (evicted) knownLineIdsRef.current.delete(evicted)
+            }
+          }
 
           setLines((prev) => {
             const existingIdx = prev.findIndex((item) => item.id === id)
             const prevItem = existingIdx !== -1 ? prev[existingIdx] : undefined
-            const nextLine: HudLine = {
-              id,
-              speakerLabel: payload.speakerLabel || prevItem?.speakerLabel || 'Speaker 1',
-              sourceText: cleanSource || prevItem?.sourceText || '',
-              translatedText: cleanTranslated || prevItem?.translatedText || '',
-              originalColor: payload.originalColor || prevItem?.originalColor,
-              translationColor: payload.translationColor || prevItem?.translationColor,
-              isInterim: payload.isInterim,
-              timestampMs: payload.timestampMs || prevItem?.timestampMs || Date.now()
-            }
+            const nextLine = payloadToHudLine(payload, prevItem)
+            if (!nextLine) return prev
 
             if (existingIdx !== -1) {
               const copy = [...prev]
               copy[existingIdx] = nextLine
               return copy
             }
-            return [...prev.slice(-39), nextLine]
+
+            const trimmed =
+              prev.length >= MAX_HUD_HISTORY_LINES
+                ? prev.slice(-(MAX_HUD_HISTORY_LINES - 1))
+                : prev
+            return [...trimmed, nextLine]
           })
+
+          if (isBrandNewTurn && !isAutoScrollActiveRef.current) {
+            setUnreadCount((count) => count + 1)
+          }
         })
       )
     }
@@ -185,24 +306,31 @@ export const TeleprompterHud: React.FC = () => {
     if (window.electronAPI?.onHudConfigUpdate) {
       cleanups.push(
         window.electronAPI.onHudConfigUpdate((remoteConfig: HudSettings) => {
-          setSettings((prevSettings) => {
-            const prevA = (prevSettings.languageAColor || '#ffffff').toLowerCase()
-            const prevB = (prevSettings.languageBColor || prevSettings.textColor || '#ffaa00').toLowerCase()
-            const nextA = remoteConfig.languageAColor || prevSettings.languageAColor || '#ffffff'
-            const nextB = remoteConfig.languageBColor || remoteConfig.textColor || prevSettings.languageBColor || '#ffaa00'
-            if (prevA !== nextA.toLowerCase() || prevB !== nextB.toLowerCase()) {
-              setLines((prevLines) =>
-                prevLines.map((line) => ({
-                  ...line,
-                  originalColor:
-                    line.originalColor?.toLowerCase() === prevB ? nextB : nextA,
-                  translationColor:
-                    line.translationColor?.toLowerCase() === prevA ? nextA : nextB
-                }))
-              )
-            }
-            return remoteConfig
-          })
+          const prevSettings = settingsRef.current
+          const prevA = (prevSettings.languageAColor || '#ffffff').toLowerCase()
+          const prevB = (
+            prevSettings.languageBColor ||
+            prevSettings.textColor ||
+            '#ffaa00'
+          ).toLowerCase()
+          const nextA = remoteConfig.languageAColor || prevSettings.languageAColor || '#ffffff'
+          const nextB =
+            remoteConfig.languageBColor ||
+            remoteConfig.textColor ||
+            prevSettings.languageBColor ||
+            '#ffaa00'
+
+          setSettings(remoteConfig)
+          if (prevA !== nextA.toLowerCase() || prevB !== nextB.toLowerCase()) {
+            setLines((prevLines) =>
+              prevLines.map((line) => ({
+                ...line,
+                originalColor: line.originalColor?.toLowerCase() === prevB ? nextB : nextA,
+                translationColor: line.translationColor?.toLowerCase() === prevA ? nextA : nextB
+              }))
+            )
+          }
+
           try {
             localStorage.setItem(STORAGE_KEY_HUD, JSON.stringify(remoteConfig))
           } catch {
@@ -212,40 +340,102 @@ export const TeleprompterHud: React.FC = () => {
       )
     }
 
-    if (window.electronAPI?.onShortcutClearBuffer) {
-      cleanups.push(
-        window.electronAPI.onShortcutClearBuffer(() => {
-          setLines([])
-        })
-      )
+    if (window.electronAPI?.onHudClearTranscripts) {
+      cleanups.push(window.electronAPI.onHudClearTranscripts(resetLocalHistory))
     }
+
+    if (window.electronAPI?.onShortcutClearBuffer) {
+      cleanups.push(window.electronAPI.onShortcutClearBuffer(resetLocalHistory))
+    }
+
+    // Request immediate full history + typography snapshot from main window after listeners mount
+    window.electronAPI?.requestHudSync?.()
 
     return () => {
       cleanups.forEach((fn) => fn())
     }
-  }, [])
+  }, [pinToBottom, setAutoScrollState])
 
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+  // Keep live bottom pinned whenever lines stream or typography changes — ONLY while auto-scroll is active
+  useLayoutEffect(() => {
+    if (isAutoScrollActiveRef.current) {
+      pinToBottom(false)
     }
-  }, [lines, settings.lineLimit, settings.fontSizePx])
+  }, [lines, settings.fontSizePx, settings.lineSpacing, pinToBottom])
+
+  const hasLines = lines.length > 0
+
+  // Dual ResizeObserver on scroll container + feed content keeps bottom pinned on wraps & window resize.
+  // Depends on `hasLines` so `feedContentRef` attaches cleanly when lines transition 0 -> 1+ (or after Clear).
+  useEffect(() => {
+    const scrollEl = scrollRef.current
+    const contentEl = feedContentRef.current
+    if (!scrollEl || typeof ResizeObserver === 'undefined') return
+
+    const observer = new ResizeObserver(() => {
+      if (isAutoScrollActiveRef.current) {
+        pinToBottom(false)
+      }
+    })
+    observer.observe(scrollEl)
+    if (contentEl) {
+      observer.observe(contentEl)
+    }
+    return () => observer.disconnect()
+  }, [pinToBottom, hasLines])
+
+  const handleWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      const el = scrollRef.current
+      if (!el) return
+      // Scrolling UP yields auto-scroll immediately so user can read history while live speech streams
+      if (e.deltaY < 0 && el.scrollHeight > el.clientHeight + 8) {
+        programmaticScrollUntilRef.current = 0
+        if (isAutoScrollActiveRef.current) {
+          setAutoScrollState(false)
+        }
+      }
+    },
+    [setAutoScrollState]
+  )
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+
+    const currentTop = el.scrollTop
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight
+    const isNearBottom = distanceFromBottom <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX
+    const isProgrammatic = performance.now() < programmaticScrollUntilRef.current
+
+    if (isNearBottom) {
+      if (!isAutoScrollActiveRef.current) {
+        setAutoScrollState(true)
+      }
+      setUnreadCount((prev) => (prev === 0 ? prev : 0))
+    } else if (!isProgrammatic && currentTop < lastScrollTopRef.current - 3) {
+      if (isAutoScrollActiveRef.current) {
+        setAutoScrollState(false)
+      }
+    }
+
+    lastScrollTopRef.current = currentTop
+  }, [setAutoScrollState])
 
   const handleControlStripEnter = () => {
     setIsHovered(true)
-    if (settings.isClickThrough) {
+    if (settingsRef.current.isClickThrough) {
       void window.electronAPI?.setHudClickThrough?.(false)
     }
   }
 
   const handleControlStripLeave = () => {
     setIsHovered(false)
-    if (settings.isClickThrough) {
+    if (settingsRef.current.isClickThrough) {
       void window.electronAPI?.setHudClickThrough?.(true)
     }
   }
 
-  const visibleLines = lines.slice(-settings.lineLimit)
   const zincBackground = `rgba(9, 9, 11, ${settings.opacity})`
   const borderAlpha = Math.max(0.12, settings.opacity * 0.24)
   const fontMetrics = resolveFontFamilyCss(settings.fontFamily || 'inter')
@@ -256,7 +446,8 @@ export const TeleprompterHud: React.FC = () => {
   const defaultOriginalColor = settings.languageAColor || '#ffffff'
   const defaultTranslationColor = settings.languageBColor || settings.textColor || '#ffaa00'
   const activeTextColor = defaultTranslationColor
-  const showChrome = isHovered || showControls || visibleLines.length === 0
+  const showChrome = isHovered || showControls || lines.length === 0 || !isAutoScrollActive
+  const recentFocusStartIdx = Math.max(0, lines.length - settings.lineLimit)
 
   return (
     <div
@@ -278,17 +469,19 @@ export const TeleprompterHud: React.FC = () => {
             : 'none'
       }}
     >
-      {/* Floating Minimalist Auto-Hiding Top Capsules */}
+      {/* Floating Minimalist Auto-Hiding Top Capsules (outer bar is pointer-events-none so middle gap never blocks scroll) */}
       <div
-        onMouseEnter={handleControlStripEnter}
-        onMouseLeave={handleControlStripLeave}
-        className={`absolute top-2.5 left-3 right-3 z-30 flex items-center justify-between gap-2 transition-opacity duration-200 ${
-          showChrome ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        className={`pointer-events-none absolute top-2.5 left-3 right-3 z-30 flex items-center justify-between gap-2 transition-opacity duration-200 ${
+          showChrome ? 'opacity-100' : 'opacity-0'
         }`}
       >
         {/* Left Drag Pill (Apply WebkitAppRegion drag strictly to the pill so Windows hover events fire cleanly) */}
         <div
-          className="glass-capsule flex h-7 items-center space-x-1.5 rounded-full px-2.5 text-[11px] text-white/80"
+          onMouseEnter={handleControlStripEnter}
+          onMouseLeave={handleControlStripLeave}
+          className={`glass-capsule flex h-7 items-center space-x-1.5 rounded-full px-2.5 text-[11px] text-white/80 ${
+            showChrome ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
           style={{
             // @ts-expect-error Electron WebKit draggable window region
             WebkitAppRegion: 'drag'
@@ -298,6 +491,14 @@ export const TeleprompterHud: React.FC = () => {
           <span className="font-semibold tracking-tight text-white/90 whitespace-nowrap">
             DualAI
           </span>
+          {lines.length > 0 && (
+            <span
+              className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[9px] tabular-nums text-white/60"
+              title={`${lines.length} transcript turns in Mini View history`}
+            >
+              {lines.length}
+            </span>
+          )}
           {settings.isClickThrough && (
             <span
               className="h-1.5 w-1.5 rounded-full bg-accent-steel shrink-0"
@@ -308,7 +509,11 @@ export const TeleprompterHud: React.FC = () => {
 
         {/* Right Floating Action Capsule */}
         <div
-          className="glass-capsule flex h-7 items-center space-x-0.5 rounded-full p-0.5"
+          onMouseEnter={handleControlStripEnter}
+          onMouseLeave={handleControlStripLeave}
+          className={`glass-capsule flex h-7 items-center space-x-0.5 rounded-full p-0.5 ${
+            showChrome ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
           style={{
             // @ts-expect-error Disable drag on interactive controls
             WebkitAppRegion: 'no-drag'
@@ -326,7 +531,7 @@ export const TeleprompterHud: React.FC = () => {
                 : 'Click-through OFF (interactive)'
             }
             aria-label="Toggle Click-Through Mode"
-            className={`glass-control-hover flex h-6 items-center space-x-1 rounded-full px-2 text-[10px] font-medium focus:outline-none ${
+            className={`glass-control-hover flex h-6 items-center space-x-1 rounded-full px-2 text-[10px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
               settings.isClickThrough
                 ? 'bg-accent-steel/22 text-accent-steel border border-accent-steel/45'
                 : 'text-white/70 hover:text-white'
@@ -346,11 +551,15 @@ export const TeleprompterHud: React.FC = () => {
             type="button"
             onClick={(e) => {
               e.currentTarget.blur()
+              knownLineOrderRef.current = []
+              knownLineIdsRef.current.clear()
               setLines([])
+              setUnreadCount(0)
+              setAutoScrollState(true)
             }}
             title="Clear Mini View text"
             aria-label="Clear Mini View text"
-            className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/65 hover:bg-white/[0.14] hover:text-white"
+            className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/65 hover:bg-white/[0.14] hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
           </button>
@@ -362,7 +571,7 @@ export const TeleprompterHud: React.FC = () => {
             title="Mini View Settings"
             aria-label="Mini View Settings"
             aria-expanded={showControls}
-            className={`glass-control-hover flex h-6 w-6 items-center justify-center rounded-full ${
+            className={`glass-control-hover flex h-6 w-6 items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
               showControls ? 'bg-white/[0.18] text-white' : 'text-white/70 hover:text-white'
             }`}
           >
@@ -374,7 +583,7 @@ export const TeleprompterHud: React.FC = () => {
             onClick={() => void window.electronAPI?.closeHud?.()}
             title={`Close Mini View (${formatPlatformShortcut('CommandOrControl+Shift+H')})`}
             aria-label="Close Mini View"
-            className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/60 hover:bg-accent-crimson/25 hover:text-accent-crimson"
+            className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/60 hover:bg-accent-crimson/25 hover:text-accent-crimson focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
           >
             <X className="h-3.5 w-3.5" strokeWidth={1.85} />
           </button>
@@ -420,6 +629,7 @@ export const TeleprompterHud: React.FC = () => {
                     onClick={() => updateSettings({ textColor: preset.hex })}
                     title={preset.label}
                     aria-label={`Text color ${preset.label}`}
+                    aria-pressed={selected}
                     className={`h-4 w-4 rounded-full transition-transform duration-150 hover:scale-110 ${
                       selected
                         ? 'ring-2 ring-white ring-offset-1 ring-offset-[#16161b]'
@@ -448,6 +658,7 @@ export const TeleprompterHud: React.FC = () => {
                 step="0.05"
                 value={settings.opacity}
                 onChange={(e) => updateSettings({ opacity: parseFloat(e.target.value) })}
+                aria-label="Mini View background opacity"
                 className="apple-slider w-full"
               />
             </div>
@@ -464,21 +675,24 @@ export const TeleprompterHud: React.FC = () => {
                 step="1"
                 value={settings.fontSizePx}
                 onChange={(e) => updateSettings({ fontSizePx: parseInt(e.target.value, 10) })}
+                aria-label="Mini View font size"
                 className="apple-slider w-full"
               />
             </div>
           </div>
 
-          {/* 3. Compact Lines & Spacing Pills */}
+          {/* 3. Compact Focus Lines & Spacing Pills */}
           <div className="glass-grouped-card rounded-xl px-2.5 py-2 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] text-white/60">Lines</span>
+              <span className="text-[10px] text-white/60">Focus Lines</span>
               <div className="flex items-center space-x-0.5 rounded-full bg-white/[0.07] p-0.5">
                 {([2, 4, 6] as const).map((limit) => (
                   <button
                     key={limit}
                     type="button"
                     onClick={() => updateSettings({ lineLimit: limit })}
+                    aria-label={`Highlight latest ${limit} lines`}
+                    aria-pressed={settings.lineLimit === limit}
                     className={`h-5 w-6 rounded-full text-[10px] font-medium transition ${
                       settings.lineLimit === limit
                         ? 'bg-white text-zinc-950 font-semibold'
@@ -499,6 +713,8 @@ export const TeleprompterHud: React.FC = () => {
                     key={key}
                     type="button"
                     onClick={() => updateSettings({ lineSpacing: key })}
+                    aria-label={`Line spacing ${key}`}
+                    aria-pressed={(settings.lineSpacing || 'standard') === key}
                     className={`h-5 rounded-full px-2 text-[10px] font-medium transition ${
                       (settings.lineSpacing || 'standard') === key
                         ? 'bg-white/[0.2] text-white'
@@ -521,6 +737,8 @@ export const TeleprompterHud: React.FC = () => {
                   key={opt.id}
                   type="button"
                   onClick={() => updateSettings({ fontFamily: opt.id })}
+                  aria-label={`Font ${opt.label}`}
+                  aria-pressed={active}
                   style={{ fontFamily: opt.cssStack }}
                   className={`glass-control-hover rounded-lg border py-1 text-center text-[10px] font-medium ${
                     active
@@ -564,100 +782,165 @@ export const TeleprompterHud: React.FC = () => {
         </div>
       )}
 
-      {/* 100% Pure Compact Stacked Live Reading Canvas (Original above, Translation below) */}
+      {/* Full-History Scrollable Compact Stacked Reading Canvas (Original above, Translation below) */}
       <div
         ref={scrollRef}
-        className={`flex-1 overflow-y-auto px-4 sm:px-6 pb-4 space-y-2.5 transition-all duration-200 ${
-          showChrome ? 'pt-11' : 'pt-4'
-        }`}
+        role="log"
+        aria-label="Mini View translation history"
+        aria-live="polite"
+        onWheel={handleWheel}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto [overflow-anchor:none] px-4 sm:px-6 pt-11 pb-5"
         style={{
+          // @ts-expect-error Keep scroll canvas interactive for wheel, trackpad, and scrollbar dragging
+          WebkitAppRegion: 'no-drag',
           fontFamily: fontMetrics.fontFamily,
           letterSpacing: fontMetrics.letterSpacing,
           fontSize: `${settings.fontSizePx}px`,
           lineHeight: lineMetrics.lineHeight
         }}
       >
-        {visibleLines.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center text-center px-3">
-            <div className="glass-capsule-subtle mb-2 flex h-8 w-8 items-center justify-center rounded-2xl">
-              <PictureInPicture2 className="h-4 w-4 text-accent-steel" strokeWidth={1.75} />
-            </div>
-            <p
-              className="font-medium tracking-tight"
-              style={{
-                color: defaultOriginalColor,
-                fontSize: `${Math.min(22, Math.max(13, settings.fontSizePx))}px`
-              }}
-            >
-              Mini View ready
-            </p>
-            <p className="mt-1 text-xs text-white/45 max-w-[280px] leading-snug">
-              Original speech appears above and translation right below, synced with your workspace style.
-            </p>
-          </div>
-        ) : (
-          visibleLines.map((line, index) => {
-            const isNewest = index === visibleLines.length - 1
-            const formattedTime = new Date(line.timestampMs).toLocaleTimeString([], {
-              hour12: false,
-              hour: '2-digit',
-              minute: '2-digit'
-            })
-            const rowOriginalColor = line.originalColor || defaultOriginalColor
-            const rowTranslationColor = line.translationColor || defaultTranslationColor
-            return (
-              <div
-                key={line.id}
-                className="animate-utterance border-b border-white/[0.06] pb-2 last:border-b-0 space-y-0.5 transition-opacity duration-200"
+        {lines.length === 0 ? (
+          <div className="flex min-h-full flex-col items-center justify-center text-center px-3 py-2">
+            <div className="my-auto flex flex-col items-center">
+              <div className="glass-capsule-subtle mb-2 flex h-8 w-8 items-center justify-center rounded-2xl">
+                <PictureInPicture2 className="h-4 w-4 text-accent-steel" strokeWidth={1.75} />
+              </div>
+              <p
+                className="font-medium tracking-tight"
                 style={{
-                  opacity: isHighContrast ? (isNewest ? 1 : 0.88) : isNewest ? 1 : 0.78
+                  color: defaultOriginalColor,
+                  fontSize: `${Math.min(22, Math.max(13, settings.fontSizePx))}px`
                 }}
               >
-                {line.sourceText && (
-                  <div
-                    className={isHighContrast ? 'font-medium tracking-tight' : 'font-normal tracking-tight'}
-                    style={{
-                      color: rowOriginalColor,
-                      textShadow: '0 1px 4px rgba(0, 0, 0, 0.78)'
-                    }}
-                  >
-                    {showSpeakers && (
-                      <span className="mr-2 rounded-full bg-white/[0.1] border border-white/[0.12] px-2 py-0.5 align-middle text-[10px] font-medium text-accent-steel">
-                        {line.speakerLabel}
-                      </span>
-                    )}
-                    {showTimes && (
-                      <span className="mr-2 align-middle font-mono text-[10px] tabular-nums text-white/45">
-                        {formattedTime}
-                      </span>
-                    )}
-                    <span>{line.sourceText}</span>
-                    {line.isInterim && !line.translatedText && (
-                      <span className="ml-1.5 inline-block h-[0.75em] w-1.5 rounded-full align-middle bg-accent-steel animate-pulse" />
-                    )}
-                  </div>
-                )}
+                Mini View ready
+              </p>
+              <p className="mt-1 text-xs text-white/45 max-w-[280px] leading-snug">
+                Original speech appears above and translation right below. Scroll up anytime to review full session history.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div ref={feedContentRef} className="space-y-2.5">
+            {lines.map((line, index) => {
+              const isNewest = index === lines.length - 1
+              const isInFocusWindow = index >= recentFocusStartIdx
+              const formattedTime = new Date(line.timestampMs).toLocaleTimeString([], {
+                hour12: false,
+                hour: '2-digit',
+                minute: '2-digit'
+              })
+              const rowOriginalColor = line.originalColor || defaultOriginalColor
+              const rowTranslationColor = line.translationColor || defaultTranslationColor
 
-                {line.translatedText ? (
+              // When user scrolls up to inspect history, render ALL rows at full crisp readability.
+              // When pinned to live bottom, subtly emphasize the newest `lineLimit` focus turns.
+              const rowOpacity = !isAutoScrollActive
+                ? 0.96
+                : isHighContrast
+                  ? isNewest
+                    ? 1
+                    : isInFocusWindow
+                      ? 0.92
+                      : 0.78
+                  : isNewest
+                    ? 1
+                    : isInFocusWindow
+                      ? 0.86
+                      : 0.68
+
+              return (
+                <div
+                  key={line.id}
+                  className="animate-utterance border-b border-white/[0.06] pb-2 last:border-b-0 [content-visibility:auto] [contain-intrinsic-size:auto_72px]"
+                >
+                  {/* Separate inner opacity wrapper so `.animate-utterance` forwards fill never overrides Focus Lines dimming */}
                   <div
-                    className={isHighContrast ? 'font-semibold tracking-tight' : 'font-medium tracking-tight'}
-                    style={{
-                      color: rowTranslationColor,
-                      textShadow: '0 1px 4px rgba(0, 0, 0, 0.78)'
-                    }}
+                    className="space-y-0.5 transition-opacity duration-200"
+                    style={{ opacity: rowOpacity }}
                   >
-                    {line.translatedText}
+                    {line.sourceText && (
+                      <div
+                        className={
+                          isHighContrast
+                            ? 'font-medium tracking-tight'
+                            : 'font-normal tracking-tight'
+                        }
+                        style={{
+                          color: rowOriginalColor,
+                          textShadow: '0 1px 4px rgba(0, 0, 0, 0.78)'
+                        }}
+                      >
+                        {showSpeakers && (
+                          <span className="mr-2 rounded-full bg-white/[0.1] border border-white/[0.12] px-2 py-0.5 align-middle text-[10px] font-medium text-accent-steel">
+                            {line.speakerLabel}
+                          </span>
+                        )}
+                        {showTimes && (
+                          <span className="mr-2 align-middle font-mono text-[10px] tabular-nums text-white/45">
+                            {formattedTime}
+                          </span>
+                        )}
+                        <span>{highlightCriticalEntities(line.sourceText)}</span>
+                        {line.isInterim && !line.translatedText && (
+                          <span className="ml-1.5 inline-block h-[0.75em] w-1.5 rounded-full align-middle bg-accent-steel animate-pulse" />
+                        )}
+                      </div>
+                    )}
+
+                    {line.translatedText ? (
+                      <div
+                        className={
+                          isHighContrast
+                            ? 'font-semibold tracking-tight'
+                            : 'font-medium tracking-tight'
+                        }
+                        style={{
+                          color: rowTranslationColor,
+                          textShadow: '0 1px 4px rgba(0, 0, 0, 0.78)'
+                        }}
+                      >
+                        {highlightCriticalEntities(line.translatedText)}
+                      </div>
+                    ) : line.isInterim ? (
+                      <div className="text-[0.82em] italic text-white/35">Translating...</div>
+                    ) : (
+                      <div className="text-[0.82em] italic text-white/30">
+                        Translation unavailable
+                      </div>
+                    )}
                   </div>
-                ) : line.isInterim ? (
-                  <div className="text-[0.82em] italic text-white/35">Translating...</div>
-                ) : (
-                  <div className="text-[0.82em] italic text-white/30">Translation unavailable</div>
-                )}
-              </div>
-            )
-          })
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
+
+      {/* Floating Liquid Glass "Jump to latest" Pill when browsing Mini View history */}
+      {!isAutoScrollActive && lines.length > 0 && (
+        <div
+          className="animate-glass-pop-up absolute bottom-3 left-1/2 -translate-x-1/2 z-30"
+          style={{
+            // @ts-expect-error Interactive floating pill
+            WebkitAppRegion: 'no-drag'
+          }}
+        >
+          <button
+            type="button"
+            onClick={scrollToLatest}
+            onMouseEnter={handleControlStripEnter}
+            onMouseLeave={handleControlStripLeave}
+            aria-label="Jump to latest translation"
+            className="glass-capsule glass-control-hover flex items-center space-x-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium text-white shadow-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
+          >
+            <ArrowDownCircle className="h-3.5 w-3.5 text-accent-steel shrink-0" />
+            <span className="whitespace-nowrap">
+              Jump to latest{unreadCount > 0 ? ` (${unreadCount} new)` : ''}
+            </span>
+          </button>
+        </div>
+      )}
     </div>
   )
 }

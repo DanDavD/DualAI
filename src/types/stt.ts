@@ -24,6 +24,7 @@ export interface TranscriptToken {
   endTimeMs: number
   isPunctuated?: boolean
   speakerId?: string
+  speakerConfidence?: number
 }
 
 export interface TranscriptUtterance {
@@ -31,8 +32,12 @@ export interface TranscriptUtterance {
   channelId: ChannelId
   speakerId?: string
   speakerLabel: string
+  speakerConfidence?: number
   language: string
   text: string
+  finalizedSegments?: string[]
+  finalizedText?: string
+  interimText?: string
   tokens: TranscriptToken[]
   isFinal: boolean
   speechFinal?: boolean

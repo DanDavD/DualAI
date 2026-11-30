@@ -65,6 +65,15 @@ const electronBridgeApi: ElectronBridgeApi = {
   sendHudTranscript: (payload: TranscriptPayload): void => {
     ipcRenderer.send(IPC_CHANNELS.HUD_UPDATE_TRANSCRIPT, payload)
   },
+  requestHudSync: (): void => {
+    ipcRenderer.send(IPC_CHANNELS.HUD_REQUEST_SYNC)
+  },
+  sendHudHistory: (items: TranscriptPayload[]): void => {
+    ipcRenderer.send(IPC_CHANNELS.HUD_SYNC_HISTORY, items)
+  },
+  clearHudTranscripts: (): void => {
+    ipcRenderer.send(IPC_CHANNELS.HUD_CLEAR_TRANSCRIPTS)
+  },
 
   // Dynamic Global Shortcuts Registration (Day 11)
   updateGlobalShortcuts: async (
@@ -169,6 +178,27 @@ const electronBridgeApi: ElectronBridgeApi = {
     ipcRenderer.on(IPC_CHANNELS.HUD_UPDATE_TRANSCRIPT, handler)
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.HUD_UPDATE_TRANSCRIPT, handler)
+    }
+  },
+  onHudRequestSync: (callback: () => void): (() => void) => {
+    const handler = (): void => callback()
+    ipcRenderer.on(IPC_CHANNELS.HUD_REQUEST_SYNC, handler)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.HUD_REQUEST_SYNC, handler)
+    }
+  },
+  onHudHistorySync: (callback: (items: TranscriptPayload[]) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, items: TranscriptPayload[]): void => callback(items)
+    ipcRenderer.on(IPC_CHANNELS.HUD_SYNC_HISTORY, handler)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.HUD_SYNC_HISTORY, handler)
+    }
+  },
+  onHudClearTranscripts: (callback: () => void): (() => void) => {
+    const handler = (): void => callback()
+    ipcRenderer.on(IPC_CHANNELS.HUD_CLEAR_TRANSCRIPTS, handler)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.HUD_CLEAR_TRANSCRIPTS, handler)
     }
   },
   onHudConfigUpdate: (callback: (config: HudSettings) => void): (() => void) => {

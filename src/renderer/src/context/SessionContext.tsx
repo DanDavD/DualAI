@@ -58,6 +58,11 @@ import { SmartSpeechGate } from '../audio/smartSpeechGate'
 import { StreamingSttManager } from '../audio/stt/StreamingSttManager'
 import { TranslationManager } from '../translation/TranslationManager'
 import {
+  DeltaResolutionOutcome,
+  IncrementalTurnLedger,
+  TurnDeltaDispatch
+} from '../translation/incrementalTurnLedger'
+import {
   resolvePipelineState,
   PipelineStateSnapshot
 } from '../state/sessionStateMachine'
@@ -532,6 +537,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const hudSettingsRef = useRef(hudSettings)
   const workspaceDisplaySettingsRef = useRef(workspaceDisplaySettings)
   const streamingTranslationsRef = useRef(streamingTranslations)
+  const utterancesRef = useRef(utterances)
+  const translationsRef = useRef(translations)
+  const interimTranscriptARef = useRef(interimTranscriptA)
+  const interimTranscriptBRef = useRef(interimTranscriptB)
+  const draftTranslationARef = useRef(draftTranslationA)
+  const draftTranslationBRef = useRef(draftTranslationB)
   const isAudioActiveRef = useRef(isAudioActive)
   const isCoughMutedRef = useRef(isCoughMuted)
   const handleSessionSupersededRef = useRef<(reason?: string) => Promise<void>>(async () => {})
@@ -556,6 +567,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const pendingCommitPromotionRef = useRef<
     Map<string, { committed: TranscriptUtterance; sourceLang: string; targetLang: string }>
   >(new Map())
+  const turnLedgerRef = useRef<IncrementalTurnLedger>(new IncrementalTurnLedger())
 
   domainIdRef.current = domainId
   operatingModeRef.current = operatingMode
@@ -567,7 +579,105 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   hudSettingsRef.current = hudSettings
   workspaceDisplaySettingsRef.current = workspaceDisplaySettings
   streamingTranslationsRef.current = streamingTranslations
+  utterancesRef.current = utterances
+  translationsRef.current = translations
+  interimTranscriptARef.current = interimTranscriptA
+  interimTranscriptBRef.current = interimTranscriptB
+  draftTranslationARef.current = draftTranslationA
+  draftTranslationBRef.current = draftTranslationB
   isAudioActiveRef.current = isAudioActive
+
+  const buildHudHistorySnapshot = useCallback(() => {
+    const translationByUtteranceId = new Map<string, TranslationResult>()
+    for (const t of translationsRef.current) {
+      translationByUtteranceId.set(t.utteranceId, t)
+    }
+
+    const items: Array<{
+      id: string
+      speakerId: string
+      speakerLabel: string
+      sourceText: string
+      translatedText: string
+      sourceLang?: string
+      targetLang?: string
+      originalColor: string
+      translationColor: string
+      timestampMs: number
+      isInterim: boolean
+    }> = []
+
+    const seenIds = new Set<string>()
+    for (const u of utterancesRef.current) {
+      const committedTrans = translationByUtteranceId.get(u.id)
+      const activeStreamTrans = streamingTranslationsRef.current[u.id]
+      const paired = committedTrans || activeStreamTrans
+      const spokenLang = u.language || paired?.sourceLang || sourceLangRef.current
+      const translatedLang = paired?.targetLang
+      const { originalColor, translationColor } = resolveTurnPaneColors({
+        spokenLang,
+        translatedLang,
+        sourceLang: sourceLangRef.current,
+        targetLang: targetLangRef.current,
+        operatingMode: operatingModeRef.current,
+        settings: workspaceDisplaySettingsRef.current
+      })
+      seenIds.add(u.id)
+      items.push({
+        id: u.id,
+        speakerId: u.speakerId || u.channelId,
+        speakerLabel: u.speakerLabel,
+        sourceText: u.text,
+        translatedText: paired?.translatedText || '',
+        sourceLang: spokenLang,
+        targetLang: translatedLang,
+        originalColor,
+        translationColor,
+        timestampMs: u.timestampMs,
+        isInterim: Boolean(activeStreamTrans && !committedTrans)
+      })
+    }
+
+    const activeDraftPairs: Array<{
+      interim: TranscriptUtterance | null
+      draftTrans: TranslationResult | null
+    }> = [
+      { interim: interimTranscriptARef.current, draftTrans: draftTranslationARef.current },
+      { interim: interimTranscriptBRef.current, draftTrans: draftTranslationBRef.current }
+    ]
+
+    for (const { interim, draftTrans } of activeDraftPairs) {
+      if (!interim && !draftTrans) continue
+      const id = interim?.id || draftTrans?.utteranceId || ''
+      if (!id || seenIds.has(id)) continue
+      const spokenLang = interim?.language || draftTrans?.sourceLang || sourceLangRef.current
+      const translatedLang = draftTrans?.targetLang
+      const { originalColor, translationColor } = resolveTurnPaneColors({
+        spokenLang,
+        translatedLang,
+        sourceLang: sourceLangRef.current,
+        targetLang: targetLangRef.current,
+        operatingMode: operatingModeRef.current,
+        settings: workspaceDisplaySettingsRef.current
+      })
+      seenIds.add(id)
+      items.push({
+        id,
+        speakerId: interim?.speakerId || draftTrans?.speakerId || interim?.channelId || 'channel_b',
+        speakerLabel: interim?.speakerLabel || draftTrans?.speakerLabel || 'Speaker 1',
+        sourceText: interim?.text || draftTrans?.sourceText || '',
+        translatedText: draftTrans?.translatedText || '',
+        sourceLang: spokenLang,
+        targetLang: translatedLang,
+        originalColor,
+        translationColor,
+        timestampMs: interim?.timestampMs || draftTrans?.timestampMs || Date.now(),
+        isInterim: true
+      })
+    }
+
+    return items.slice(-1000)
+  }, [])
 
   const emitHudTurn = useCallback(
     (params: {
@@ -596,6 +706,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         speakerLabel: params.speakerLabel,
         sourceText: params.sourceText,
         translatedText: params.translatedText,
+        sourceLang: params.spokenLang,
+        targetLang: params.translatedLang,
         originalColor,
         translationColor,
         timestampMs: params.timestampMs,
@@ -617,6 +729,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         delete lastDraftRequestedRef.current[ch]
         draftResultRef.current[ch] = null
         pendingCommitPromotionRef.current.clear()
+        turnLedgerRef.current.clearChannel()
       }
     }
   }, [])
@@ -750,12 +863,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (pendingCommit) {
             pendingCommitPromotionRef.current.delete(result.utteranceId)
             const { committed, sourceLang: pSrc, targetLang: pTgt } = pendingCommit
+            const resolvedSrc = finalizedDraft.sourceLang || pSrc
+            const resolvedTgt = finalizedDraft.targetLang || pTgt
             const promoted: TranslationResult = {
               ...finalizedDraft,
               id: `trans-${committed.id}`,
               utteranceId: committed.id,
-              sourceLang: pSrc,
-              targetLang: pTgt,
+              sourceLang: resolvedSrc,
+              targetLang: resolvedTgt,
               sourceText: committed.text,
               isStreaming: false,
               isComplete: true
@@ -773,8 +888,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               id: `turn-${committed.id}`,
               channelId: committed.channelId,
               speakerLabel: committed.speakerLabel,
-              sourceLang: pSrc,
-              targetLang: pTgt,
+              sourceLang: resolvedSrc,
+              targetLang: resolvedTgt,
               sourceText: committed.text,
               translatedText: promoted.translatedText,
               domainId: domainIdRef.current,
@@ -786,8 +901,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               speakerLabel: committed.speakerLabel,
               sourceText: committed.text,
               translatedText: promoted.translatedText,
-              spokenLang: pSrc,
-              translatedLang: pTgt,
+              spokenLang: resolvedSrc,
+              translatedLang: resolvedTgt,
               timestampMs: committed.timestampMs,
               isInterim: false
             })
@@ -958,8 +1073,175 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [])
 
-  // Initialize 2-Second Pause Paragraph Accumulator & Streaming STT Manager
+  // Initialize 4.5-Second Pause Paragraph Accumulator & Streaming STT Manager
   useEffect(() => {
+    const applyDeltaOutcome = (outcome: DeltaResolutionOutcome): void => {
+      const { resultSnapshot } = outcome
+
+      if (outcome.isCommitted && outcome.committedUtterance) {
+        const committed = outcome.committedUtterance
+        if (outcome.isFullySettled) {
+          setStreamingTranslations((prev) => {
+            if (!(committed.id in prev)) return prev
+            const next = { ...prev }
+            delete next[committed.id]
+            return next
+          })
+          if (outcome.hasAnyTranslation) {
+            const finalized: TranslationResult = {
+              ...resultSnapshot,
+              id: `trans-${committed.id}`,
+              utteranceId: committed.id,
+              sourceText: committed.text,
+              isStreaming: false,
+              isComplete: true
+            }
+            setTranslations((prev) => {
+              const filtered = prev.filter((t) => t.utteranceId !== committed.id)
+              return [...filtered.slice(-999), finalized]
+            })
+            translationManagerRef.current?.appendDialogueTurn({
+              id: `turn-${committed.id}`,
+              channelId: committed.channelId,
+              speakerLabel: committed.speakerLabel,
+              sourceLang: outcome.sourceLang,
+              targetLang: outcome.targetLang,
+              sourceText: committed.text,
+              translatedText: finalized.translatedText,
+              domainId: domainIdRef.current,
+              timestampMs: Date.now()
+            })
+            emitHudTurn({
+              id: committed.id,
+              speakerId: committed.speakerId || committed.channelId,
+              speakerLabel: committed.speakerLabel,
+              sourceText: committed.text,
+              translatedText: finalized.translatedText,
+              spokenLang: outcome.sourceLang,
+              translatedLang: outcome.targetLang,
+              timestampMs: committed.timestampMs,
+              isInterim: false
+            })
+          } else {
+            emitHudTurn({
+              id: committed.id,
+              speakerId: committed.speakerId || committed.channelId,
+              speakerLabel: committed.speakerLabel,
+              sourceText: committed.text,
+              translatedText: '',
+              spokenLang: outcome.sourceLang,
+              translatedLang: outcome.targetLang,
+              timestampMs: committed.timestampMs,
+              isInterim: false
+            })
+          }
+        } else if (outcome.hasAnyTranslation) {
+          // Still waiting on a sibling tail delta: update streaming row smoothly with already-translated prefix
+          setStreamingTranslations((prev) => ({
+            ...prev,
+            [committed.id]: {
+              ...resultSnapshot,
+              id: `trans-${committed.id}`,
+              utteranceId: committed.id,
+              sourceText: committed.text,
+              isStreaming: true,
+              isComplete: false
+            }
+          }))
+          emitHudTurn({
+            id: committed.id,
+            speakerId: committed.speakerId || committed.channelId,
+            speakerLabel: committed.speakerLabel,
+            sourceText: committed.text,
+            translatedText: resultSnapshot.translatedText,
+            spokenLang: outcome.sourceLang,
+            translatedLang: outcome.targetLang,
+            timestampMs: committed.timestampMs,
+            isInterim: true
+          })
+        }
+        return
+      }
+
+      // Open live paragraph: reveal accumulated sentence translations smoothly in the SAME block
+      if (outcome.hasAnyTranslation) {
+        const draftReady: TranslationResult = {
+          ...resultSnapshot,
+          isComplete: true
+        }
+        draftResultRef.current[outcome.channelId] = draftReady
+        if (outcome.channelId === 'channel_a') {
+          setDraftTranslationA(draftReady)
+        } else {
+          setDraftTranslationB(draftReady)
+        }
+        const liveInterim =
+          outcome.channelId === 'channel_a'
+            ? interimTranscriptARef.current
+            : interimTranscriptBRef.current
+        const hudSourceText =
+          liveInterim && liveInterim.id === outcome.turnId && liveInterim.text.trim().length > 0
+            ? liveInterim.text
+            : draftReady.sourceText
+        emitHudTurn({
+          id: outcome.turnId,
+          speakerId: draftReady.speakerId || outcome.channelId,
+          speakerLabel: draftReady.speakerLabel,
+          sourceText: hudSourceText,
+          translatedText: draftReady.translatedText,
+          spokenLang: outcome.sourceLang,
+          translatedLang: outcome.targetLang,
+          timestampMs: draftReady.timestampMs,
+          isInterim: true
+        })
+      }
+    }
+
+    const dispatchSentenceDelta = (
+      dispatch: TurnDeltaDispatch,
+      baseUtterance: TranscriptUtterance,
+      sourceLangForTurn: string,
+      targetLangForTurn: string
+    ): void => {
+      const effectiveSrc = dispatch.effectiveSourceLang || sourceLangForTurn
+      const effectiveTgt = dispatch.effectiveTargetLang || targetLangForTurn
+      const deltaUtterance: TranscriptUtterance = {
+        ...baseUtterance,
+        id: dispatch.deltaId,
+        language: effectiveSrc,
+        text: dispatch.sourceDeltaText,
+        isFinal: true
+      }
+
+      void translationManagerRef.current?.translateSentenceDelta({
+        deltaUtterance,
+        domainId: domainIdRef.current,
+        targetLang: effectiveTgt,
+        operatingMode: operatingModeRef.current,
+        sourceLangOverride: effectiveSrc,
+        extraContextTurns: dispatch.priorTurnHistory,
+        onComplete: (result) => {
+          const outcome = turnLedgerRef.current.recordDeltaComplete(
+            dispatch.turnId,
+            dispatch.deltaId,
+            result
+          )
+          if (outcome) {
+            applyDeltaOutcome(outcome)
+          }
+        },
+        onError: (err) => {
+          const outcome = turnLedgerRef.current.recordDeltaError(dispatch.turnId, dispatch.deltaId)
+          if (outcome) {
+            applyDeltaOutcome(outcome)
+          }
+          if (outcome?.isCommitted && !outcome.hasAnyTranslation) {
+            setPipelineErrorMessage(err.message)
+          }
+        }
+      })
+    }
+
     const accumulator = new ParagraphTurnAccumulator(
       {
         onDraftUpdate: (draft, meta) => {
@@ -972,34 +1254,45 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           // Compact Stacked Mini View parity: stream live original text immediately on top
           const cachedDraft = draftResultRef.current[draft.channelId]
           const readyTranslatedText =
-            cachedDraft && cachedDraft.utteranceId === draft.id && cachedDraft.isComplete
+            cachedDraft && cachedDraft.utteranceId === draft.id && cachedDraft.translatedText.trim().length > 0
               ? cachedDraft.translatedText
               : ''
+          const hudPair = resolveTranslationPairForUtterance({
+            utteranceLang: draft.language,
+            channelId: draft.channelId,
+            decision: routingDecisionRef.current,
+            operatingMode: operatingModeRef.current,
+            sourceLang: sourceLangRef.current,
+            targetLang: targetLangRef.current
+          })
           emitHudTurn({
             id: draft.id,
             speakerId: draft.speakerId || draft.channelId,
             speakerLabel: draft.speakerLabel,
             sourceText: draft.text,
             translatedText: readyTranslatedText,
-            spokenLang: draft.language,
+            spokenLang: hudPair.sourceLang,
+            translatedLang: hudPair.targetLang,
             timestampMs: draft.timestampMs,
             isInterim: true
           })
 
           // Option A sub-second trigger: never fire Gemini on unstable raw interims.
-          // Fire IMMEDIATELY (0ms debounce) on Deepgram speech_final: true so the complete
-          // translation lands on screen in ~0.85s-0.96s without waiting for the 2.2s commit timer.
+          // Fire IMMEDIATELY (0ms debounce) on Deepgram speech_final: true so each newly finalized
+          // sentence delta lands on screen in ~0.85s-0.96s while keeping the same speaker stacked
+          // cleanly inside ONE paragraph.
           if (!meta.isClauseFinalized) {
             return
           }
 
-          const normalized = normalizeTextForMatch(draft.text)
+          const finalizedText = draft.finalizedText?.trim() || draft.text.trim()
+          const normalized = normalizeTextForMatch(finalizedText)
           const prevReq = lastDraftRequestedRef.current[draft.channelId]
           if (prevReq && prevReq.id === draft.id && prevReq.text === normalized) {
             return
           }
 
-          const endsSentence = /[.!?。？！]["”'»)]*$/.test(draft.text.trim())
+          const endsSentence = /[.!?。？！]["”'»)]*$/.test(finalizedText)
           if (!meta.isSpeechFinal && !endsSentence) {
             return
           }
@@ -1009,7 +1302,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             clearTimeout(existingTimer)
           }
 
-          const firePrefetch = (): void => {
+          const fireDeltaPrefetch = (): void => {
             delete draftDebounceTimersRef.current[draft.channelId]
             lastDraftRequestedRef.current[draft.channelId] = {
               id: draft.id,
@@ -1023,19 +1316,30 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               sourceLang: sourceLangRef.current,
               targetLang: targetLangRef.current
             })
-            void translationManagerRef.current?.translateDraftPreview(
-              draft,
-              domainIdRef.current,
-              pair.targetLang,
-              operatingModeRef.current,
-              pair.sourceLang
-            )
+            const segments =
+              draft.finalizedSegments && draft.finalizedSegments.length > 0
+                ? draft.finalizedSegments
+                : [finalizedText]
+            const dispatch = turnLedgerRef.current.claimNextDelta({
+              turnId: draft.id,
+              channelId: draft.channelId,
+              speakerId: draft.speakerId,
+              speakerLabel: draft.speakerLabel,
+              sourceLang: pair.sourceLang,
+              targetLang: pair.targetLang,
+              domainId: domainIdRef.current,
+              finalizedSegments: segments,
+              timestampMs: draft.timestampMs
+            })
+            if (dispatch) {
+              dispatchSentenceDelta(dispatch, draft, pair.sourceLang, pair.targetLang)
+            }
           }
 
           if (meta.isSpeechFinal) {
-            firePrefetch()
+            fireDeltaPrefetch()
           } else {
-            draftDebounceTimersRef.current[draft.channelId] = setTimeout(firePrefetch, 350)
+            draftDebounceTimersRef.current[draft.channelId] = setTimeout(fireDeltaPrefetch, 350)
           }
         },
         onParagraphCommit: (committed) => {
@@ -1065,10 +1369,54 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })
           const target = pair.targetLang
 
-          // Instant 0ms promotion: if silent background prefetch already translated this exact paragraph,
-          // reveal the complete translation immediately with zero "Translating..." wait and zero extra API call.
-          const canPromoteDraftImmediately =
+          // 1. Sentence-Delta Ledger Path: 0ms instant promotion if all sentences are already translated,
+          //    or translate ONLY any remaining untranslated tail while preserving already-translated sentences!
+          const commitStatus = turnLedgerRef.current.markCommitted({
+            committed,
+            sourceLang: pair.sourceLang,
+            targetLang: target,
+            domainId: domainIdRef.current
+          })
+
+          if (commitStatus.canPromoteImmediately && commitStatus.currentAssembled) {
+            applyDeltaOutcome(commitStatus.currentAssembled)
+            return
+          }
+
+          if (commitStatus.isWaitingForInFlight && commitStatus.currentAssembled) {
+            const seed = commitStatus.currentAssembled.resultSnapshot
+            setStreamingTranslations((prev) => ({
+              ...prev,
+              [committed.id]: {
+                ...seed,
+                id: `trans-${committed.id}`,
+                utteranceId: committed.id,
+                sourceText: committed.text,
+                isStreaming: true,
+                isComplete: false
+              }
+            }))
+            if (commitStatus.tailDispatch) {
+              dispatchSentenceDelta(
+                commitStatus.tailDispatch,
+                committed,
+                pair.sourceLang,
+                target
+              )
+            }
+            return
+          }
+
+          // 2. Fallback Legacy Draft Promotion (verifies language pair strictly to prevent wrong-lang stamps)
+          const sameLanguagePair =
             Boolean(latestDraft) &&
+            latestDraft?.sourceLang.toLowerCase().split(/[-_]/)[0] ===
+              pair.sourceLang.toLowerCase().split(/[-_]/)[0] &&
+            latestDraft?.targetLang.toLowerCase().split(/[-_]/)[0] ===
+              target.toLowerCase().split(/[-_]/)[0]
+
+          const canPromoteDraftImmediately =
+            sameLanguagePair &&
             latestDraft?.utteranceId === committed.id &&
             latestDraft?.isComplete &&
             latestDraft.translatedText.trim().length > 0 &&
@@ -1114,10 +1462,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             return
           }
 
-          // If an identical background translation is STILL in-flight, promote its AbortController
-          // into finalControllers so subsequent speaker drafts cannot abort it (zero double-call).
           const isMatchingInFlightDraft =
-            Boolean(latestDraft) &&
+            sameLanguagePair &&
             latestDraft?.utteranceId === committed.id &&
             latestDraft?.isStreaming &&
             normalizeTextForMatch(latestDraft.sourceText) === normalizeTextForMatch(committed.text)
@@ -1146,10 +1492,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             return
           }
 
-          // Cancel any stale draft preview on this channel and seamlessly carry forward its text
-          // into the committed streaming row while the full-paragraph translation finishes
           translationManagerRef.current?.cancelDraftPreview(committed.channelId)
           if (
+            sameLanguagePair &&
             latestDraft &&
             latestDraft.utteranceId === committed.id &&
             latestDraft.translatedText.trim().length > 0
@@ -1193,12 +1538,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         onUnifiedDraft: ({ utterance, translation }) => {
           if (utterance.channelId === 'channel_a') {
             setInterimTranscriptA(utterance)
-            if (latencyModeRef.current === 'sub_second_live') {
+            if (translation.translatedText.trim().length > 0) {
               setDraftTranslationA(translation)
             }
           } else {
             setInterimTranscriptB(utterance)
-            if (latencyModeRef.current === 'sub_second_live') {
+            if (translation.translatedText.trim().length > 0) {
               setDraftTranslationB(translation)
             }
           }
@@ -1383,6 +1728,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Sync routing, language direction, operating mode, latency mode, and domain changes with STT Manager
   useEffect(() => {
+    // Flush any open paragraph cleanly and clear ONLY debounce timers (never wipe committed
+    // in-flight ledger entries that flushAll() just handed off to streamingTranslations).
+    clearDraftTimers('channel_a')
+    clearDraftTimers('channel_b')
+    paragraphAccumulatorRef.current?.flushAll()
+    translationManagerRef.current?.cancelDraftPreview()
+    setDraftTranslationA(null)
+    setDraftTranslationB(null)
     sttManagerRef.current?.updateRouting({
       languageA: routingDecision.sttLangA,
       languageB: routingDecision.sttLangB,
@@ -1394,7 +1747,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       endpointingMs: resolveEndpointingMs(latencyMode),
       sampleRate: TARGET_STREAM_SAMPLE_RATE
     })
-  }, [routingDecision, operatingMode, latencyMode])
+  }, [routingDecision, operatingMode, latencyMode, clearDraftTimers])
 
   useEffect(() => {
     sttManagerRef.current?.updateDomain(domainId)
@@ -1460,7 +1813,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setVadProbabilityB(prob)
           setIsSpeechActiveB(isSpeech)
         }
-        if (isSpeech) {
+        // Match SmartSpeechGate's 0.35 open threshold so soft speech resumptions reset
+        // the paragraph commit timer before Deepgram responds (prevents mid-resumption splits).
+        if (isSpeech || prob >= 0.35) {
           paragraphAccumulatorRef.current?.notifySpeechActivity(channelId)
         }
         setVadLatencyMs(latencyMs)
@@ -1933,6 +2288,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setInterimTranscriptA(null)
     setInterimTranscriptB(null)
     clearTranslations()
+    window.electronAPI?.clearHudTranscripts?.()
   }, [clearTranslations])
 
   const simulateSocketDrop = useCallback((channelId?: ChannelId) => {
@@ -1953,12 +2309,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (window.electronAPI?.openHud) {
       await window.electronAPI.openHud(syncedHud.bounds)
       window.electronAPI.sendHudConfig?.(syncedHud)
+      window.electronAPI.sendHudHistory?.(buildHudHistorySnapshot())
       await window.electronAPI.setHudClickThrough?.(syncedHud.isClickThrough)
       setIsHudOpen(true)
     } else {
       setIsHudOpen(true)
     }
-  }, [])
+  }, [buildHudHistorySnapshot])
 
   const closeHud = useCallback(async () => {
     if (window.electronAPI?.closeHud) {
@@ -2549,12 +2906,33 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })
         )
       }
+      if (window.electronAPI.onHudRequestSync) {
+        cleanups.push(
+          window.electronAPI.onHudRequestSync(() => {
+            const syncedHud = mergeWorkspaceTypographyIntoHud(
+              hudSettingsRef.current,
+              workspaceDisplaySettingsRef.current
+            )
+            window.electronAPI?.sendHudConfig?.(syncedHud)
+            window.electronAPI?.sendHudHistory?.(buildHudHistorySnapshot())
+            void window.electronAPI?.setHudClickThrough?.(syncedHud.isClickThrough)
+          })
+        )
+      }
     }
 
     return () => {
       cleanups.forEach((fn) => fn())
     }
-  }, [swapLanguages, toggleCoughMute, toggleHud, startAudioEngine, stopAudioEngine, clearTranscripts])
+  }, [
+    swapLanguages,
+    toggleCoughMute,
+    toggleHud,
+    startAudioEngine,
+    stopAudioEngine,
+    clearTranscripts,
+    buildHudHistorySnapshot
+  ])
 
   const openGlossaryModal = useCallback(() => setIsGlossaryModalOpen(true), [])
   const closeGlossaryModal = useCallback(() => setIsGlossaryModalOpen(false), [])

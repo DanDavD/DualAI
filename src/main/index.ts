@@ -391,6 +391,18 @@ function registerIpcHandlers(): void {
     sendToHud(IPC_CHANNELS.HUD_UPDATE_TRANSCRIPT, payload)
   })
 
+  ipcMain.on(IPC_CHANNELS.HUD_REQUEST_SYNC, () => {
+    sendToMain(IPC_CHANNELS.HUD_REQUEST_SYNC)
+  })
+
+  ipcMain.on(IPC_CHANNELS.HUD_SYNC_HISTORY, (_event, items: TranscriptPayload[]) => {
+    sendToHud(IPC_CHANNELS.HUD_SYNC_HISTORY, items)
+  })
+
+  ipcMain.on(IPC_CHANNELS.HUD_CLEAR_TRANSCRIPTS, () => {
+    sendToHud(IPC_CHANNELS.HUD_CLEAR_TRANSCRIPTS)
+  })
+
   ipcMain.on(IPC_CHANNELS.HUD_UPDATE_CONFIG, (event, config: HudSettings) => {
     if (hudWindow && !hudWindow.isDestroyed() && event.sender !== hudWindow.webContents) {
       sendToHud(IPC_CHANNELS.HUD_UPDATE_CONFIG, config)
