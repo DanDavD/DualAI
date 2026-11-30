@@ -29,12 +29,18 @@ import {
   buildDeepgramListenUrl,
   resolveDeepgramModelForDomain
 } from '../server/src/proxy/deepgramWsProxy.ts'
-import { buildGeminiTranslationPrompt } from '../server/src/proxy/geminiStreamProxy.ts'
+import {
+  buildGeminiTranslationPrompt,
+  detectSpokenLanguageFromText,
+  isLikelyUntranslatedSameLanguage,
+  resolveEffectiveTranslationDirection
+} from '../server/src/proxy/geminiStreamProxy.ts'
 import { splitDeepgramWordsBySpeaker } from '../src/renderer/src/audio/stt/GatewaySttClient.ts'
 import {
   DEFAULT_PAUSE_COMMIT_MS,
   ParagraphTurnAccumulator
 } from '../src/renderer/src/audio/paragraphAccumulator.ts'
+import { IncrementalTurnLedger } from '../src/renderer/src/translation/incrementalTurnLedger.ts'
 import {
   resolveAudioRoutingPolicy,
   resolveTranslationPairForUtterance
@@ -364,9 +370,9 @@ async function run(): Promise<void> {
   console.log('  Zero Soniox Dial + Lazy Dial + Idle Hibernate + Re-Wake + Mute Hibernate + 4003 Cap: VERIFIED')
   console.log('PASS: Test 3 satisfied.\n')
 
-  // TEST 4: Deepgram Multi-Speaker Interruption + 2.2s Pause + Zero Interim Bleed + 75-Word Monologue Split
+  // TEST 4: Deepgram Multi-Speaker Interruption + 4.5s Default Pause + Zero Interim Bleed + 75-Word Monologue Split
   console.log('[TEST 4] Testing Deepgram speaker splitting & ParagraphTurnAccumulator invariants...')
-  assert.equal(DEFAULT_PAUSE_COMMIT_MS, 2200, 'Default pause commit threshold must be 2200ms')
+  assert.equal(DEFAULT_PAUSE_COMMIT_MS, 4500, 'Default pause commit threshold must be 4500ms')
 
   // 4a. Mid-frame speaker interruption splitting
   const splitSegs = splitDeepgramWordsBySpeaker({
@@ -651,21 +657,405 @@ async function run(): Promise<void> {
     sourceLang: esInConvo.sourceLang,
     targetLang: esInConvo.targetLang,
     operatingMode: 'conversation',
+    isDirectionLocked: false,
     historyLines: [],
     glossaryEntries: [['appointment', 'cita']]
   })
-  assert.ok(convoPrompt.includes('two-way bilingual conversation between ES and EN'))
+  assert.ok(convoPrompt.includes('two-way bilingual conversation between Spanish (ES) and English (EN)'))
   assert.ok(convoPrompt.includes('MANDATORY CUSTOM GLOSSARY'))
+  assert.ok(convoPrompt.includes('NEVER output text in the same language as the input'))
 
   const oneWayPrompt = buildGeminiTranslationPrompt({
     cleanSourceText: 'Your appointment is Tuesday.',
     sourceLang: 'en',
     targetLang: 'es',
     operatingMode: 'translate',
+    isDirectionLocked: true,
     historyLines: [],
     glossaryEntries: []
   })
-  assert.ok(oneWayPrompt.includes('Translate the following utterance from EN to ES'))
+  assert.ok(oneWayPrompt.includes('Translate the following English (EN) utterance into Spanish (ES)'))
+  assert.ok(oneWayPrompt.includes('NEVER reply in English'))
+
+  // TEST 6: Anti-Echo Guardrails, Same-Speaker Stacking, Jitter Smoothing, Delta Ledger & Mini View History
+  console.log('[TEST 6] Testing anti-echo guardrails, same-speaker stacking, delta ledger, and Mini View history...')
+
+  // 6a. Screenshot #1: Spelled-out English utterance MUST lock EN -> ES and catch untranslated English echo
+  const spelledEnglish = 'Alina. So a l a l I n a is her first name, and then Matteo, m a t e o.'
+  const badEnglishEcho = 'Alina. So A-L-I-N-A is her first name, and then Mateo, M-A-T-E-O.'
+  const goodSpanishTrans = 'Alina. Así que A-L-I-N-A es su primer nombre, y luego Mateo, M-A-T-E-O.'
+
+  const detectedSpelled = detectSpokenLanguageFromText(spelledEnglish, ['en', 'es'])
+  assert.equal(detectedSpelled.language, 'en', 'Spelled-out English sentence must resolve to en')
+
+  const spelledDir = resolveEffectiveTranslationDirection({
+    cleanSourceText: spelledEnglish,
+    sourceLang: 'es',
+    targetLang: 'en',
+    operatingMode: 'conversation'
+  })
+  assert.deepEqual(
+    spelledDir,
+    { effectiveSourceLang: 'en', effectiveTargetLang: 'es', isDirectionLocked: true },
+    'Server must override mistagged sourceLang and lock EN -> ES unconditionally'
+  )
+  assert.equal(
+    isLikelyUntranslatedSameLanguage(spelledEnglish, badEnglishEcho, 'en', 'es'),
+    true,
+    'Anti-echo verifier must catch untranslated English output in Spanish slot'
+  )
+  assert.equal(
+    isLikelyUntranslatedSameLanguage(spelledEnglish, goodSpanishTrans, 'en', 'es'),
+    false,
+    'Anti-echo verifier must pass genuine Spanish translation with zero retry'
+  )
+
+  // 6b. Cross-language homograph & medical cognate safety (zero false inversions or false retries)
+  const homographCases: Array<{ text: string; pair: [string, string]; forbiddenLockedSource: string }> = [
+    { text: 'No he dormido', pair: ['en', 'es'], forbiddenLockedSource: 'en' },
+    { text: 'He estado bien', pair: ['en', 'es'], forbiddenLockedSource: 'en' },
+    { text: 'On va bien', pair: ['en', 'fr'], forbiddenLockedSource: 'en' },
+    { text: 'Son came home', pair: ['en', 'es'], forbiddenLockedSource: 'es' }
+  ]
+  for (const hc of homographCases) {
+    const dir = resolveEffectiveTranslationDirection({
+      cleanSourceText: hc.text,
+      sourceLang: hc.pair[0],
+      targetLang: hc.pair[1],
+      operatingMode: 'conversation'
+    })
+    assert.ok(
+      !(dir.isDirectionLocked && dir.effectiveSourceLang === hc.forbiddenLockedSource),
+      `Homograph "${hc.text}" must NEVER falsely lock to inverted sourceLang="${hc.forbiddenLockedSource}"`
+    )
+  }
+
+  assert.equal(
+    isLikelyUntranslatedSameLanguage(
+      'Metformin 500 mg oral, Ibuprofen 400 mg oral',
+      'Metformina 500 mg oral, Ibuprofeno 400 mg oral',
+      'en',
+      'es'
+    ),
+    false,
+    'Medical cognate dosage translation must NOT false-trigger anti-echo retry'
+  )
+  assert.equal(
+    isLikelyUntranslatedSameLanguage(
+      'Take 500 mg oral tablets daily',
+      '每天口服500 mg片剂',
+      'en',
+      'zh'
+    ),
+    false,
+    'Non-Latin target translation preserving mg units must NOT false-trigger anti-echo retry'
+  )
+
+  // 6c. Deepgram word voting ignores single-letter spellings & clamps 3rd languages + smooths ABA blips
+  const spelledWordsSegs = splitDeepgramWordsBySpeaker({
+    words: [
+      { word: 'Alina.', punctuated_word: 'Alina.', start: 0.1, end: 0.4, confidence: 0.96, speaker: 0, language: 'it' },
+      { word: 'So', punctuated_word: 'So', start: 0.4, end: 0.5, confidence: 0.96, speaker: 0, language: 'en' },
+      { word: 'a', punctuated_word: 'a', start: 0.5, end: 0.6, confidence: 0.92, speaker: 1, speaker_confidence: 0.41, language: 'es' },
+      { word: 'l', punctuated_word: 'l', start: 0.6, end: 0.7, confidence: 0.92, speaker: 0, language: 'es' },
+      { word: 'i', punctuated_word: 'i', start: 0.7, end: 0.8, confidence: 0.92, speaker: 0, language: 'es' },
+      { word: 'n', punctuated_word: 'n', start: 0.8, end: 0.9, confidence: 0.92, speaker: 0, language: 'es' },
+      { word: 'a', punctuated_word: 'a', start: 0.9, end: 1.0, confidence: 0.92, speaker: 0, language: 'es' },
+      { word: 'is', punctuated_word: 'is', start: 1.0, end: 1.1, confidence: 0.97, speaker: 0, language: 'en' },
+      { word: 'her', punctuated_word: 'her', start: 1.1, end: 1.2, confidence: 0.97, speaker: 0, language: 'en' },
+      { word: 'first', punctuated_word: 'first', start: 1.2, end: 1.4, confidence: 0.97, speaker: 0, language: 'en' },
+      { word: 'name.', punctuated_word: 'name.', start: 1.4, end: 1.6, confidence: 0.97, speaker: 0, language: 'en' }
+    ],
+    fallbackTranscript: 'Alina. So a l i n a is her first name.',
+    fallbackConfidence: 0.96,
+    allowedLanguages: ['en', 'es'],
+    channelId: 'channel_b',
+    utteranceIdPrefix: 'dg-spell',
+    confidenceThreshold: 0.75
+  })
+  assert.equal(
+    spelledWordsSegs.length,
+    1,
+    'ABA speaker blip + spelled-out single letters must stay in 1 segment without mid-spelling split'
+  )
+  assert.equal(
+    spelledWordsSegs[0].language,
+    'en',
+    'Spelled-out single letters tagged es/it must NOT outvote English prose words'
+  )
+
+  // 6d. One-way translate mode routing never collapses to ES -> ES
+  const oneWaySafePair = resolveTranslationPairForUtterance({
+    utteranceLang: 'es',
+    channelId: 'channel_b',
+    decision: routingDecision,
+    operatingMode: 'translate',
+    sourceLang: 'en',
+    targetLang: 'es'
+  })
+  assert.deepEqual(
+    oneWaySafePair,
+    { sourceLang: 'en', targetLang: 'es' },
+    'Translate mode must never collapse to same-language ES -> ES'
+  )
+
+  // 6e. Screenshot #2: Same speaker 2.8s pause + diarization jitter stays stacked in ONE paragraph
+  const stackCommits: TranscriptUtterance[] = []
+  const stackDrafts: TranscriptUtterance[] = []
+  const stackAcc = new ParagraphTurnAccumulator({
+    onDraftUpdate: (d) => stackDrafts.push(d),
+    onParagraphCommit: (c) => stackCommits.push(c)
+  })
+  stackAcc.pushFinalSegment(
+    makeUtterance(
+      'Ok. Esa esa es la disponibilidad más rápida que tiene la doctora la doctora Alina.',
+      '1',
+      1000,
+      5000,
+      true
+    )
+  )
+  // 2.8s pause (< 4.5s default) by same speaker -> must stack into SAME turnId!
+  stackAcc.pushFinalSegment(
+    makeUtterance(
+      'No tiene no tiene no tiene disponibilidad antes. O sea, antes del 22 de diciembre.',
+      '1',
+      7800,
+      11500,
+      true
+    )
+  )
+  assert.equal(
+    stackCommits.length,
+    0,
+    'Same speaker pausing 2.8s (< 4.5s) must stay stacked inside ONE paragraph'
+  )
+  const stackedDraft = stackDrafts[stackDrafts.length - 1]
+  assert.equal(stackedDraft.finalizedSegments?.length, 2)
+  assert.ok(stackedDraft.text.includes('doctora Alina.') && stackedDraft.text.includes('22 de diciembre.'))
+
+  // Low-confidence same-language diarization blip within < 1.5s -> stays stacked in SAME paragraph
+  const lowConfBlip: TranscriptUtterance = {
+    ...makeUtterance('Sí, exacto.', '2', 12000, 12700, true),
+    speakerConfidence: 0.45
+  }
+  stackAcc.pushFinalSegment(lowConfBlip)
+  assert.equal(
+    stackCommits.length,
+    0,
+    'Low-confidence short diarization jitter (< 1.5s) must NOT split the same speaker'
+  )
+
+  // Different voice in SAME language after >= 1.5s pause -> commits cleanly & starts NEW paragraph!
+  stackAcc.pushFinalSegment(makeUtterance('Entiendo, gracias.', '2', 14500, 15400, true))
+  assert.equal(
+    stackCommits.length,
+    1,
+    'Different same-language speaker after >= 1.5s pause must commit previous paragraph cleanly'
+  )
+
+  // Genuine >= 4.5s pause by same speaker -> splits into NEW paragraph
+  stackAcc.pushFinalSegment(makeUtterance('Voy a revisar otro horario.', '2', 20500, 22000, true))
+  assert.equal(stackCommits.length, 2, 'Same speaker pause >= 4.5s must split into a new paragraph')
+
+  // Post-hibernation WS clock reset (timestamps jump back to 200ms) with new cluster ID -> stays stacked!
+  stackAcc.pushFinalSegment(makeUtterance('Deme un segundo por favor.', '3', 200, 1200, true))
+  assert.equal(
+    stackCommits.length,
+    2,
+    'Post-hibernation WS clock reset with same language within < 4.5s must adopt new speakerId without splitting'
+  )
+
+  // Cross-language interruption -> 0ms IMMEDIATE split
+  const enInterrupt: TranscriptUtterance = {
+    ...makeUtterance('Wait, can we check January?', '3', 1400, 2600, true),
+    language: 'en'
+  }
+  stackAcc.pushFinalSegment(enInterrupt)
+  assert.equal(
+    stackCommits.length,
+    3,
+    'Cross-language interruption (ES -> EN) must split immediately (0ms)'
+  )
+  stackAcc.reset()
+
+  // 6f. IncrementalTurnLedger: O(N) sentence deltas, server-corrected direction compatibility, 0ms promote, error fallback
+  const ledger = new IncrementalTurnLedger()
+  const turnId = 'para-channel_b-ledger-1'
+  const d1 = ledger.claimNextDelta({
+    turnId,
+    channelId: 'channel_b',
+    speakerId: '1',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'en', // Initially mistagged
+    targetLang: 'es',
+    domainId: 'medical',
+    finalizedSegments: ['Ok. Esa es la disponibilidad más rápida de la doctora Alina.'],
+    timestampMs: Date.now()
+  })
+  assert.ok(d1, 'First sentence delta must be claimed')
+  assert.equal(d1.priorTurnHistory.length, 0)
+
+  // Server detects Spanish and returns ES -> EN on slot 0
+  const o1 = ledger.recordDeltaComplete(turnId, d1.deltaId, {
+    id: `draft-${d1.deltaId}`,
+    utteranceId: d1.deltaId,
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'es',
+    targetLang: 'en',
+    sourceText: d1.sourceDeltaText,
+    translatedText: 'Ok. That is Dr. Alina earliest availability.',
+    tokens: [],
+    isStreaming: false,
+    isComplete: true,
+    domainId: 'medical',
+    timeToFirstTokenMs: 120,
+    totalDurationMs: 420,
+    endToEndLatencyMs: 540,
+    provider: 'gemini-2.0-flash',
+    timestampMs: Date.now()
+  })
+  assert.ok(o1 && o1.assembledTranslatedText.includes('Dr. Alina'))
+
+  // Sentence 2 arrives while accumulator still reports initial 'en' -> ledger must stay intact & reuse 'es -> en'!
+  const d2 = ledger.claimNextDelta({
+    turnId,
+    channelId: 'channel_b',
+    speakerId: '1',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'en',
+    targetLang: 'es',
+    domainId: 'medical',
+    finalizedSegments: [
+      'Ok. Esa es la disponibilidad más rápida de la doctora Alina.',
+      'No tiene disponibilidad antes del 22 de diciembre.'
+    ],
+    timestampMs: Date.now()
+  })
+  assert.ok(d2, 'Second sentence delta must be claimed without discarding slot 0')
+  assert.equal(d2.sourceDeltaText, 'No tiene disponibilidad antes del 22 de diciembre.')
+  assert.equal(d2.effectiveSourceLang, 'es', 'Second delta must reuse server-adopted sourceLang')
+  assert.equal(d2.effectiveTargetLang, 'en', 'Second delta must reuse server-adopted targetLang')
+  assert.equal(d2.priorTurnHistory.length, 1, 'Second delta must carry S1 -> T1 for pronoun coherence')
+
+  const o2 = ledger.recordDeltaComplete(turnId, d2.deltaId, {
+    id: `draft-${d2.deltaId}`,
+    utteranceId: d2.deltaId,
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'es',
+    targetLang: 'en',
+    sourceText: d2.sourceDeltaText,
+    translatedText: 'She has no availability before December 22nd.',
+    tokens: [],
+    isStreaming: false,
+    isComplete: true,
+    domainId: 'medical',
+    timeToFirstTokenMs: 110,
+    totalDurationMs: 390,
+    endToEndLatencyMs: 500,
+    provider: 'gemini-2.0-flash',
+    timestampMs: Date.now()
+  })
+  assert.equal(
+    o2?.assembledTranslatedText,
+    'Ok. That is Dr. Alina earliest availability. She has no availability before December 22nd.'
+  )
+
+  // Commit must promote in 0ms with 0 extra API calls!
+  const commitCheck = ledger.markCommitted({
+    committed: {
+      ...makeUtterance(
+        'Ok. Esa es la disponibilidad más rápida de la doctora Alina. No tiene disponibilidad antes del 22 de diciembre.',
+        '1',
+        1000,
+        8000,
+        true
+      ),
+      id: turnId,
+      finalizedSegments: [
+        'Ok. Esa es la disponibilidad más rápida de la doctora Alina.',
+        'No tiene disponibilidad antes del 22 de diciembre.'
+      ]
+    },
+    sourceLang: 'en',
+    targetLang: 'es',
+    domainId: 'medical'
+  })
+  assert.equal(commitCheck.canPromoteImmediately, true, 'All-translated ledger must promote in 0ms')
+  assert.equal(commitCheck.tailDispatch, null)
+
+  // Errored delta slot must fall back cleanly on commit instead of silently truncating
+  const errTurnId = 'para-channel_b-ledger-err'
+  const ed1 = ledger.claimNextDelta({
+    turnId: errTurnId,
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'es',
+    targetLang: 'en',
+    domainId: 'general',
+    finalizedSegments: ['Primera oración.'],
+    timestampMs: Date.now()
+  })!
+  ledger.recordDeltaComplete(errTurnId, ed1.deltaId, {
+    id: `draft-${ed1.deltaId}`,
+    utteranceId: ed1.deltaId,
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'es',
+    targetLang: 'en',
+    sourceText: ed1.sourceDeltaText,
+    translatedText: 'First sentence.',
+    tokens: [],
+    isStreaming: false,
+    isComplete: true,
+    domainId: 'general',
+    timeToFirstTokenMs: 100,
+    totalDurationMs: 300,
+    endToEndLatencyMs: 400,
+    provider: 'gemini-2.0-flash',
+    timestampMs: Date.now()
+  })
+  const ed2 = ledger.claimNextDelta({
+    turnId: errTurnId,
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'es',
+    targetLang: 'en',
+    domainId: 'general',
+    finalizedSegments: ['Primera oración.', 'Segunda oración.'],
+    timestampMs: Date.now()
+  })!
+  ledger.recordDeltaError(errTurnId, ed2.deltaId)
+  const errCommit = ledger.markCommitted({
+    committed: {
+      ...makeUtterance('Primera oración. Segunda oración.', '1', 1000, 4000, true),
+      id: errTurnId,
+      finalizedSegments: ['Primera oración.', 'Segunda oración.']
+    },
+    sourceLang: 'es',
+    targetLang: 'en',
+    domainId: 'general'
+  })
+  assert.equal(
+    errCommit.hasExistingLedger,
+    false,
+    'Errored delta slot must trigger clean full-paragraph fallback instead of silent partial truncation'
+  )
+
+  // 6g. Mini View full scrollable history & IPC hydration structural verification
+  const hudSrc = fs.readFileSync(
+    path.resolve('src/renderer/src/components/Hud/TeleprompterHud.tsx'),
+    'utf-8'
+  )
+  assert.ok(hudSrc.includes('MAX_HUD_HISTORY_LINES = 1000'), 'Mini View must retain 1,000 turns')
+  assert.ok(!hudSrc.includes('lines.slice(-settings.lineLimit)'), 'Mini View must NOT truncate visible history')
+  assert.ok(hudSrc.includes('onHudHistorySync') && hudSrc.includes('requestHudSync'), 'Mini View must hydrate history on mount')
+  assert.ok(hudSrc.includes('onHudClearTranscripts'), 'Mini View must sync clear from main window')
+  assert.ok(hudSrc.includes('Jump to latest') && hudSrc.includes('handleWheel'), 'Mini View must support scroll-up pause and Jump to latest')
+  assert.ok(hudSrc.includes('[pinToBottom, hasLines]'), 'Mini View ResizeObserver must re-attach when lines transition 0 -> 1+')
+  assert.ok(hudSrc.includes('highlightCriticalEntities'), 'Mini View must match fullscreen entity highlighting')
 
   const auditedFiles = [
     'server/src/config.ts',
@@ -674,8 +1064,12 @@ async function run(): Promise<void> {
     'server/src/proxy/geminiStreamProxy.ts',
     'src/renderer/src/audio/stt/GatewaySttClient.ts',
     'src/renderer/src/audio/paragraphAccumulator.ts',
+    'src/renderer/src/audio/audioRoutingPolicy.ts',
     'src/renderer/src/translation/GatewayTranslationEngine.ts',
-    'src/renderer/src/translation/TranslationManager.ts'
+    'src/renderer/src/translation/TranslationManager.ts',
+    'src/renderer/src/translation/incrementalTurnLedger.ts',
+    'src/renderer/src/components/Hud/TeleprompterHud.tsx',
+    'src/renderer/src/components/Workspace/UtteranceCard.tsx'
   ]
   const emojiRegex = /\p{Extended_Pictographic}/u
   const explicitAnyRegex = /(:\s*any\b|\bas\s+any\b|<any>)/
@@ -684,8 +1078,8 @@ async function run(): Promise<void> {
     assert.ok(!emojiRegex.test(content), `Emoji detected in ${rel}`)
     assert.ok(!explicitAnyRegex.test(content), `Explicit any detected in ${rel}`)
   }
-  console.log('  Gemini two-way prompt + Governance audit (0 emojis, 0 explicit any): VERIFIED')
-  console.log('PASS: Test 5 satisfied.\n')
+  console.log('  Anti-echo + Same-speaker stacking + Delta Ledger + Mini View History + Governance audit: VERIFIED')
+  console.log('PASS: Tests 5 & 6 satisfied.\n')
 
   console.log('==================================================================')
   console.log('DEEPGRAM NOVA-3 + GEMINI PIPELINE AUDIT: 5/5 TESTS PASSED (100%)')

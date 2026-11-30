@@ -1,12 +1,13 @@
 /**
- * DUALAI - Speaker-Aware 2.2-Second Pause Paragraph & Complete-Sentence Accumulator
+ * DUALAI - Speaker-Aware 4.5-Second Pause Paragraph & Complete-Sentence Accumulator
  * Mirrors the exact turn-separation invariants used in SonioxStreamAssembler so Deepgram
  * produces identical, crisp paragraph grouping:
- * 1. Coalesces continuous speech from the SAME speaker across brief pauses (< 2.2s)
- *    so one speaker's thought stays in one cohesive paragraph.
- * 2. Splits cleanly after >= 2.2s of wall-clock OR acoustic timestamp pause (`pauseCommitMs`).
- * 3. Splits IMMEDIATELY (0ms wait) when a different diarized speaker interrupts, while
- *    never bleeding an interrupting speaker's unfinalized interim words into the active box.
+ * 1. Coalesces continuous speech from the SAME speaker across brief pauses (< 4.5s)
+ *    so one speaker's thought stays stacked sentence-by-sentence in one cohesive paragraph.
+ * 2. Splits cleanly after >= 4.5s of wall-clock OR acoustic timestamp pause (`pauseCommitMs`).
+ * 3. Splits IMMEDIATELY (0ms wait) on language switch or confirmed different-speaker interruption,
+ *    while filtering short/low-confidence diarization jitter (< 1.5s) so same-speaker speech never
+ *    fragments into broken micro-paragraphs.
  * 4. Splits nonstop single-speaker monologues cleanly at sentence punctuation (. ? !) once
  *    they reach `maxMonologueWords` (default 75 words) so text never piles up endlessly.
  * 5. Suppresses exact duplicate finalized clause replays (>= 12 chars).
@@ -15,8 +16,12 @@
 import { ChannelId } from '../../../types/audio'
 import { TranscriptToken, TranscriptUtterance } from '../../../types/stt'
 
-export const DEFAULT_PAUSE_COMMIT_MS = 2200
+export const DEFAULT_PAUSE_COMMIT_MS = 4500
+export const SAME_LANG_SPEAKER_CHANGE_PAUSE_MS = 1500
+export const DIARIZATION_CONFIDENCE_THRESHOLD = 0.72
+export const MIN_CONFIRMED_SPEAKER_INTERRUPTION_WORDS = 4
 export const DEFAULT_MAX_MONOLOGUE_WORDS = 75
+const DANGLING_WORD_EXTENSION_MS = 800
 const SENTENCE_END_REGEX = /[.!?。？！]["”'»)]*$/
 const DANGLING_FUNCTION_WORD_REGEX =
   /(?:^|\s)(?:la|el|los|las|un|una|unos|unas|de|del|al|en|con|por|para|que|y|o|ni|the|a|an|to|of|in|for|with|and|or|that)$/i
@@ -223,17 +228,25 @@ export class ParagraphTurnAccumulator {
 
     const existing = this.buffers[utterance.channelId]
     if (existing && existing.finalizedSegments.length > 0) {
-      const isDifferentProvisionalSpeaker =
-        Boolean(utterance.speakerId) &&
-        Boolean(existing.speakerId) &&
-        utterance.speakerId !== existing.speakerId
       const incomingBaseLang = utterance.language?.trim().toLowerCase().split(/[-_]/)[0]
       const existingBaseLang = existing.language?.trim().toLowerCase().split(/[-_]/)[0]
       const isDifferentProvisionalLanguage =
         Boolean(incomingBaseLang) &&
         Boolean(existingBaseLang) &&
         incomingBaseLang !== existingBaseLang
-      if (isDifferentProvisionalSpeaker || isDifferentProvisionalLanguage) {
+      const isDifferentProvisionalSpeaker =
+        Boolean(utterance.speakerId) &&
+        Boolean(existing.speakerId) &&
+        utterance.speakerId !== existing.speakerId
+      const hasLowProvisionalSpeakerConf =
+        typeof utterance.speakerConfidence === 'number' &&
+        utterance.speakerConfidence < DIARIZATION_CONFIDENCE_THRESHOLD
+      // Never bleed an interrupting speaker's provisional words into Speaker 1's active box
+      // (allow only explicit low-confidence same-language diarization blips to pass through).
+      const isConfirmedProvisionalSpeakerSwitch =
+        isDifferentProvisionalSpeaker && !hasLowProvisionalSpeakerConf
+
+      if (isDifferentProvisionalLanguage || isConfirmedProvisionalSpeakerSwitch) {
         return
       }
     }
@@ -322,7 +335,10 @@ export class ParagraphTurnAccumulator {
     }
 
     const isDangling = endsWithDanglingFunctionWord(currentFullText)
-    this.resetCommitTimer(buf, isDangling ? this.pauseCommitMs + 600 : this.pauseCommitMs)
+    this.resetCommitTimer(
+      buf,
+      isDangling ? this.pauseCommitMs + DANGLING_WORD_EXTENSION_MS : this.pauseCommitMs
+    )
     this.callbacks.onDraftUpdate(this.buildSnapshot(buf, false), {
       isClauseFinalized: true,
       // Do not trigger premature atomic translation when sentence ends mid-article ("entienda la")
@@ -333,11 +349,12 @@ export class ParagraphTurnAccumulator {
   /**
    * Extends the silence commit timer when live audio/VAD confirms the speaker
    * is still talking, preventing mid-sentence splits during brief STT delays.
+   * Intentionally preserves `buf.lastActivityMs` so genuine inter-speaker pauses
+   * are measured accurately against the last transcript frame.
    */
   public notifySpeechActivity(channelId: ChannelId): void {
     const buf = this.buffers[channelId]
     if (!buf) return
-    buf.lastActivityMs = Date.now()
     this.resetCommitTimer(buf)
   }
 
@@ -428,16 +445,41 @@ export class ParagraphTurnAccumulator {
         existing.lastWordEndMs >= 0 &&
         firstWordStartMs + 500 < existing.lastWordEndMs
 
+      const wallClockGapMs = Date.now() - existing.lastActivityMs
+      const acousticGapMs =
+        !isClockReset && firstWordStartMs >= 0 && existing.lastWordEndMs >= 0
+          ? Math.max(0, firstWordStartMs - existing.lastWordEndMs)
+          : wallClockGapMs
+
       const isLongAcousticPause = isClockReset
-        ? Date.now() - existing.lastActivityMs >= this.pauseCommitMs
+        ? wallClockGapMs >= this.pauseCommitMs
         : firstWordStartMs >= 0 &&
           existing.lastWordEndMs >= 0 &&
           firstWordStartMs - existing.lastWordEndMs >= this.pauseCommitMs
 
+      // Jitter-resistant same-language speaker-change classification:
+      // 1. Different language ALWAYS splits immediately (0ms).
+      // 2. Post-hibernation WS reconnect resets Deepgram diarization cluster IDs: adopt new speakerId
+      //    if same language and wall-clock gap < pauseCommitMs.
+      // 3. Same-language speaker ID change splits if enough pause elapsed (>= 1.5s) OR if it is a
+      //    confirmed sustained takeover (>= 4 words and speakerConfidence >= 0.72 or unspecified).
+      //    Short/low-confidence diarization blips (< 1.5s) stay stacked in the SAME paragraph!
+      const incomingWordCount = utterance.text.trim().split(/\s+/).filter(Boolean).length
+      const hasLowSpeakerConfidence =
+        typeof utterance.speakerConfidence === 'number' &&
+        utterance.speakerConfidence < DIARIZATION_CONFIDENCE_THRESHOLD
+      const isConfirmedSameLangSpeakerSwitch =
+        isDifferentSpeaker &&
+        !isDifferentLanguage &&
+        !isClockReset &&
+        (acousticGapMs >= SAME_LANG_SPEAKER_CHANGE_PAUSE_MS ||
+          (!hasLowSpeakerConfidence &&
+            incomingWordCount >= MIN_CONFIRMED_SPEAKER_INTERRUPTION_WORDS))
+
       if (
         isFinal &&
         existing.finalizedSegments.length > 0 &&
-        (isDifferentSpeaker || isDifferentLanguage || isLongAcousticPause)
+        (isDifferentLanguage || isConfirmedSameLangSpeakerSwitch || isLongAcousticPause)
       ) {
         // Never freeze unstable provisional interim words into the closing speaker's row when
         // a finalized speaker/language switch arrives — prevents cross-row text overlap.
@@ -448,7 +490,7 @@ export class ParagraphTurnAccumulator {
         isFinal &&
         existing.finalizedSegments.length === 0 &&
         existing.currentInterimText.trim().length > 0 &&
-        (isDifferentSpeaker || isDifferentLanguage)
+        (isDifferentLanguage || isConfirmedSameLangSpeakerSwitch)
       ) {
         // Speaker A only had provisional interim text when Speaker B interrupted in another
         // voice/language: commit Speaker A immediately if distinct so it is never lost and
@@ -472,8 +514,13 @@ export class ParagraphTurnAccumulator {
         }
       } else {
         // Reset acoustic clock baseline cleanly after an upstream hibernation re-wake
+        // and adopt the new socket's diarization cluster ID for the continuing speaker.
         if (isClockReset) {
           existing.lastWordEndMs = -1
+          if (!isDifferentLanguage && utterance.speakerId) {
+            existing.speakerId = utterance.speakerId
+            existing.speakerLabel = utterance.speakerLabel
+          }
         }
         if (incomingBaseLang && (!existingBaseLang || existing.finalizedSegments.length === 0)) {
           existing.language = incomingBaseLang
@@ -519,6 +566,8 @@ export class ParagraphTurnAccumulator {
   }
 
   private buildSnapshot(buf: ChannelTurnBuffer, isFinal: boolean): TranscriptUtterance {
+    const finalizedText = joinParagraphText(buf.finalizedSegments)
+    const interimText = buf.currentInterimText.trim()
     const fullText = joinParagraphText(buf.finalizedSegments, buf.currentInterimText)
     const combinedTokens: TranscriptToken[] = [
       ...buf.finalizedTokens,
@@ -539,6 +588,9 @@ export class ParagraphTurnAccumulator {
       speakerLabel: buf.speakerLabel,
       language: buf.language,
       text: fullText,
+      finalizedSegments: [...buf.finalizedSegments],
+      finalizedText,
+      interimText,
       tokens: combinedTokens,
       isFinal,
       timestampMs: buf.startedAtMs,

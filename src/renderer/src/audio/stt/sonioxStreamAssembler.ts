@@ -10,7 +10,7 @@
  * 2. NEVER mixes two different languages into the same paragraph (in both Conversation and
  *    Translate modes). A finalized language switch commits immediately and opens a new row.
  * 3. Keeps continuous speech from the SAME speaker & language coalesced across brief pauses
- *    (up to `sameLanguageSettleMs`, default 2,000ms) so one speaker's thought stays cohesive.
+ *    (up to `sameLanguageSettleMs`, default 4,500ms) so one speaker's thought stays cohesive.
  * 4. Routes trailing finalized translation tokens back to the exact committed speaker turn
  *    (matching speakerId + sourceLanguage) so interrupted speakers still receive their full
  *    right-pane translation without bleeding into the next speaker's row.
@@ -76,7 +76,7 @@ interface InternalTurnState {
   confidenceCount: number
 }
 
-const DEFAULT_SAME_LANGUAGE_SETTLE_MS = 2200
+const DEFAULT_SAME_LANGUAGE_SETTLE_MS = 4500
 const DEFAULT_MAX_MONOLOGUE_WORDS = 75
 const RECENT_COMMIT_WINDOW_MS = 10000
 const MAX_RECENT_COMMITTED_TURNS = 12
@@ -538,9 +538,13 @@ export class SonioxStreamAssembler {
       }
     }
 
-    if (this.activeTurn) return this.activeTurn
-    if (this.recentCommitted.length > 0) {
-      return this.recentCommitted[this.recentCommitted.length - 1]
+    // 5. Only fall back unconditionally when the token did NOT specify a source language;
+    // never attach a known-source-language translation token onto a different-language turn.
+    if (!tokenSourceLang) {
+      if (this.activeTurn) return this.activeTurn
+      if (this.recentCommitted.length > 0) {
+        return this.recentCommitted[this.recentCommitted.length - 1]
+      }
     }
     return null
   }

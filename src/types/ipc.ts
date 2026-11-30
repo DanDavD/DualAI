@@ -37,6 +37,9 @@ export const IPC_CHANNELS = {
   HUD_SET_CLICK_THROUGH: 'dualai:hud-set-click-through',
   HUD_UPDATE_CONFIG: 'dualai:hud-update-config',
   HUD_UPDATE_TRANSCRIPT: 'dualai:hud-update-transcript',
+  HUD_REQUEST_SYNC: 'dualai:hud-request-sync',
+  HUD_SYNC_HISTORY: 'dualai:hud-sync-history',
+  HUD_CLEAR_TRANSCRIPTS: 'dualai:hud-clear-transcripts',
   HUD_BOUNDS_CHANGED: 'dualai:hud-bounds-changed',
   HUD_STATUS_CHANGED: 'dualai:hud-status-changed',
 
@@ -87,6 +90,8 @@ export interface TranscriptPayload {
   speakerLabel: string
   sourceText: string
   translatedText: string
+  sourceLang?: string
+  targetLang?: string
   originalColor?: string
   translationColor?: string
   timestampMs: number
@@ -160,6 +165,9 @@ export interface ElectronBridgeApi {
   setHudClickThrough: (enabled: boolean) => Promise<void>
   sendHudConfig: (config: HudSettings) => void
   sendHudTranscript: (payload: TranscriptPayload) => void
+  requestHudSync: () => void
+  sendHudHistory: (items: TranscriptPayload[]) => void
+  clearHudTranscripts: () => void
 
   // Global Shortcuts Registration (Day 11)
   updateGlobalShortcuts: (bindings: ShortcutBinding[]) => Promise<ShortcutRegistrationReport>
@@ -190,6 +198,9 @@ export interface ElectronBridgeApi {
   onShortcutClearBuffer: (callback: () => void) => () => void
   onSystemAudioMetrics: (callback: (metric: AudioLevelMetric) => void) => () => void
   onHudTranscript: (callback: (payload: TranscriptPayload) => void) => () => void
+  onHudRequestSync: (callback: () => void) => () => void
+  onHudHistorySync: (callback: (items: TranscriptPayload[]) => void) => () => void
+  onHudClearTranscripts: (callback: () => void) => () => void
   onHudConfigUpdate: (callback: (config: HudSettings) => void) => () => void
   onHudBoundsChanged: (callback: (bounds: HudBounds) => void) => () => void
   onHudStatusChanged: (callback: (isOpen: boolean) => void) => () => void

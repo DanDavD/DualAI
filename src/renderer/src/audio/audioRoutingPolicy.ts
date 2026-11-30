@@ -88,9 +88,15 @@ export function resolveTranslationPairForUtterance(params: {
     return { sourceLang: baseA, targetLang: baseB }
   }
 
+  const resolvedTarget = resolveTranslationTargetForChannel(channelId, decision)
+  const baseTarget = norm(resolvedTarget) || baseB
+  const fallbackSource = baseA === baseTarget ? (baseTarget === 'en' ? 'es' : 'en') : baseA
+  const safeSource =
+    baseUtterance && baseUtterance !== baseTarget ? baseUtterance : fallbackSource
+
   return {
-    sourceLang: baseUtterance || baseA,
-    targetLang: resolveTranslationTargetForChannel(channelId, decision)
+    sourceLang: safeSource,
+    targetLang: resolvedTarget
   }
 }
 

@@ -21,6 +21,8 @@ export interface TranslateProxyPayload {
   speakerLabel?: string
   dialogueHistory?: Array<{
     speakerLabel: string
+    sourceLang?: string
+    targetLang?: string
     sourceText: string
     translatedText: string
   }>
@@ -28,7 +30,274 @@ export interface TranslateProxyPayload {
 }
 
 const STT_REPAIR_GUIDANCE =
-  'The input comes from live real-time speech-to-text and may contain occasional phonetic mishearings, stray punctuation, or brief cross-language slips (e.g. a Portuguese word like "primeiro" or "e" inside Spanish speech). Silently infer the speaker\'s true intended meaning from context and domain vocabulary before translating. Preserve every conditional ("if"/"si"), negation ("not"/"no"), and speaker intent accurately even in colloquial or disfluent speech—never invert meaning. Never explain corrections; output ONLY the clean, natural translation.'
+  'The input comes from live speech-to-text and may contain phonetic mishearings, stray punctuation, or spelled-out letters. Silently infer intended meaning while preserving every conditional, negation, proper name, and spelled-out letter sequence. CRITICAL: Always translate ALL surrounding words into the target language; never merely clean up or echo the source text. Output ONLY the clean translation without quotes or labels.'
+
+const LANGUAGE_DISPLAY_NAMES: Record<string, string> = {
+  en: 'English',
+  es: 'Spanish',
+  fr: 'French',
+  pt: 'Portuguese',
+  de: 'German',
+  it: 'Italian',
+  zh: 'Chinese',
+  ja: 'Japanese',
+  ko: 'Korean',
+  ru: 'Russian',
+  ar: 'Arabic',
+  hi: 'Hindi'
+}
+
+// Unambiguous closed-class stopwords per language.
+// Cross-language homographs (e.g. "he", "on", "son", "sin", "as", "do", "in", "so", "an",
+// "no", "la", "de", "en", "el", "un", "me", "te", "mi", "se", "le", "lo", "es", "su", "al")
+// are intentionally excluded so short bilingual utterances never invert language direction.
+const CLOSED_CLASS_STOPWORDS: Record<string, Set<string>> = {
+  en: new Set([
+    'the', 'is', 'are', 'was', 'were', 'have', 'has', 'had', 'this', 'that', 'these', 'those',
+    'her', 'his', 'their', 'your', 'our', 'with', 'from', 'then', 'and', 'but', 'for', 'not',
+    'you', 'she', 'they', 'what', 'when', 'where', 'which', 'who', 'first', 'last', 'name',
+    'would', 'could', 'should', 'will', 'can', 'does', 'did', 'about', 'into', 'over', 'after',
+    'before', 'because', 'there', 'here', 'very', 'just', 'also', 'some', 'any', 'been', 'being',
+    'going', 'want', 'need', 'please', 'thank', 'thanks', 'hello', 'yes', 'dont', 'doesnt',
+    'cant', 'wont', 'isnt', 'arent', 'youre', 'hes', 'shes', 'theyre', 'ive', 'weve', 'its',
+    'wasnt', 'werent', 'shouldnt', 'wouldnt', 'couldnt', 'already', 'always', 'never', 'really'
+  ]),
+  es: new Set([
+    'los', 'las', 'una', 'unos', 'unas', 'del', 'por', 'para', 'con', 'pero', 'porque', 'como',
+    'cómo', 'cuando', 'cuándo', 'donde', 'dónde', 'quien', 'quién', 'que', 'qué', 'cual', 'cuál',
+    'este', 'esta', 'estos', 'estas', 'ese', 'esa', 'esos', 'esas', 'eso', 'esto', 'aqui', 'aquí',
+    'alli', 'allí', 'muy', 'mas', 'más', 'tambien', 'también', 'tiene', 'tienen', 'tengo',
+    'tienes', 'tenemos', 'está', 'estan', 'están', 'estoy', 'eres', 'somos', 'fue', 'era', 'hay',
+    'hacer', 'puede', 'puedo', 'pueden', 'quiere', 'quiero', 'necesito', 'necesita', 'hola',
+    'gracias', 'buenos', 'buenas', 'dias', 'días', 'tardes', 'noches', 'antes', 'despues',
+    'después', 'ahora', 'hoy', 'mañana', 'ayer', 'siempre', 'nunca', 'todo', 'toda', 'todos',
+    'todas', 'nada', 'algo', 'usted', 'ustedes', 'nosotros', 'ellos', 'ellas', 'ella', 'sus',
+    'mis', 'tus', 'sea', 'entonces', 'luego', 'así', 'asi', 'primer', 'primero', 'primera',
+    'nombre', 'apellido', 'disponibilidad', 'cita', 'doctora', 'hemos', 'había', 'habia',
+    'próxima', 'proxima', 'hace', 'les', 'nos'
+  ]),
+  fr: new Set([
+    'les', 'des', 'une', 'sont', 'suis', 'êtes', 'sommes', 'avec', 'pour', 'dans', 'mais',
+    'nous', 'vous', 'ils', 'elles', 'elle', 'qui', 'quoi', 'pourquoi', 'quand', 'comment',
+    'donc', 'alors', 'aussi', 'très', 'tres', 'merci', 'bonjour', 'oui', 'pas', 'tout', 'tous',
+    'cette', 'ses', 'notre', 'votre', 'leur', 'leurs', 'demain', 'toujours', 'jamais', 'chez',
+    'aux', 'bien', 'peut', 'veux', 'être', 'avoir', 'vais'
+  ]),
+  pt: new Set([
+    'uma', 'umas', 'uns', 'com', 'para', 'por', 'mas', 'porque', 'como', 'quando', 'onde',
+    'quem', 'este', 'esta', 'isso', 'isto', 'aqui', 'muito', 'mais', 'também', 'tambem', 'tem',
+    'tenho', 'temos', 'está', 'estão', 'estou', 'você', 'voce', 'vocês', 'nós', 'eles', 'elas',
+    'não', 'nao', 'obrigado', 'obrigada', 'olá', 'ola', 'então', 'entao', 'tudo', 'sempre'
+  ]),
+  de: new Set([
+    'der', 'die', 'das', 'ein', 'eine', 'und', 'oder', 'aber', 'nicht', 'ist', 'sind', 'war',
+    'haben', 'hat', 'mit', 'für', 'von', 'auf', 'aus', 'bei', 'nach', 'ich', 'wir', 'sie',
+    'ihr', 'mein', 'dein', 'sein', 'danke', 'bitte', 'hallo', 'auch', 'sehr', 'immer', 'heute'
+  ]),
+  it: new Set([
+    'gli', 'una', 'uno', 'che', 'per', 'non', 'sono', 'siamo', 'essere', 'avere', 'questo',
+    'questa', 'quello', 'quella', 'anche', 'molto', 'grazie', 'ciao', 'perché', 'quando', 'dove',
+    'tutto', 'tutti', 'sempre', 'adesso', 'prima', 'dopo', 'allora', 'abbiamo', 'fatto'
+  ])
+}
+
+const NON_LATIN_SCRIPT_REGEX = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Devanagari}]/u
+
+const SPELLED_SEQUENCE_REGEX = /\b[a-z](?:-[a-z]){1,}\b/gi
+
+export function normalizeBaseLangCode(lang?: string): string {
+  return (lang || '').trim().toLowerCase().split(/[-_]/)[0]
+}
+
+export function getLanguageDisplayName(lang: string): string {
+  const base = normalizeBaseLangCode(lang)
+  return LANGUAGE_DISPLAY_NAMES[base] || base.toUpperCase() || 'English'
+}
+
+/**
+ * Extracts normalized prose tokens (length >= 2, ignoring numbers, isolated single spelled-out letters
+ * like "a l a l I n a", and hyphenated letter spellings like "A-L-I-N-A").
+ */
+export function extractProseWords(text: string): string[] {
+  const withoutSpellings = text.replace(SPELLED_SEQUENCE_REGEX, ' ')
+  const cleaned = withoutSpellings
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^\p{L}\s]/gu, ' ')
+  return cleaned
+    .split(/\s+/)
+    .filter((tok) => tok.length >= 2)
+}
+
+export interface LexicalLangDetection {
+  language: string | null
+  bestHits: number
+  runnerUpHits: number
+  proseWordCount: number
+  scores: Record<string, number>
+}
+
+export function detectSpokenLanguageFromText(
+  text: string,
+  candidateLangs?: string[]
+): LexicalLangDetection {
+  const proseWords = extractProseWords(text)
+  const candidates = (
+    candidateLangs && candidateLangs.length > 0
+      ? Array.from(new Set(candidateLangs.map(normalizeBaseLangCode).filter(Boolean)))
+      : Object.keys(CLOSED_CLASS_STOPWORDS)
+  ).filter((lang) => Boolean(CLOSED_CLASS_STOPWORDS[lang]))
+
+  const scores: Record<string, number> = {}
+  for (const lang of candidates) {
+    scores[lang] = 0
+  }
+
+  for (const word of proseWords) {
+    for (const lang of candidates) {
+      if (CLOSED_CLASS_STOPWORDS[lang]?.has(word)) {
+        scores[lang] = (scores[lang] || 0) + 1
+      }
+    }
+  }
+
+  let bestLang: string | null = null
+  let bestHits = 0
+  let runnerUpHits = 0
+
+  for (const lang of candidates) {
+    const hits = scores[lang] || 0
+    if (hits > bestHits) {
+      runnerUpHits = bestHits
+      bestHits = hits
+      bestLang = lang
+    } else if (hits > runnerUpHits) {
+      runnerUpHits = hits
+    }
+  }
+
+  // Require >= 2 unmistakable stopword hits with >= 2x margin over runner-up, OR a single
+  // unambiguous >= 4-letter stopword on very short (<= 3 word) utterances so short homographs
+  // never falsely lock direction.
+  const hasLongSingleHit =
+    bestLang !== null &&
+    bestHits === 1 &&
+    runnerUpHits === 0 &&
+    proseWords.length <= 3 &&
+    proseWords.some((w) => w.length >= 4 && Boolean(CLOSED_CLASS_STOPWORDS[bestLang]?.has(w)))
+
+  const isConfident =
+    bestLang !== null &&
+    ((bestHits >= 2 && bestHits >= Math.max(1, runnerUpHits * 2)) || hasLongSingleHit)
+
+  return {
+    language: isConfident ? bestLang : null,
+    bestHits,
+    runnerUpHits,
+    proseWordCount: proseWords.length,
+    scores
+  }
+}
+
+export interface ResolvedTranslationDirection {
+  effectiveSourceLang: string
+  effectiveTargetLang: string
+  isDirectionLocked: boolean
+}
+
+export function resolveEffectiveTranslationDirection(params: {
+  cleanSourceText: string
+  sourceLang: string
+  targetLang: string
+  operatingMode?: 'translate' | 'conversation'
+}): ResolvedTranslationDirection {
+  const baseA = normalizeBaseLangCode(params.sourceLang) || 'en'
+  const baseB = normalizeBaseLangCode(params.targetLang) || 'es'
+
+  if (params.operatingMode === 'conversation' && baseA !== baseB) {
+    const lexical = detectSpokenLanguageFromText(params.cleanSourceText, [baseA, baseB])
+    if (lexical.language === baseA) {
+      return { effectiveSourceLang: baseA, effectiveTargetLang: baseB, isDirectionLocked: true }
+    }
+    if (lexical.language === baseB) {
+      return { effectiveSourceLang: baseB, effectiveTargetLang: baseA, isDirectionLocked: true }
+    }
+    return { effectiveSourceLang: baseA, effectiveTargetLang: baseB, isDirectionLocked: false }
+  }
+
+  // One-way translate mode: NEVER allow sourceLang === targetLang
+  if (baseA === baseB) {
+    const lexical = detectSpokenLanguageFromText(params.cleanSourceText)
+    const inferredSource =
+      lexical.language && lexical.language !== baseB
+        ? lexical.language
+        : baseB === 'en'
+          ? 'es'
+          : 'en'
+    return {
+      effectiveSourceLang: inferredSource,
+      effectiveTargetLang: baseB,
+      isDirectionLocked: true
+    }
+  }
+
+  return {
+    effectiveSourceLang: baseA,
+    effectiveTargetLang: baseB,
+    isDirectionLocked: true
+  }
+}
+
+/**
+ * Synchronous zero-latency (<0.1ms) post-stream verifier that detects when the LLM echoed or
+ * merely cleaned up the source language instead of translating into `expectedTargetLang`.
+ */
+export function isLikelyUntranslatedSameLanguage(
+  sourceText: string,
+  outputText: string,
+  expectedSourceLang: string,
+  expectedTargetLang: string
+): boolean {
+  const srcLang = normalizeBaseLangCode(expectedSourceLang)
+  const tgtLang = normalizeBaseLangCode(expectedTargetLang)
+  if (!srcLang || !tgtLang || srcLang === tgtLang) return false
+
+  // If output already contains non-Latin script characters for a non-Latin target, it WAS translated
+  if (!CLOSED_CLASS_STOPWORDS[tgtLang] && NON_LATIN_SCRIPT_REGEX.test(outputText)) {
+    return false
+  }
+
+  const srcWords = extractProseWords(sourceText)
+  const outWords = extractProseWords(outputText)
+  if (srcWords.length < 3 || outWords.length < 3) return false
+
+  const hasTargetStopwords = Boolean(CLOSED_CLASS_STOPWORDS[tgtLang])
+  const outLexical = detectSpokenLanguageFromText(outputText, [srcLang, tgtLang])
+  const outSrcHits = outLexical.scores[srcLang] || 0
+  const outTgtHits = outLexical.scores[tgtLang] || 0
+
+  // Strong stopword signal: output clearly reads as source language with zero target function words
+  if (outSrcHits >= 2 && (!hasTargetStopwords || outTgtHits === 0)) {
+    return true
+  }
+
+  // High lexical overlap between source and output prose words (guards against medical cognates
+  // like "Metformin 500 mg oral" -> "Metformina 500 mg oral" where outSrcHits === 0)
+  const srcSet = new Set(srcWords)
+  let sharedCount = 0
+  for (const w of outWords) {
+    if (srcSet.has(w)) sharedCount += 1
+  }
+  const overlapRatio = sharedCount / outWords.length
+  if (overlapRatio >= 0.65 && outSrcHits >= 1 && (!hasTargetStopwords || outTgtHits === 0)) {
+    return true
+  }
+  if (overlapRatio >= 0.85 && outWords.length >= 4 && hasTargetStopwords && outTgtHits === 0) {
+    return true
+  }
+
+  return false
+}
 
 const DOMAIN_INSTRUCTIONS: Record<string, string> = {
   medical: `You are an expert clinical medical interpreter. Strictly follow ICD-10 anatomical nomenclature and pharmacological precision. Preserve all dosages, units, and numeric vitals verbatim. ${STT_REPAIR_GUIDANCE}`,
@@ -112,11 +381,19 @@ export function buildGeminiTranslationPrompt(params: {
   sourceLang: string
   targetLang: string
   operatingMode?: 'translate' | 'conversation'
+  isDirectionLocked?: boolean
   historyLines: string[]
   glossaryEntries: Array<[string, string]>
 }): string {
-  const { cleanSourceText, sourceLang, targetLang, operatingMode, historyLines, glossaryEntries } =
-    params
+  const {
+    cleanSourceText,
+    sourceLang,
+    targetLang,
+    operatingMode,
+    isDirectionLocked,
+    historyLines,
+    glossaryEntries
+  } = params
   const promptSections: string[] = []
   if (glossaryEntries.length > 0) {
     promptSections.push(
@@ -130,19 +407,30 @@ export function buildGeminiTranslationPrompt(params: {
     promptSections.push(`RECENT DIALOGUE CONTEXT:\n${historyLines.join('\n')}`)
   }
 
-  const isTwoWayConversation =
-    operatingMode === 'conversation' && sourceLang.toLowerCase() !== targetLang.toLowerCase()
+  const srcCode = sourceLang.toUpperCase()
+  const tgtCode = targetLang.toUpperCase()
+  const srcName = getLanguageDisplayName(sourceLang)
+  const tgtName = getLanguageDisplayName(targetLang)
 
-  if (isTwoWayConversation) {
+  const useAmbiguousTwoWay =
+    operatingMode === 'conversation' &&
+    !isDirectionLocked &&
+    sourceLang.toLowerCase() !== targetLang.toLowerCase()
+
+  if (useAmbiguousTwoWay) {
     promptSections.push(
-      `This is a live two-way bilingual conversation between ${sourceLang.toUpperCase()} and ${targetLang.toUpperCase()}. ` +
-        `Detect which language the utterance is spoken in: if it is in ${sourceLang.toUpperCase()}, translate it into ${targetLang.toUpperCase()}; ` +
-        `if it is in ${targetLang.toUpperCase()}, translate it into ${sourceLang.toUpperCase()}. ` +
+      `This is a live two-way bilingual conversation between ${srcName} (${srcCode}) and ${tgtName} (${tgtCode}). ` +
+        `Detect which language the utterance is spoken in: if it is in ${srcName} (${srcCode}), translate EVERY non-name word into ${tgtName} (${tgtCode}); ` +
+        `if it is in ${tgtName} (${tgtCode}), translate EVERY non-name word into ${srcName} (${srcCode}). ` +
+        `CRITICAL: NEVER output text in the same language as the input. Keep proper names and spelled-out letters intact, and translate ALL surrounding words. ` +
         `Output ONLY the direct translation without quotes or labels:\n"${cleanSourceText}"`
     )
   } else {
     promptSections.push(
-      `Translate the following utterance from ${sourceLang.toUpperCase()} to ${targetLang.toUpperCase()}:\n"${cleanSourceText}"`
+      `Translate the following ${srcName} (${srcCode}) utterance into ${tgtName} (${tgtCode}). ` +
+        `CRITICAL: Your entire output MUST be in ${tgtName}. NEVER reply in ${srcName}. ` +
+        `Keep proper names and spelled-out letters intact, and translate ALL surrounding words into ${tgtName}. ` +
+        `Output ONLY the direct translation without quotes or labels:\n"${cleanSourceText}"`
     )
   }
 
@@ -233,17 +521,27 @@ export async function handleGeminiTranslateStream(params: {
     return
   }
 
-  const sourceLang = (payload.sourceLang || 'en').slice(0, 10)
-  const targetLang = (payload.targetLang || 'es').slice(0, 10)
+  const rawSourceLang = (payload.sourceLang || 'en').slice(0, 10)
+  const rawTargetLang = (payload.targetLang || 'es').slice(0, 10)
+  const direction = resolveEffectiveTranslationDirection({
+    cleanSourceText,
+    sourceLang: rawSourceLang,
+    targetLang: rawTargetLang,
+    operatingMode: payload.operatingMode
+  })
+  const sourceLang = direction.effectiveSourceLang
+  const targetLang = direction.effectiveTargetLang
   const domainKey = DOMAIN_INSTRUCTIONS[payload.domainId] ? payload.domainId : 'general'
   const systemInstruction = DOMAIN_INSTRUCTIONS[domainKey]
 
   const historyLines = (Array.isArray(payload.dialogueHistory) ? payload.dialogueHistory : [])
     .slice(-MAX_HISTORY_TURNS)
-    .map(
-      (turn) =>
-        `${String(turn.speakerLabel || 'Speaker').slice(0, 40)}: "${String(turn.sourceText || '').slice(0, 300)}" -> "${String(turn.translatedText || '').slice(0, 300)}"`
-    )
+    .map((turn) => {
+      const turnSrc = normalizeBaseLangCode(turn.sourceLang).toUpperCase()
+      const turnTgt = normalizeBaseLangCode(turn.targetLang).toUpperCase()
+      const langBadge = turnSrc && turnTgt ? ` [${turnSrc} -> ${turnTgt}]` : ''
+      return `${String(turn.speakerLabel || 'Speaker').slice(0, 40)}${langBadge}: "${String(turn.sourceText || '').slice(0, 300)}" -> "${String(turn.translatedText || '').slice(0, 300)}"`
+    })
 
   const glossaryEntries =
     payload.customGlossary && typeof payload.customGlossary === 'object'
@@ -255,6 +553,7 @@ export async function handleGeminiTranslateStream(params: {
     sourceLang,
     targetLang,
     operatingMode: payload.operatingMode,
+    isDirectionLocked: direction.isDirectionLocked,
     historyLines,
     glossaryEntries
   })
@@ -284,7 +583,9 @@ export async function handleGeminiTranslateStream(params: {
     }
     sendSseEvent(res, 'done', {
       provider: 'gateway-dev-mock',
-      remainingSeconds
+      remainingSeconds,
+      detectedSourceLang: sourceLang,
+      effectiveTargetLang: targetLang
     })
     res.end()
     return
@@ -303,9 +604,12 @@ export async function handleGeminiTranslateStream(params: {
 
     let lastError: unknown = null
     let succeeded = false
+    let usedModel = candidateModels[0]
+    let fullOutput = ''
 
     for (const modelName of candidateModels) {
       try {
+        fullOutput = ''
         const stream = await client.models.generateContentStream({
           model: modelName,
           contents: prompt,
@@ -319,10 +623,12 @@ export async function handleGeminiTranslateStream(params: {
           if (res.writableEnded) break
           const text = chunk.text
           if (text) {
+            fullOutput += text
             sendSseEvent(res, 'token', { text })
           }
         }
 
+        usedModel = modelName
         succeeded = true
         break
       } catch (modelErr) {
@@ -340,9 +646,49 @@ export async function handleGeminiTranslateStream(params: {
       throw lastError || new Error('All configured Gemini models unavailable.')
     }
 
+    // Zero-overhead post-stream anti-echo verification (+0ms on healthy translations).
+    // If Gemini merely echoed/cleaned the source language instead of translating, self-heal
+    // transparently with one strict corrective call and emit `event: replace` before `done`.
+    if (
+      !res.writableEnded &&
+      fullOutput.trim().length > 0 &&
+      direction.isDirectionLocked &&
+      isLikelyUntranslatedSameLanguage(cleanSourceText, fullOutput, sourceLang, targetLang)
+    ) {
+      try {
+        const srcName = getLanguageDisplayName(sourceLang)
+        const tgtName = getLanguageDisplayName(targetLang)
+        const correctivePrompt =
+          `TRANSLATION FAILURE CORRECTION: The previous output remained in ${srcName} instead of translating into ${tgtName}. ` +
+          `Translate EVERY non-name word of this ${srcName} utterance into natural ${tgtName}. ` +
+          `Preserve proper names and spelled-out letters (e.g., A-L-I-N-A), but you MUST translate all surrounding ${srcName} words into ${tgtName}. ` +
+          `Output ONLY the ${tgtName} translation without quotes or labels:\n"${cleanSourceText}"`
+
+        const correctiveResponse = await client.models.generateContent({
+          model: usedModel,
+          contents: correctivePrompt,
+          config: {
+            systemInstruction,
+            temperature: 0.05
+          }
+        })
+        const correctedText = correctiveResponse.text?.trim() || ''
+        if (
+          correctedText.length > 0 &&
+          !isLikelyUntranslatedSameLanguage(cleanSourceText, correctedText, sourceLang, targetLang)
+        ) {
+          sendSseEvent(res, 'replace', { text: correctedText })
+        }
+      } catch {
+        // Keep initial streamed text if corrective call fails
+      }
+    }
+
     sendSseEvent(res, 'done', {
       provider: 'gemini-2.0-flash',
-      remainingSeconds
+      remainingSeconds,
+      detectedSourceLang: sourceLang,
+      effectiveTargetLang: targetLang
     })
     res.end()
   } catch (err) {

@@ -88,6 +88,9 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
 
   const resolvedColor = textColor || displaySettings.languageAColor
   const showPersistentMeta = isEditingSpeaker || isCustomSpeaker || isFlagged
+  const finalizedPart = utterance.finalizedText?.trim() || ''
+  const interimPart = utterance.interimText?.trim() || ''
+  const hasSplitDraftParts = isInterim && finalizedPart.length > 0
 
   return (
     <div className="group relative text-sm select-none">
@@ -99,13 +102,25 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
           fontSize: `${sourceFontSizePx}px`,
           lineHeight: lineMetrics.lineHeight,
           color: resolvedColor,
-          opacity: isInterim ? 0.6 : isStacked ? 0.85 : 1
+          opacity: hasSplitDraftParts ? (isStacked ? 0.85 : 1) : isInterim ? 0.6 : isStacked ? 0.85 : 1
         }}
         className={`select-none transition-opacity duration-150 ${
-          isInterim ? 'font-light' : 'font-normal'
+          hasSplitDraftParts ? 'font-normal' : isInterim ? 'font-light' : 'font-normal'
         }`}
       >
-        {highlightCriticalEntities(utterance.text)}
+        {hasSplitDraftParts ? (
+          <>
+            <span>{highlightCriticalEntities(finalizedPart)}</span>
+            {interimPart && (
+              <span className="font-light opacity-55">
+                {/^[,.;:!?。，、？！]/.test(interimPart) ? '' : ' '}
+                {highlightCriticalEntities(interimPart)}
+              </span>
+            )}
+          </>
+        ) : (
+          highlightCriticalEntities(utterance.text)
+        )}
       </div>
 
       {/* Zero-Shift Persistent Meta (Rendered ONLY When Explicitly Renamed, Editing, or Flagged) */}

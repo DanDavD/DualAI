@@ -30,6 +30,36 @@ export interface TranslationManagerCallbacks {
   onQuotaExhausted?: (message: string) => void
 }
 
+function isLikelySameLanguagePoisoning(
+  sourceText: string,
+  translatedText: string,
+  sourceLang: string,
+  targetLang: string
+): boolean {
+  const srcBase = sourceLang.trim().toLowerCase().split(/[-_]/)[0]
+  const tgtBase = targetLang.trim().toLowerCase().split(/[-_]/)[0]
+  if (!srcBase || !tgtBase || srcBase === tgtBase) return false
+
+  const extractWords = (txt: string): string[] =>
+    txt
+      .replace(/\b[a-z](?:-[a-z]){1,}\b/gi, ' ')
+      .toLowerCase()
+      .replace(/[^\p{L}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2)
+
+  const srcWords = extractWords(sourceText)
+  const outWords = extractWords(translatedText)
+  if (srcWords.length < 4 || outWords.length < 4) return false
+
+  const srcSet = new Set(srcWords)
+  let shared = 0
+  for (const w of outWords) {
+    if (srcSet.has(w)) shared += 1
+  }
+  return shared / outWords.length >= 0.75
+}
+
 export class TranslationManager {
   private callbacks: TranslationManagerCallbacks
   private gatewayEngine: GatewayTranslationEngine | null = null
@@ -145,8 +175,8 @@ export class TranslationManager {
           id: `turn-${utterance.id}`,
           channelId: utterance.channelId,
           speakerLabel: utterance.speakerLabel,
-          sourceLang: effectiveSourceLang,
-          targetLang,
+          sourceLang: result.sourceLang || effectiveSourceLang,
+          targetLang: result.targetLang || targetLang,
           sourceText: utterance.text,
           translatedText: result.translatedText,
           domainId,
@@ -178,6 +208,67 @@ export class TranslationManager {
     )
   }
 
+  /**
+   * Translates a newly finalized sentence delta within an open paragraph without cancelling
+   * earlier in-flight sentence deltas for the same paragraph (O(N) token scaling, flat <1s latency).
+   */
+  public async translateSentenceDelta(params: {
+    deltaUtterance: TranscriptUtterance
+    domainId: DomainId
+    targetLang: string
+    operatingMode?: 'translate' | 'conversation'
+    sourceLangOverride?: string
+    extraContextTurns?: DialogueTurn[]
+    onComplete: (result: TranslationResult) => void
+    onError: (err: Error) => void
+  }): Promise<void> {
+    const {
+      deltaUtterance,
+      domainId,
+      targetLang,
+      operatingMode,
+      sourceLangOverride,
+      extraContextTurns,
+      onComplete,
+      onError
+    } = params
+
+    const deltaCallbacks: TranslationCallbacks = {
+      onStart: () => {},
+      onToken: () => {},
+      onComplete: (result) => onComplete(result),
+      onTelemetry: (telemetry) => this.callbacks.onTelemetry(telemetry),
+      onError: (err) => {
+        console.warn('[DUALAI] Sentence-delta translation warning:', err.message)
+        onError(err)
+      }
+    }
+
+    const combinedHistory =
+      extraContextTurns && extraContextTurns.length > 0
+        ? [...this.dialogueHistory, ...extraContextTurns]
+        : this.dialogueHistory
+
+    if (this.gatewayEngine) {
+      await this.gatewayEngine.translateStream(
+        deltaUtterance,
+        domainId,
+        targetLang,
+        combinedHistory,
+        deltaCallbacks,
+        {
+          isDraft: true,
+          nonCancellingDelta: true,
+          operatingMode,
+          sourceLangOverride
+        }
+      )
+      return
+    }
+
+    await this.simulatedEngine.translateStream(deltaUtterance, domainId, targetLang, deltaCallbacks)
+  }
+
   public promoteDraftToFinal(channelId: ChannelId, utteranceId: string): boolean {
     return this.gatewayEngine?.promoteDraftToFinal(channelId, utteranceId) ?? false
   }
@@ -187,6 +278,17 @@ export class TranslationManager {
   }
 
   public appendDialogueTurn(turn: DialogueTurn): void {
+    if (
+      isLikelySameLanguagePoisoning(
+        turn.sourceText,
+        turn.translatedText,
+        turn.sourceLang,
+        turn.targetLang
+      )
+    ) {
+      // Prevent untranslated same-language echoes from poisoning future few-shot context
+      return
+    }
     this.dialogueHistory.push(turn)
     if (this.dialogueHistory.length > this.maxHistoryTurns) {
       this.dialogueHistory.shift()
