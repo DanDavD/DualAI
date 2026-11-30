@@ -202,6 +202,8 @@ export async function signInWithEmailPassword(
         authMode: 'supabase'
       }
     }
+    await sb.auth.signOut({ scope: 'others' }).catch(() => undefined)
+    await claimGatewaySession(session.accessToken)
     await saveEncryptedSession(session)
     const snapshot = await fetchAuthoritativeQuota(session.accessToken)
     return {
@@ -244,6 +246,7 @@ export async function signInWithEmailPassword(
     }
   }
 
+  await claimGatewaySession(session.accessToken)
   await saveEncryptedSession(session)
   return {
     emailVerificationRequired: false,
@@ -364,6 +367,8 @@ export async function signInWithOAuthProvider(provider: OAuthProvider): Promise<
       }
     }
 
+    await sb.auth.signOut({ scope: 'others' }).catch(() => undefined)
+    await claimGatewaySession(session.accessToken)
     await saveEncryptedSession(session)
     const snapshot = await fetchAuthoritativeQuota(session.accessToken)
     return {
@@ -452,6 +457,7 @@ export async function refreshSessionToken(
           authMode: 'supabase'
         }
       }
+      await claimGatewaySession(nextSession.accessToken).catch(() => undefined)
       await saveEncryptedSession(nextSession)
       return nextSession
     } catch {
@@ -482,10 +488,73 @@ export async function refreshSessionToken(
       expiresAtMs: data.expiresAtMs,
       user: data.user || currentSession.user
     }
+    await claimGatewaySession(nextSession.accessToken).catch(() => undefined)
     await saveEncryptedSession(nextSession)
     return nextSession
   } catch {
     return null
+  }
+}
+
+/**
+ * Claims this client device session as the authoritative active session on Cloud Gateway.
+ * Instantly revokes prior device sessions and disconnects any streaming WebSockets on other devices.
+ */
+export async function claimGatewaySession(
+  accessToken: string,
+  deviceLabel?: string
+): Promise<{ ok: boolean; supersededPrevious?: boolean }> {
+  try {
+    const response = await fetch(`${GATEWAY_BASE_URL}/v1/auth/claim-session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        deviceLabel:
+          deviceLabel || (typeof navigator !== 'undefined' ? navigator.userAgent : 'desktop')
+      })
+    })
+    if (!response.ok) return { ok: false }
+    const data = (await response.json().catch(() => ({}))) as {
+      ok?: boolean
+      supersededPrevious?: boolean
+    }
+    return { ok: true, supersededPrevious: Boolean(data.supersededPrevious) }
+  } catch {
+    return { ok: false }
+  }
+}
+
+/**
+ * Checks whether this local device's session remains the active authoritative session on Gateway.
+ * Returns superseded: true when the user signs in on another device.
+ */
+export async function checkSessionStatus(
+  accessToken: string
+): Promise<{ valid: boolean; superseded?: boolean; code?: string; message?: string }> {
+  try {
+    const response = await fetch(`${GATEWAY_BASE_URL}/v1/auth/session-status`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    })
+    if (response.status === 401) {
+      const data = (await response.json().catch(() => ({}))) as {
+        code?: string
+        message?: string
+      }
+      if (data.code === 'SESSION_SUPERSEDED') {
+        return { valid: false, superseded: true, code: 'SESSION_SUPERSEDED', message: data.message }
+      }
+      return { valid: false, superseded: false, code: 'UNAUTHORIZED', message: data.message }
+    }
+    return { valid: response.ok }
+  } catch {
+    // Network offline; do not invalidate local session
+    return { valid: true }
   }
 }
 
@@ -531,7 +600,16 @@ export async function fetchAuthoritativeQuota(
   })
 
   if (!response.ok) {
-    throw new Error(`Quota authorization failed (${response.status}).`)
+    const errBody = (await response.json().catch(() => ({}))) as {
+      code?: string
+      message?: string
+    }
+    const err = new Error(
+      errBody.message || `Quota authorization failed (${response.status}).`
+    )
+    ;(err as Error & { code?: string; status?: number }).code = errBody.code
+    ;(err as Error & { code?: string; status?: number }).status = response.status
+    throw err
   }
 
   const data = (await response.json()) as {

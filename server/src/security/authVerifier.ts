@@ -18,6 +18,14 @@ export interface AuthenticatedUser {
   expiresAtMs?: number
 }
 
+export interface ActiveDeviceSession {
+  userId: string
+  sessionId: string
+  tokenDigest: string
+  claimedAtMs: number
+  deviceLabel?: string
+}
+
 interface CachedAuthEntry {
   user: AuthenticatedUser
   expiresAtMs: number
@@ -30,6 +38,7 @@ interface DevJwtPayload {
   iat: number
   exp: number
   iss: string
+  session_id?: string
 }
 
 function base64UrlEncode(input: Buffer | string): string {
@@ -51,6 +60,9 @@ export class AuthVerifier {
   private config: GatewayConfig
   private cache: Map<string, CachedAuthEntry> = new Map()
   private revokedTokens: Map<string, number> = new Map()
+  private supersededTokenDigests: Set<string> = new Set()
+  private activeUserSessions: Map<string, ActiveDeviceSession> = new Map()
+  private onSessionSupersededCallback?: (userId: string, prevSession: ActiveDeviceSession) => void
   private readonly cacheTtlMs = 45_000
   private readonly defaultRevocationTtlMs = 12 * 60 * 60 * 1000
 
@@ -95,6 +107,12 @@ export class AuthVerifier {
     )
     this.revokedTokens.set(digest, retainUntil)
 
+    for (const [uid, active] of this.activeUserSessions.entries()) {
+      if (active.tokenDigest === digest) {
+        this.activeUserSessions.delete(uid)
+      }
+    }
+
     if (this.config.supabaseUrl && this.config.supabaseServiceRoleKey) {
       try {
         const url = `${this.config.supabaseUrl.replace(/\/$/, '')}/auth/v1/logout`
@@ -111,6 +129,82 @@ export class AuthVerifier {
     }
   }
 
+  public extractSessionIdFromJwt(token: string): string {
+    try {
+      const parts = token.split('.')
+      if (parts.length === 3) {
+        const payload = JSON.parse(base64UrlDecode(parts[1])) as {
+          session_id?: string
+          jti?: string
+          sub?: string
+        }
+        if (typeof payload.session_id === 'string' && payload.session_id.trim()) {
+          return payload.session_id.trim()
+        }
+        if (typeof payload.jti === 'string' && payload.jti.trim()) {
+          return payload.jti.trim()
+        }
+      }
+    } catch {
+      // Fallback to token hash
+    }
+    return this.hashToken(token)
+  }
+
+  public setOnSessionSuperseded(
+    cb: (userId: string, prevSession: ActiveDeviceSession) => void
+  ): void {
+    this.onSessionSupersededCallback = cb
+  }
+
+  public claimActiveSession(
+    userId: string,
+    token: string,
+    options?: { deviceLabel?: string }
+  ): { supersededPrevious: boolean; sessionId: string } {
+    const sessionId = this.extractSessionIdFromJwt(token)
+    const tokenDigest = this.hashToken(token)
+    const existing = this.activeUserSessions.get(userId)
+
+    let supersededPrevious = false
+    if (existing) {
+      if (existing.sessionId !== sessionId && existing.tokenDigest !== tokenDigest) {
+        supersededPrevious = true
+        const oldDigest = existing.tokenDigest
+        this.cache.delete(oldDigest)
+        this.revokedTokens.set(oldDigest, Date.now() + this.defaultRevocationTtlMs)
+        this.supersededTokenDigests.add(oldDigest)
+        try {
+          this.onSessionSupersededCallback?.(userId, existing)
+        } catch (cbErr) {
+          console.warn('[DUALAI-GATEWAY] onSessionSuperseded callback error:', cbErr)
+        }
+      }
+    }
+
+    this.activeUserSessions.set(userId, {
+      userId,
+      sessionId,
+      tokenDigest,
+      deviceLabel: options?.deviceLabel,
+      claimedAtMs: Date.now()
+    })
+
+    return { supersededPrevious, sessionId }
+  }
+
+  public isSessionSuperseded(userId: string, token: string): boolean {
+    const active = this.activeUserSessions.get(userId)
+    if (!active) return false
+    const sessionId = this.extractSessionIdFromJwt(token)
+    const tokenDigest = this.hashToken(token)
+    return active.sessionId !== sessionId && active.tokenDigest !== tokenDigest
+  }
+
+  public getActiveSession(userId: string): ActiveDeviceSession | null {
+    return this.activeUserSessions.get(userId) ?? null
+  }
+
   public isTokenRevoked(token: string): boolean {
     const digest = this.hashToken(token)
     const exp = this.revokedTokens.get(digest)
@@ -120,6 +214,11 @@ export class AuthVerifier {
       return false
     }
     return true
+  }
+
+  public isTokenSuperseded(token: string): boolean {
+    const digest = this.hashToken(token)
+    return this.supersededTokenDigests.has(digest)
   }
 
   /**
@@ -153,6 +252,7 @@ export class AuthVerifier {
 
     const nowSec = Math.floor(Date.now() / 1000)
     const expSec = nowSec + ttlSeconds
+    const sessionId = crypto.randomUUID()
     const headerPart = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
     const payloadPart = base64UrlEncode(
       JSON.stringify({
@@ -161,7 +261,8 @@ export class AuthVerifier {
         email_verified: emailVerified,
         iat: nowSec,
         exp: expSec,
-        iss: 'dualai-local-dev'
+        iss: 'dualai-local-dev',
+        session_id: sessionId
       } satisfies DevJwtPayload)
     )
 
@@ -196,6 +297,9 @@ export class AuthVerifier {
 
     const cached = this.cache.get(tokenDigest)
     if (cached && cached.expiresAtMs > Date.now()) {
+      if (this.isSessionSuperseded(cached.user.userId, token)) {
+        return null
+      }
       return cached.user
     }
 
@@ -203,6 +307,12 @@ export class AuthVerifier {
     if (this.config.supabaseUrl && this.config.supabaseServiceRoleKey) {
       const supabaseUser = await this.verifySupabaseToken(token)
       if (supabaseUser) {
+        if (this.isSessionSuperseded(supabaseUser.userId, token)) {
+          return null
+        }
+        if (!this.activeUserSessions.has(supabaseUser.userId)) {
+          this.claimActiveSession(supabaseUser.userId, token)
+        }
         this.cache.set(tokenDigest, {
           user: supabaseUser,
           expiresAtMs: Date.now() + this.cacheTtlMs
@@ -218,6 +328,12 @@ export class AuthVerifier {
     if (this.config.nodeEnv !== 'production') {
       const devUser = this.verifyDevToken(token)
       if (devUser) {
+        if (this.isSessionSuperseded(devUser.userId, token)) {
+          return null
+        }
+        if (!this.activeUserSessions.has(devUser.userId)) {
+          this.claimActiveSession(devUser.userId, token)
+        }
         this.cache.set(tokenDigest, {
           user: devUser,
           expiresAtMs: Date.now() + this.cacheTtlMs

@@ -29,6 +29,8 @@ export interface SttManagerCallbacks {
   onError: (channelId: ChannelId, error: Error) => void
   onQuotaUpdate?: (remainingSeconds: number, totalAllocatedSeconds: number) => void
   onQuotaExhausted?: (message: string) => void
+  onSessionSuperseded?: (message: string) => void
+  onConcurrencyLimit?: (message: string) => void
 }
 
 export interface SttRoutingConfig {
@@ -356,6 +358,8 @@ export class StreamingSttManager {
         ...callbacks,
         onQuotaUpdate: this.callbacks.onQuotaUpdate,
         onQuotaExhausted: this.callbacks.onQuotaExhausted,
+        onSessionSuperseded: this.callbacks.onSessionSuperseded,
+        onConcurrencyLimit: this.callbacks.onConcurrencyLimit,
         onUnifiedDraft: this.callbacks.onUnifiedDraft,
         onUnifiedCommit: this.callbacks.onUnifiedCommit,
         onUnifiedCommitUpdate: this.callbacks.onUnifiedCommitUpdate

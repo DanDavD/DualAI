@@ -485,11 +485,55 @@ function registerIpcHandlers(): void {
       }
       win.setMenuBarVisibility(false)
       win.once('ready-to-show', () => win.show())
-      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('did-fail-load', () => {
         if (!win.isDestroyed()) {
           win.destroy()
         }
+      })
+      const CHECKOUT_POPUP_HOSTS = new Set([
+        'paypal.com',
+        'www.paypal.com',
+        'sandbox.paypal.com',
+        'www.sandbox.paypal.com',
+        'pay.google.com',
+        'checkout.paddle.com',
+        'sandbox-checkout.paddle.com'
+      ])
+      win.webContents.setWindowOpenHandler((details) => {
+        try {
+          const popupUrl = new URL(details.url)
+          if (popupUrl.protocol === 'https:' && CHECKOUT_POPUP_HOSTS.has(popupUrl.hostname)) {
+            return {
+              action: 'allow',
+              overrideBrowserWindowOptions: {
+                width: 520,
+                height: 700,
+                autoHideMenuBar: true,
+                webPreferences: {
+                  partition: 'persist:dualai-checkout',
+                  sandbox: true,
+                  contextIsolation: true,
+                  nodeIntegration: false,
+                  webSecurity: true
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore malformed popup URL
+        }
+        return { action: 'deny' }
+      })
+      win.webContents.on('did-create-window', (childWin) => {
+        childWin.setMenuBarVisibility(false)
+        childWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+        childWin.webContents.on('will-navigate', (event, targetUrl) => {
+          try {
+            if (new URL(targetUrl).protocol !== 'https:') event.preventDefault()
+          } catch {
+            event.preventDefault()
+          }
+        })
       })
       const onNav = (_e: unknown, navUrl: string): void => {
         try {

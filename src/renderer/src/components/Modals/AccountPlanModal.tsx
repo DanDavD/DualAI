@@ -5,7 +5,7 @@
  * of verified-email auth, password reset, quota sync, and hosted checkout.
  */
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { initializePaddle, type Paddle } from '@paddle/paddle-js'
 import {
   X,
@@ -13,7 +13,6 @@ import {
   RefreshCw,
   Check,
   MailCheck,
-  ExternalLink,
   ArrowRight,
   Sparkles,
   CreditCard,
@@ -22,7 +21,7 @@ import {
   Eye,
   EyeOff
 } from 'lucide-react'
-import { PlanId } from '../../../../types/account'
+import { BillingPlan, PlanId } from '../../../../types/account'
 import { useSession } from '../../context/SessionContext'
 import {
   cancelActiveOAuthSignIn,
@@ -31,6 +30,12 @@ import {
   requestCustomerPortalSession
 } from '../../services/gatewayAuthService'
 import { GlassSegmentedControl } from '../UI/GlassSegmentedControl'
+import {
+  CheckoutPaymentStep,
+  getDefaultPaymentMethod,
+  PaymentTrustStrip,
+  PreferredPaymentMethod
+} from './PaymentMethodSelector'
 
 const GoogleGlyph: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
   <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
@@ -102,19 +107,64 @@ export const AccountPlanModal: React.FC = () => {
   const [showCancelConfirm, setShowCancelConfirm] = useState(false)
   const [isUpdatingSubscription, setIsUpdatingSubscription] = useState(false)
   const [paddleInstance, setPaddleInstance] = useState<Paddle | null>(null)
+  const [selectedCheckoutPlanId, setSelectedCheckoutPlanId] = useState<PlanId | null>(null)
+  const [selectedPaymentMethod, setSelectedPaymentMethod] =
+    useState<PreferredPaymentMethod>(getDefaultPaymentMethod)
+  const focusSyncCleanupRef = useRef<(() => void) | null>(null)
+
+  const clearPendingFocusSync = () => {
+    if (focusSyncCleanupRef.current) {
+      focusSyncCleanupRef.current()
+      focusSyncCleanupRef.current = null
+    }
+  }
+
+  const scheduleFocusBillingSync = () => {
+    clearPendingFocusSync()
+    const onFocusReturn = () => {
+      clearPendingFocusSync()
+      void refreshAccountQuota({ syncBilling: true }).catch(() => undefined)
+    }
+    window.addEventListener('focus', onFocusReturn, { once: true })
+    focusSyncCleanupRef.current = () => {
+      window.removeEventListener('focus', onFocusReturn)
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      clearPendingFocusSync()
+    }
+  }, [])
 
   useEffect(() => {
     if (!isAccountModalOpen) {
       setShowCancelConfirm(false)
+      setSelectedCheckoutPlanId(null)
+      clearPendingFocusSync()
       return
     }
     setErrorMessage(null)
     setStatusNotice(null)
     setShowCancelConfirm(false)
+    setSelectedCheckoutPlanId(null)
     if (authSession?.accessToken) {
       void refreshAccountQuota({ syncBilling: false }).catch(() => undefined)
     }
   }, [isAccountModalOpen, authSession?.accessToken, refreshAccountQuota])
+
+  useEffect(() => {
+    if (!isAccountModalOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (selectedCheckoutPlanId && !isCheckoutLoading) {
+        setSelectedCheckoutPlanId(null)
+        setCheckoutError(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isAccountModalOpen, selectedCheckoutPlanId, isCheckoutLoading])
 
   useEffect(() => {
     const clientToken = import.meta.env.VITE_PADDLE_CLIENT_TOKEN
@@ -244,7 +294,7 @@ export const AccountPlanModal: React.FC = () => {
     }
   }
 
-  const handleSelectPlan = async (planId: PlanId, planName: string) => {
+  const handleOpenPlanCheckoutStep = (planId: PlanId) => {
     if (planId === 'free_tier') return
     setCheckoutError(null)
     setCheckoutNotice(null)
@@ -260,29 +310,81 @@ export const AccountPlanModal: React.FC = () => {
       return
     }
 
+    setSelectedCheckoutPlanId(planId)
+  }
+
+  const handleConfirmPlanCheckout = async (
+    plan: BillingPlan,
+    cleanName: string,
+    options?: { forceBrowser?: boolean }
+  ) => {
+    if (plan.id === 'free_tier') return
+    setCheckoutError(null)
+    setCheckoutNotice(null)
+
+    if (!authSession) {
+      setSelectedCheckoutPlanId(null)
+      setSection('account')
+      setErrorMessage('Sign in or create a free account first to choose a plan.')
+      return
+    }
+    if (isUnverifiedSession) {
+      setSelectedCheckoutPlanId(null)
+      setSection('account')
+      setErrorMessage('Please verify your email address before upgrading.')
+      return
+    }
+
     setIsCheckoutLoading(true)
     try {
-      const result = await startPlanCheckout(planId, 'paddle')
+      const result = await startPlanCheckout(plan.id, 'paddle')
       if (!result.ok) {
-        setCheckoutError(result.error || `Unable to start upgrade for ${planName}.`)
+        setCheckoutError(result.error || `Unable to start upgrade for ${cleanName}.`)
         return
       }
       if (result.upgradedInPlace) {
         await refreshAccountQuota({ syncBilling: true }).catch(() => undefined)
+        setSelectedCheckoutPlanId(null)
         setCheckoutNotice(
-          result.message || `Your plan has been upgraded to ${planName}.`
+          result.message || `Your plan has been upgraded to ${cleanName}.`
         )
         return
       }
+
+      const useExternalBrowser =
+        Boolean(options?.forceBrowser) || selectedPaymentMethod !== 'card'
+
       if (result.checkoutUrl) {
-        const opened = window.electronAPI?.openCheckoutWindow
-          ? await window.electronAPI.openCheckoutWindow(result.checkoutUrl)
-          : false
-        if (!opened) {
+        if (useExternalBrowser) {
+          scheduleFocusBillingSync()
           window.open(result.checkoutUrl, '_blank')
+          const methodLabel =
+            selectedPaymentMethod === 'google_pay'
+              ? 'Google Pay'
+              : selectedPaymentMethod === 'apple_pay'
+                ? 'Apple Pay'
+                : selectedPaymentMethod === 'paypal'
+                  ? 'PayPal'
+                  : 'browser checkout'
+          setCheckoutNotice(
+            `Secure checkout opened in your browser for ${cleanName} (${methodLabel}). Your hours will sync automatically when you return.`
+          )
+        } else {
+          const opened = window.electronAPI?.openCheckoutWindow
+            ? await window.electronAPI.openCheckoutWindow(result.checkoutUrl)
+            : false
+          if (!opened) {
+            scheduleFocusBillingSync()
+            window.open(result.checkoutUrl, '_blank')
+          }
+          setCheckoutNotice(`Secure checkout opened for ${cleanName}.`)
         }
-        setCheckoutNotice(`Secure checkout opened for ${planName}.`)
-      } else if (paddleInstance && result.paddlePriceId) {
+      } else if (paddleInstance && (result.paddlePriceId || plan.paddlePriceId)) {
+        const resolvedPriceId = result.paddlePriceId || plan.paddlePriceId
+        if (!resolvedPriceId) {
+          setCheckoutError(`Unable to resolve catalog price for ${cleanName}.`)
+          return
+        }
         paddleInstance.Checkout.open({
           settings: {
             displayMode: 'overlay',
@@ -291,17 +393,19 @@ export const AccountPlanModal: React.FC = () => {
           },
           items: [
             {
-              priceId: result.paddlePriceId,
+              priceId: resolvedPriceId,
               quantity: 1
             }
           ],
-          customer: authSession?.user?.email ? { email: authSession.user.email } : undefined,
+          customer: authSession.user.email ? { email: authSession.user.email } : undefined,
           customData: {
             userId: authSession.user.userId,
-            planId: planId
+            planId: plan.id
           }
         })
-        setCheckoutNotice(`Secure checkout opened for ${planName}.`)
+        setCheckoutNotice(`Secure checkout opened for ${cleanName}.`)
+      } else {
+        setCheckoutError(`Unable to start checkout for ${cleanName}. Please try again.`)
       }
     } catch (err) {
       setCheckoutError(err instanceof Error ? err.message : 'Checkout could not be started.')
@@ -321,13 +425,8 @@ export const AccountPlanModal: React.FC = () => {
     try {
       const res = await requestCustomerPortalSession(authSession.accessToken)
       if (res.ok && res.portalUrl) {
+        scheduleFocusBillingSync()
         window.open(res.portalUrl, '_blank')
-        // Reconcile billing state automatically when the user returns from Paddle Customer Portal
-        const syncOnReturn = () => {
-          window.removeEventListener('focus', syncOnReturn)
-          void refreshAccountQuota({ syncBilling: true }).catch(() => undefined)
-        }
-        window.addEventListener('focus', syncOnReturn, { once: true })
       } else {
         setErrorMessage(
           res.error ||
@@ -463,6 +562,7 @@ export const AccountPlanModal: React.FC = () => {
             value={section}
             onChange={(next) => {
               setSection(next)
+              setSelectedCheckoutPlanId(null)
               setErrorMessage(null)
               setCheckoutError(null)
             }}
@@ -981,8 +1081,49 @@ export const AccountPlanModal: React.FC = () => {
             )
           ) : (
             /* ================================================================
-             * VIEW 2: 4 HORIZONTAL PLAN CARDS LEFT-TO-RIGHT
+             * VIEW 2: 4 HORIZONTAL PLAN CARDS OR INTERACTIVE CHECKOUT STEP
              * ================================================================ */
+            selectedCheckoutPlanId &&
+            authSession &&
+            availablePlans.some((p) => p.id === selectedCheckoutPlanId) ? (
+              (() => {
+                const chosenPlan = availablePlans.find((p) => p.id === selectedCheckoutPlanId)!
+                const chosenCleanName =
+                  chosenPlan.id === 'pro_40h'
+                    ? 'Pro'
+                    : chosenPlan.id === 'pro_plus_70h'
+                      ? 'Pro+'
+                      : 'Unlimited'
+                const isInPlaceUpgrade = Boolean(
+                  hasActiveSubscription &&
+                    !isPausedSubscription &&
+                    accountSubscription?.planId &&
+                    accountSubscription.planId !== chosenPlan.id
+                )
+
+                return (
+                  <CheckoutPaymentStep
+                    plan={chosenPlan}
+                    cleanPlanName={chosenCleanName}
+                    userEmail={authSession.user.email}
+                    isInPlaceUpgrade={isInPlaceUpgrade}
+                    selectedMethod={selectedPaymentMethod}
+                    onSelectMethod={setSelectedPaymentMethod}
+                    isLoading={isCheckoutLoading}
+                    checkoutError={checkoutError}
+                    checkoutNotice={checkoutNotice}
+                    onBack={() => {
+                      setSelectedCheckoutPlanId(null)
+                      setCheckoutError(null)
+                    }}
+                    onConfirmCheckout={(opts) =>
+                      void handleConfirmPlanCheckout(chosenPlan, chosenCleanName, opts)
+                    }
+                    onRefreshBalance={() => void refreshAccountQuota({ syncBilling: true })}
+                  />
+                )
+              })()
+            ) : (
             <div className="space-y-5">
               {/* Plans Header */}
               <div className="flex flex-wrap items-end justify-between gap-3">
@@ -995,6 +1136,9 @@ export const AccountPlanModal: React.FC = () => {
                   </p>
                 </div>
               </div>
+
+              {/* Immediately Visible Accepted Payment Methods & Security Trust Strip */}
+              <PaymentTrustStrip />
 
               {/* 4 Horizontal Cards Side-by-Side (Left -> Right) */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -1088,7 +1232,7 @@ export const AccountPlanModal: React.FC = () => {
                           <button
                             type="button"
                             disabled={isCheckoutLoading}
-                            onClick={() => void handleSelectPlan(plan.id, cleanName)}
+                            onClick={() => handleOpenPlanCheckoutStep(plan.id)}
                             className={`flex h-9 w-full items-center justify-center space-x-1.5 rounded-full text-xs font-semibold disabled:opacity-50 ${
                               isPopular
                                 ? 'glass-cta-start'
@@ -1096,7 +1240,7 @@ export const AccountPlanModal: React.FC = () => {
                             }`}
                           >
                             <span>Upgrade</span>
-                            <ExternalLink className="h-3 w-3 opacity-70" />
+                            <ArrowRight className="h-3.5 w-3.5 opacity-80" />
                           </button>
                         )}
                       </div>
@@ -1114,7 +1258,7 @@ export const AccountPlanModal: React.FC = () => {
                   <span>{checkoutNotice}</span>
                   <button
                     type="button"
-                    onClick={() => void refreshAccountQuota()}
+                    onClick={() => void refreshAccountQuota({ syncBilling: true })}
                     className="rounded-full bg-white/[0.1] px-3 py-1 text-[11px] font-medium text-white"
                   >
                     Refresh Balance
@@ -1162,6 +1306,7 @@ export const AccountPlanModal: React.FC = () => {
                 </a>
               </div>
             </div>
+            )
           )}
         </div>
       </div>

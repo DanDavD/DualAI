@@ -680,3 +680,57 @@ To achieve fluid simultaneous interpreting when Speaker A (e.g., English) is int
 ### Consequences
 * **Positive:** Instant parallel handling of bilingual interruptions across both Main Workspace and Mini View; zero frozen `"Translating..."` rows under network stalls or upstream errors; 1:1 visual and typography parity between Compact Stacked and Mini View.
 * **Negative:** Requests exceeding 12s to connect or 10s without SSE tokens abort cleanly with `"Translation unavailable"` rather than waiting indefinitely.
+
+
+---
+
+## ADR-027: Liquid Glass Express Wallet Checkout Selector & Cross-Platform Paddle Routing
+
+### Status
+Accepted (Peer-Pair Reviewed under DUALAI-GOV-2026-V1)
+
+### Context
+Users upgrading inside the Electron desktop app saw only credit/debit card fields inside the isolated `checkoutWindow` (`BrowserWindow` with `partition: 'persist:dualai-checkout'` and `setWindowOpenHandler(() => ({ action: 'deny' }))`). Because Electron runs Chromium (no `ApplePaySession`), isolates the session from the user's Chrome Google Wallet, and denied PayPal authentication popups, Express Wallets (Apple Pay, Google Pay, PayPal) did not appear despite being enabled on Paddle Billing.
+
+### Decision
+1. **Apple Liquid Glass Trust Strip & Payment Method Selector (`PaymentMethodSelector.tsx`, `AccountPlanModal.tsx`):**
+   - Display `PaymentTrustStrip` directly in the Plans & Pricing view showing crisp inline SVG marks for Google Pay, Apple Pay, PayPal, and Card alongside SSL encryption and 1-click cancellation assurances.
+   - Add an animated two-column `CheckoutPaymentStep` (`animate-glass-modal` / `animate-glass-pop`) with WAI-ARIA `role="radiogroup"` keyboard navigation (`Arrow` keys + roving `tabIndex`), platform-aware defaults (`apple_pay` on macOS, `google_pay` on Windows/Linux), and an Instant Prorated Upgrade view for active subscribers.
+2. **Smart Dual-Path Paddle Checkout Routing (`AccountPlanModal.tsx`, `server/src/index.ts`):**
+   - Connect all 4 payment methods to the authoritative Paddle Billing transaction endpoint (`/v1/billing/checkout-session`), returning both `paddlePriceId` and `paddleProductId` for `pro_40h`, `pro_plus_70h`, and `unlimited`.
+   - Route Express Wallets (`google_pay`, `apple_pay`, `paypal`) to the user's native system browser (`window.open` -> `shell.openExternal`) so Safari renders Apple Pay, Chrome/Edge renders Google Pay, and PayPal sessions work natively, with deterministic focus-return quota reconciliation (`scheduleFocusBillingSync` cleaned up on unmount/close).
+   - Keep `card` checkout fast in-app via `checkoutWindow` with an optional browser fallback link.
+3. **Hardened Electron Checkout Popup Allowlist (`src/main/index.ts`):**
+   - Replace blanket popup denial on `checkoutWindow` with a strict `https:` `CHECKOUT_POPUP_HOSTS` allowlist (PayPal, Google Pay, Paddle) running in sandboxed `webPreferences`, plus a `did-create-window` guard that denies nested child popups and blocks non-HTTPS navigation.
+
+### Consequences
+* **Positive:** Users immediately see and can pay with Google Pay, Apple Pay, PayPal, or Credit/Debit Card while preserving Paddle's $0.50 + 5% economics (avoiding 15% app-store commissions) and unified cross-platform Supabase/Paddle webhook fulfillment.
+* **Negative:** Express Wallet checkout opens a browser tab outside Electron; automatic focus-return billing sync and a manual Refresh Balance button keep the desktop app synchronized immediately upon return.
+
+
+---
+
+## ADR-028: Single Active Device Session Preemption & Multi-Device Lockout Prevention
+
+### Status
+Accepted (Peer-Pair Reviewed under DUALAI-GOV-2026-V1)
+
+### Context
+When a user logged into their account on a secondary device while a primary device remained open (or both devices attempted to begin interpretation simultaneously), the Gateway rate limiter previously returned `CONCURRENCY_LIMIT` (code 4003). Because neither device yielded the active session or notified the desktop audio engine, the audio capture loop on the rejected device continued buffering against a dead socket while the accepted device suffered reconnection churn, causing both desktop instances to freeze and lock up.
+
+### Decision
+1. **Authoritative Last-Login-Wins Device Preemption (`AuthVerifier.ts`, `server/src/index.ts`):**
+   - Track `activeUserSessions` in `AuthVerifier`. On sign-in (`/v1/auth/dev-signin`, PKCE callback, or `/v1/auth/claim-session`), the new device's token digest/session ID is registered as the sole active session for that account.
+   - Any prior device session for that user is marked superseded immediately. Supabase client calls `supabase.auth.signOut({ scope: 'others' })` to revoke older refresh tokens upstream.
+2. **Deterministic WebSocket Eviction (Code 4009 `SESSION_SUPERSEDED`):**
+   - If an old device has an active `/v1/stt` WebSocket stream when a new session is claimed, the Gateway immediately terminates the old socket with WebSocket close code `4009` (`WS_CLOSE_SESSION_SUPERSEDED`) and pushes `{ type: 'dualai_error', code: 'SESSION_SUPERSEDED' }`.
+   - The Gateway instantly frees all concurrency locks in `GatewayRateLimiter.releaseAllUserSessions(userId)` so the newly active device connects without 4003 collisions.
+3. **Graceful Desktop Audio Shutdown & Keychain Hygiene (`GatewaySttClient.ts`, `SessionContext.tsx`):**
+   - Upon receiving `SESSION_SUPERSEDED` (via 4009 WebSocket close, message frame, 401 HTTP response, periodic 12s heartbeat `/v1/auth/session-status`, or window focus sync):
+     - `SessionContext` invokes `handleSessionSuperseded()`, halting hardware audio capture, clearing speech gates, aborting accumulator timers, and unsetting `isAudioActive`.
+     - Wipes the encrypted session from OS Keychain (`clearEncryptedSession()`) and transitions cleanly to the Account Modal with a friendly, non-blocking alert ("Tu sesión se cerró porque iniciaste sesión en otro dispositivo").
+   - Pre-flight play checks (`startAudioEngine`) query authoritative session status before acquiring microphone hardware, preventing audio deadlock.
+
+### Consequences
+* **Positive:** Guaranteed single-active-device policy prevents unauthorized multi-user account sharing; zero frozen audio engines; seamless transition to the latest logged-in device; non-destructive user feedback.
+* **Negative:** An idle or active background device is cleanly logged out when the user signs into another device.

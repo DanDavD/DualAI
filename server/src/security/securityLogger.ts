@@ -13,6 +13,7 @@ export type SecurityEventName =
   | 'auth_disposable_email_blocked'
   | 'auth_token_refreshed'
   | 'auth_session_revoked'
+  | 'auth_session_superseded'
   | 'ws_origin_rejected'
   | 'http_origin_rejected'
   | 'tls_downgrade_rejected'
