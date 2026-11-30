@@ -27,6 +27,7 @@ import { SonioxSessionTelemetry } from '../telemetry/sonioxTelemetryRecorder.js'
 
 const WS_CLOSE_QUOTA_EXHAUSTED = 4002
 const WS_CLOSE_CONCURRENCY_LIMIT = 4003
+export const WS_CLOSE_SESSION_SUPERSEDED = 4009
 const WS_CLOSE_UPSTREAM_UNAVAILABLE = 4011
 
 const DEFAULT_SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket'

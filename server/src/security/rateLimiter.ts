@@ -86,6 +86,10 @@ export class GatewayRateLimiter {
     }
   }
 
+  public releaseAllUserSessions(userId: string): void {
+    this.activeSessions.delete(userId)
+  }
+
   public getActiveSessionCount(userId: string): number {
     return this.activeSessions.get(userId)?.size ?? 0
   }

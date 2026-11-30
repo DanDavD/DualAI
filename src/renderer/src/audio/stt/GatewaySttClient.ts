@@ -258,6 +258,8 @@ interface RelayedGatewayMessage {
 export interface GatewaySttExtraCallbacks {
   onQuotaUpdate?: (remainingSeconds: number, totalAllocatedSeconds: number) => void
   onQuotaExhausted?: (message: string) => void
+  onSessionSuperseded?: (message: string) => void
+  onConcurrencyLimit?: (message: string) => void
   onUnifiedDraft?: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommit?: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommitUpdate?: (snapshot: UnifiedTurnSnapshot) => void
@@ -390,11 +392,18 @@ export class GatewaySttClient {
           return
         }
 
-        // Authoritative server quota exhaustion or concurrency lock: do NOT auto-reconnect
+        // Authoritative server quota exhaustion, concurrency lock, or session superseded: do NOT auto-reconnect
         if (event.code === 4002) {
           this.updateState('error', 'Interpretation quota exhausted')
           this.callbacks.onQuotaExhausted?.(
             'Your interpretation hours have been used. Upgrade your plan to continue.'
+          )
+          return
+        }
+        if (event.code === 4009) {
+          this.updateState('error', 'Session closed from another device')
+          this.callbacks.onSessionSuperseded?.(
+            'Your session has been closed because you logged in from another device.'
           )
           return
         }
@@ -409,6 +418,9 @@ export class GatewaySttClient {
             return
           }
           this.updateState('error', 'Concurrent session limit reached')
+          this.callbacks.onConcurrencyLimit?.(
+            'Maximum concurrent sessions active on your account.'
+          )
           this.callbacks.onError(
             new Error('Maximum concurrent sessions active on your account.')
           )
@@ -525,6 +537,21 @@ export class GatewaySttClient {
         if (data.code === 'SERVER_RESTARTING') {
           // Graceful server rolling restart (HTTP/WS 1001): reconnect silently without flashing an error banner
           this.updateState('reconnecting', 'Reconnecting...')
+          return
+        }
+        if (data.code === 'SESSION_SUPERSEDED') {
+          this.updateState('error', 'Session closed from another device')
+          this.callbacks.onSessionSuperseded?.(
+            data.message || 'You have logged in from another device. This session has been closed.'
+          )
+          return
+        }
+        if (data.code === 'CONCURRENCY_LIMIT') {
+          this.updateState('error', 'Concurrent session limit reached')
+          this.callbacks.onConcurrencyLimit?.(
+            data.message || 'Maximum concurrent sessions active on your account.'
+          )
+          this.callbacks.onError(new Error(data.message || 'Concurrent session limit reached'))
           return
         }
         if (data.code === 'QUOTA_EXHAUSTED') {

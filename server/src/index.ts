@@ -11,7 +11,7 @@
 
 import http, { IncomingMessage, ServerResponse } from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { WebSocketServer } from 'ws'
+import { WebSocketServer, WebSocket } from 'ws'
 import { GatewayConfig, loadGatewayConfig, resolveActiveSttProvider } from './config.js'
 import { AuthVerifier } from './security/authVerifier.js'
 import { GatewayRateLimiter } from './security/rateLimiter.js'
@@ -136,6 +136,38 @@ export async function createGatewayServer(
   const securityLogger = new SecurityEventLogger({
     sink: onSecurityEvent,
     silentConsole: config.nodeEnv === 'test' && !onSecurityEvent
+  })
+
+  const activeWebSocketsByUserId = new Map<string, WebSocket>()
+
+  authVerifier.setOnSessionSuperseded((userId) => {
+    securityLogger.log({
+      level: 'info',
+      event: 'auth_session_superseded',
+      route: '/v1/auth/claim-session',
+      status: 200,
+      actorId: userId,
+      reason: 'User session claimed on newer device; superseded previous session'
+    })
+    const existingWs = activeWebSocketsByUserId.get(userId)
+    if (existingWs) {
+      try {
+        if (existingWs.readyState === WebSocket.OPEN) {
+          existingWs.send(
+            JSON.stringify({
+              type: 'dualai_error',
+              code: 'SESSION_SUPERSEDED',
+              message: 'Your session has been closed because you logged in from another device.'
+            })
+          )
+        }
+        existingWs.close(4009, 'SESSION_SUPERSEDED')
+      } catch {
+        // ignore close error
+      }
+      activeWebSocketsByUserId.delete(userId)
+    }
+    rateLimiter.releaseAllUserSessions(userId)
   })
 
   const server = http.createServer(async (req, res) => {
@@ -282,6 +314,7 @@ export async function createGatewayServer(
           emailVerified: parsed.emailVerified ?? true,
           ttlSeconds: parsed.ttlSeconds
         })
+        authVerifier.claimActiveSession(session.user.userId, session.accessToken)
         const quota = await quotaStore.getOrCreateUserQuota(session.user.userId)
         sendJson(res, 200, {
           accessToken: session.accessToken,
@@ -484,6 +517,21 @@ export async function createGatewayServer(
     const token = authVerifier.extractBearerToken(req.headers.authorization) || queryToken || ''
     const user = await authVerifier.verifyToken(token)
     if (!user) {
+      if (token && authVerifier.isTokenSuperseded(token)) {
+        securityLogger.log({
+          level: 'warn',
+          event: 'auth_unauthorized',
+          route: pathname,
+          status: 401,
+          actorId: clientIp,
+          reason: 'Session superseded on newer device'
+        })
+        sendJson(res, 401, {
+          code: 'SESSION_SUPERSEDED',
+          message: 'Session closed: You have logged in from another device.'
+        })
+        return
+      }
       securityLogger.log({
         level: 'warn',
         event: 'auth_unauthorized',
@@ -538,6 +586,7 @@ export async function createGatewayServer(
         const refreshed = authVerifier.mintDevSessionToken(user.email, user.userId, {
           emailVerified: user.emailVerified
         })
+        authVerifier.claimActiveSession(user.userId, refreshed.accessToken)
         securityLogger.log({
           level: 'info',
           event: 'auth_token_refreshed',
@@ -562,6 +611,52 @@ export async function createGatewayServer(
           authMode: user.authMode
         }
       })
+      return
+    }
+
+    // POST /v1/auth/claim-session (Enforces single active device session across accounts)
+    if (req.method === 'POST' && pathname === '/v1/auth/claim-session') {
+      try {
+        const raw = await readRawBody(req, MAX_JSON_BODY_BYTES)
+        const body =
+          raw.length > 0 ? (JSON.parse(raw.toString('utf-8')) as { deviceLabel?: string }) : {}
+        const claim = authVerifier.claimActiveSession(user.userId, token, {
+          deviceLabel: body.deviceLabel
+        })
+        sendJson(res, 200, {
+          ok: true,
+          active: true,
+          sessionId: claim.sessionId,
+          supersededPrevious: claim.supersededPrevious,
+          claimedAtMs: Date.now()
+        })
+      } catch {
+        const claim = authVerifier.claimActiveSession(user.userId, token)
+        sendJson(res, 200, {
+          ok: true,
+          active: true,
+          sessionId: claim.sessionId,
+          supersededPrevious: claim.supersededPrevious,
+          claimedAtMs: Date.now()
+        })
+      }
+      return
+    }
+
+    // GET /v1/auth/session-status (Heartbeat & pre-flight session check)
+    if (req.method === 'GET' && pathname === '/v1/auth/session-status') {
+      if (authVerifier.isSessionSuperseded(user.userId, token)) {
+        sendJson(res, 401, {
+          ok: false,
+          code: 'SESSION_SUPERSEDED',
+          message: 'Session closed: You have logged in from another device.'
+        })
+      } else {
+        sendJson(res, 200, {
+          ok: true,
+          active: true
+        })
+      }
       return
     }
 
@@ -850,15 +945,22 @@ export async function createGatewayServer(
 
     const user = await authVerifier.verifyToken(token)
     if (!user) {
+      const isSuperseded = token ? authVerifier.isTokenSuperseded(token) : false
       securityLogger.log({
         level: 'warn',
         event: 'auth_unauthorized',
         route: '/v1/stt',
         status: 401,
         actorId: clientIp,
-        reason: 'WebSocket upgrade rejected: invalid or revoked token'
+        reason: isSuperseded
+          ? 'WebSocket upgrade rejected: session superseded on another device'
+          : 'WebSocket upgrade rejected: invalid or revoked token'
       })
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
+      if (isSuperseded) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nX-DualAI-Error: SESSION_SUPERSEDED\r\n\r\n')
+      } else {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
+      }
       socket.destroy()
       return
     }
@@ -879,6 +981,13 @@ export async function createGatewayServer(
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
+      activeWebSocketsByUserId.set(user.userId, ws)
+      ws.once('close', () => {
+        if (activeWebSocketsByUserId.get(user.userId) === ws) {
+          activeWebSocketsByUserId.delete(user.userId)
+        }
+      })
+
       const activeStt = resolveActiveSttProvider(config)
       if (activeStt === 'soniox') {
         void handleSonioxWebSocketProxy({

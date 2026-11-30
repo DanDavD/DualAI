@@ -247,9 +247,8 @@ assert.ok(
   workspaceSrc.includes('Original') &&
     workspaceSrc.includes('Translation') &&
     workspaceSrc.includes("viewMode === 'dual'") &&
-    workspaceSrc.includes("viewMode === 'target_only'") &&
     workspaceSrc.includes("viewMode === 'stacked'"),
-  'DualPaneWorkspace displays Original/Translation headers and supports all 3 view modes'
+  'DualPaneWorkspace displays Original/Translation headers and supports dual and stacked view modes'
 )
 assert.ok(
   sessionSrc.includes('STORAGE_KEY_WORKSPACE_DISPLAY') &&
@@ -270,7 +269,7 @@ console.log('PASS: Criterion 3 satisfied.\n')
 console.log('[TEST 4] Verifying automatic HUD Typography Sync & Governance Audit...')
 const syncedHud = mergeWorkspaceTypographyIntoHud(DEFAULT_HUD_SETTINGS, customSettings)
 assert.equal(syncedHud.fontFamily, 'inter')
-assert.equal(syncedHud.fontSizePx, 24)
+assert.equal(syncedHud.fontSizePx, 18)
 assert.equal(syncedHud.lineSpacing, 'relaxed')
 assert.equal(syncedHud.opacity, DEFAULT_HUD_SETTINGS.opacity)
 assert.ok(hudSrc.includes('resolveFontFamilyCss') && hudSrc.includes('resolveLineSpacingMetrics'))

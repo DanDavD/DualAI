@@ -70,6 +70,8 @@ import {
 } from '../utils/typographyPreferences'
 import {
   cancelUserSubscription,
+  checkSessionStatus,
+  claimGatewaySession,
   clearEncryptedSession,
   computeSilentRefreshDelayMs,
   createBillingCheckoutSession,
@@ -532,6 +534,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const streamingTranslationsRef = useRef(streamingTranslations)
   const isAudioActiveRef = useRef(isAudioActive)
   const isCoughMutedRef = useRef(isCoughMuted)
+  const handleSessionSupersededRef = useRef<(reason?: string) => Promise<void>>(async () => {})
   const speechGatesRef = useRef<Record<ChannelId, SmartSpeechGate>>({
     channel_a: new SmartSpeechGate(),
     channel_b: new SmartSpeechGate()
@@ -1283,6 +1286,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (/restarting|reconnecting/i.test(err.message)) {
             return
           }
+          if (/concurrent/i.test(err.message)) {
+            engineRef.current?.stop()
+            speechGatesRef.current.channel_a.reset()
+            speechGatesRef.current.channel_b.reset()
+            setIsAudioActive(false)
+          }
           setPipelineErrorMessage(
             `Connection interrupted (${err.message}). Check your internet connection or sign in again under Account.`
           )
@@ -1312,6 +1321,26 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             prev ? { ...prev, remainingSeconds: 0, subscriptionStatus: 'exhausted' } : prev
           )
           setPipelineErrorMessage(message)
+          setIsAccountModalOpen(true)
+        },
+        onSessionSuperseded: (message) => {
+          void handleSessionSupersededRef.current(
+            message ||
+              'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+          )
+        },
+        onConcurrencyLimit: (_msg) => {
+          flushAndStopClientTelemetry()
+          engineRef.current?.stop()
+          speechGatesRef.current.channel_a.reset()
+          speechGatesRef.current.channel_b.reset()
+          sttManagerRef.current?.stop()
+          accumulator.reset()
+          clearDraftTimers()
+          setIsAudioActive(false)
+          setPipelineErrorMessage(
+            'Se detectó otra sesión activa interpretando al mismo tiempo. Solo puedes interpretar en un dispositivo a la vez.'
+          )
           setIsAccountModalOpen(true)
         }
       },
@@ -1545,15 +1574,18 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return
         }
       } catch (authErr) {
+        const errObj = authErr as Error & { code?: string; status?: number }
         const msg = authErr instanceof Error ? authErr.message : String(authErr)
-        if (msg.includes('401')) {
-          await clearEncryptedSession()
-          setAuthSession(null)
-          setAccountQuota(null)
-          sttManagerRef.current?.setAccessToken(null)
-          translationManagerRef.current?.setAccessToken(null)
-          setPipelineErrorMessage('Your session token expired. Please sign in again under Account.')
-          setIsAccountModalOpen(true)
+        if (errObj.code === 'SESSION_SUPERSEDED' || msg.includes('SESSION_SUPERSEDED')) {
+          void handleSessionSupersededRef.current(
+            'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+          )
+          return
+        }
+        if (msg.includes('401') || errObj.status === 401) {
+          void handleSessionSupersededRef.current(
+            'Tu sesión expiró o fue cerrada. Inicia sesión nuevamente en tu cuenta.'
+          )
           return
         }
         setPipelineErrorMessage(
@@ -1685,6 +1717,63 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setDraftTranslationB(null)
     setStreamingTranslations({})
   }, [clearDraftTimers])
+
+  const handleSessionSuperseded = useCallback(
+    async (
+      reason: string = 'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+    ) => {
+      console.warn('[DUALAI] Session superseded on another device. Shutting down gracefully.')
+      stopAudioEngine()
+      await clearEncryptedSession()
+      setAuthSession(null)
+      setAccountQuota(null)
+      setAccountSubscription(null)
+      sttManagerRef.current?.setAccessToken(null)
+      translationManagerRef.current?.setAccessToken(null)
+      setPipelineErrorMessage(reason)
+      setIsAccountModalOpen(true)
+    },
+    [stopAudioEngine]
+  )
+  handleSessionSupersededRef.current = handleSessionSuperseded
+
+  // Proactive Multi-Device Session Heartbeat & Window Focus Sync
+  useEffect(() => {
+    if (!authSession?.accessToken) return
+
+    let cancelled = false
+
+    const checkActiveDeviceSession = async (): Promise<void> => {
+      if (cancelled || !authSession?.accessToken) return
+      try {
+        const status = await checkSessionStatus(authSession.accessToken)
+        if (cancelled) return
+        if (status.superseded) {
+          void handleSessionSuperseded(
+            status.message ||
+              'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+          )
+        }
+      } catch {
+        // Network offline; retain offline state
+      }
+    }
+
+    const intervalTimer = setInterval(() => {
+      void checkActiveDeviceSession()
+    }, 12_000)
+
+    const onWindowFocus = (): void => {
+      void checkActiveDeviceSession()
+    }
+    window.addEventListener('focus', onWindowFocus)
+
+    return () => {
+      cancelled = true
+      clearInterval(intervalTimer)
+      window.removeEventListener('focus', onWindowFocus)
+    }
+  }, [authSession?.accessToken, handleSessionSuperseded])
 
   // Re-initialize hardware capture cleanly if user switches AudioRouteMode mid-session
   const prevAudioRouteRef = useRef<AudioRouteMode>(audioRoute)
@@ -2082,13 +2171,20 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSttProvider('soniox-unified')
       setTranslationProvider('soniox-unified')
       try {
+        await claimGatewaySession(saved.accessToken).catch(() => undefined)
         const snapshot = await fetchAuthoritativeQuota(saved.accessToken)
         if (!active) return
         setAccountQuota(snapshot.quota)
         setAccountSubscription(snapshot.subscription)
         setAvailablePlans(snapshot.plans)
         writeAccountDisplayCache(saved.user.userId, snapshot.quota, snapshot.subscription)
-      } catch {
+      } catch (bootErr) {
+        const errObj = bootErr as Error & { code?: string; status?: number }
+        if (errObj.code === 'SESSION_SUPERSEDED') {
+          void handleSessionSuperseded(
+            'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+          )
+        }
         // Gateway may be offline during local cold start; keep cached encrypted session
       }
     })()

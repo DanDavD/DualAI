@@ -776,3 +776,38 @@ Eliminate idle and self-voice Soniox token waste, preserve OS-wide call hold mut
   3. Added `FETCH_TIMEOUT_MS` (12s), `SSE_INACTIVITY_TIMEOUT_MS` (10s), and empty-stream error detection in `GatewayTranslationEngine.ts`.
   4. Threaded `utteranceId` through `TranslationManager.onError`, cleared `streamingTranslations[utteranceId]` and emitted terminal `isInterim: false` Mini View updates on errors in `SessionContext.tsx`, and updated `TranslationCard.tsx` and `TeleprompterHud.tsx` to exit `"Translating..."` on terminal failure.
 * **Result:** All 6 failure modes resolved and locked with regression tests 4g–4h in `test_deepgram_pipeline.ts`; `typecheck`, `test_deepgram_pipeline` (5/5), `test_token_cost_optimization` (5/5), `test_soniox_unified_engine` (5/5), `test_zero_trust_security` (9/9), `electron-vite build`, and `security:gate` all passed 100%.
+
+
+---
+
+### INCIDENT 032: Express Wallets (Apple Pay, Google Pay, PayPal) Hidden Inside Electron Checkout Window
+
+* **Date:** 2026-11-28
+* **Severity:** Medium (Conversion & Billing UX)
+* **Situation:** When clicking Upgrade inside the DualAI Electron desktop app, Paddle Checkout opened inside an isolated `BrowserWindow` (`partition: 'persist:dualai-checkout'`) with `setWindowOpenHandler(() => ({ action: 'deny' }))`. As a result, Apple Pay could not render (Chromium lacks `ApplePaySession`), Google Pay had no signed-in browser wallet session, and PayPal popups were blocked — leaving users with card-only entry and causing trust friction.
+* **Task:** Surface Google Pay, Apple Pay, PayPal, and Credit/Debit Card intuitively in the Apple Liquid Glass design system, wire all 4 methods to the authoritative Paddle Product/Price IDs, and ensure wallets actually render and complete cleanly on both macOS and Windows.
+* **Action:**
+  1. Created `src/renderer/src/components/Modals/PaymentMethodSelector.tsx` with `PaymentTrustStrip` (immediately visible on Plans & Pricing) and `CheckoutPaymentStep` (two-column Order Summary + WAI-ARIA `role="radiogroup"` selector with roving `tabIndex`, arrow-key navigation, `focus-visible` rings, and 120fps Apple spring animations).
+  2. Wired `AccountPlanModal.tsx` to route Express Wallets (`google_pay`, `apple_pay`, `paypal`) to the user's native system browser with zero-leak `scheduleFocusBillingSync()` cleanup, while keeping `card` instant in-app (with an optional browser link).
+  3. Updated `server/src/index.ts` to include `paddleProductId` alongside `paddlePriceId` in `/v1/billing/checkout-session`.
+  4. Hardened `src/main/index.ts` `checkoutWindow` with a strict HTTPS `CHECKOUT_POPUP_HOSTS` allowlist and `did-create-window` child popup/navigation lock.
+* **Result:** UX Reviewer and Code Reviewer findings (untracked focus listener in Customer Portal, nested popup escape in Electron, WAI-ARIA arrow navigation, focus-visible rings, narrow-viewport padding) were all resolved; `pnpm run typecheck`, `tsc -p server/tsconfig.json`, `pnpm run build`, `test_card18_deployment_checkout.ts`, `test_paddle_fulfillment_provisioning.ts`, `test_zero_trust_security.ts`, and `pnpm run security:gate` all passed 100%.
+
+
+---
+
+### INCIDENT 033: Multi-Device Concurrency Lockout & Graceful Preemption Architecture
+
+* **Date:** 2026-11-29
+* **Severity:** High (Crash, Concurrency & Critical UX)
+* **Situation:** When a user signed into their account on a secondary device while a primary device was active and subsequently triggered transcription/translation playback simultaneously on both devices, the Gateway rejected the secondary connection with `4003 CONCURRENCY_LIMIT`. The rejection left the client audio engine running in an unconsumed capture loop, freezing the Electron renderer and creating an irrecoverable multi-device lockout where neither device could function.
+* **Task:** Implement single active session preemption ("Last login wins") across both the Cloudflare/Node Gateway and the Electron client. Ensure signing in on a new device gracefully invalidates all previous sessions, immediately terminates stale streaming WebSockets, frees concurrency locks, stops audio hardware pipelines cleanly, and presents an informative UI dialog without freezing or deadlocking.
+* **Action:**
+  1. Updated `server/src/security/authVerifier.ts` with active device session tracking (`claimActiveSession`, `isSessionSuperseded`, `isTokenSuperseded`, and `supersededTokenDigests` digest caching).
+  2. Implemented active session preemption hooks in `server/src/index.ts`: when a new device claims a session, existing WebSockets for that user are terminated with WebSocket close code `4009` (`WS_CLOSE_SESSION_SUPERSEDED`) alongside an authoritative `{ type: 'dualai_error', code: 'SESSION_SUPERSEDED' }` control frame, and concurrency rate limiters are immediately flushed (`releaseAllUserSessions`).
+  3. Added `POST /v1/auth/claim-session` and `GET /v1/auth/session-status` Gateway endpoints, rejecting superseded tokens with explicit HTTP `401 SESSION_SUPERSEDED`.
+  4. Updated `src/renderer/src/services/gatewayAuthService.ts` to call Supabase `sb.auth.signOut({ scope: 'others' })` upon email and OAuth authentication, and immediately claim the gateway session.
+  5. Hardened `GatewaySttClient.ts` and `StreamingSttManager.ts` to recognize close code `4009`, permanently halting automatic reconnection and dispatching `onSessionSuperseded`.
+  6. Updated `SessionContext.tsx` with `handleSessionSuperseded`: immediately halts audio hardware via `stopAudioEngine()`, clears OS Keychain encrypted credentials, resets auth state, and displays a non-blocking informational modal. Added a 12-second periodic heartbeat and window focus check querying `/v1/auth/session-status`, plus pre-flight verification in `startAudioEngine`.
+* **Result:** Eliminated all multi-device deadlocks. All 7 test cases in `scripts/test_single_active_device_session.ts` passed. All regression suites (`test_zero_trust_security`, `test_deepgram_pipeline`, `test_soniox_unified_engine`, `test_token_cost_optimization`, `test_paddle_fulfillment_provisioning`, `test_card18_deployment_checkout`, `test_card16_typography_personalization`) passed 100%. TypeScript checks across web, server, and electron, production builds, and secret scans passed with zero errors.
+
