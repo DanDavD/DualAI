@@ -3,7 +3,8 @@ import {
   ArrowRightLeft,
   PictureInPicture2,
   Settings,
-  MousePointerClick
+  MousePointerClick,
+  StickyNote
 } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
 import { LanguageSelector } from '../SubHeader/LanguageSelector'
@@ -37,7 +38,10 @@ export const Header: React.FC = () => {
     isHudOpen,
     hudSettings,
     toggleHud,
-    updateHudSettings
+    updateHudSettings,
+    isStickyNoteOpen,
+    hasStickyNoteContent,
+    toggleStickyNote
   } = useSession()
 
   const toolbarRef = useRef<HTMLElement>(null)
@@ -113,11 +117,49 @@ export const Header: React.FC = () => {
         isMac ? 'pl-[80px] pr-3.5' : isWin ? 'pl-3.5 pr-[148px]' : 'px-3.5'
       }`}
     >
-      {/* LEFT CLUSTER: Calm App Identity & Live Acoustic Status Pill */}
-      <div className="app-no-drag flex items-center space-x-2.5 shrink-0">
+      {/* LEFT CLUSTER: Calm App Identity, Top-Left Quick Notes Toggle & Live Acoustic Status Pill */}
+      <div className="app-no-drag flex items-center space-x-2 shrink-0">
         <span className="hidden md:inline text-[13px] font-semibold tracking-tight text-white/85">
           DualAI
         </span>
+
+        {/* Compact Top-Left Interpreter Sticky Note Toggle */}
+        <div className="flex items-center" data-tour-id="quick-notes">
+          <GlassTooltip
+            label="Quick Notes"
+            description={
+              isStickyNoteOpen
+                ? 'Hide quick notes scratchpad'
+                : 'Jot down addresses, phone numbers & codes'
+            }
+            shortcut="Cmd+B"
+            align="left"
+          >
+            <button
+              type="button"
+              data-toolbar-item="true"
+              onClick={toggleStickyNote}
+              aria-pressed={isStickyNoteOpen}
+              aria-label={isStickyNoteOpen ? 'Hide Quick Notes' : 'Show Quick Notes'}
+              className={`glass-control-hover relative flex h-7 items-center space-x-1.5 rounded-full px-2 text-[11px] font-medium focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-amber/60 ${
+                isStickyNoteOpen
+                  ? 'bg-accent-amber/15 text-accent-amber border border-accent-amber/35'
+                  : hasStickyNoteContent
+                    ? 'bg-white/[0.06] text-white/85 border border-white/[0.1] hover:text-white'
+                    : 'text-white/60 border border-transparent hover:text-white'
+              }`}
+            >
+              <StickyNote className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span className="hidden xl:inline">Notes</span>
+              {hasStickyNoteContent && !isStickyNoteOpen && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-accent-amber"
+                />
+              )}
+            </button>
+          </GlassTooltip>
+        </div>
 
         {/* Plain-English Live Status Indicator */}
         <div

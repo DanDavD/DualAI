@@ -2,6 +2,7 @@ import React from 'react'
 import { SessionProvider } from './context/SessionContext'
 import { Header } from './components/Header/Header'
 import { DualPaneWorkspace } from './components/Workspace/DualPaneWorkspace'
+import { StickyNotePad } from './components/Workspace/StickyNotePad'
 import { FloatingTransportPill } from './components/Footer/FloatingTransportPill'
 import { GlossaryModal } from './components/Modals/GlossaryModal'
 import { SettingsModal } from './components/Modals/SettingsModal'
@@ -14,10 +15,13 @@ const WorkspaceContent: React.FC = () => {
       {/* UNIFIED APPLE LIQUID GLASS TOP COMMAND BAR */}
       <Header />
 
-      {/* 100% FULL-HEIGHT READING & TRANSLATION CANVAS */}
-      <main className="flex-1 overflow-hidden flex flex-col">
-        <DualPaneWorkspace />
-      </main>
+      {/* 100% FULL-HEIGHT READING & TRANSLATION CANVAS + NON-OVERLAPPING TOP-LEFT STICKY NOTE RAIL */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        <StickyNotePad />
+        <main className="flex-1 min-w-0 overflow-hidden flex flex-col">
+          <DualPaneWorkspace />
+        </main>
+      </div>
 
       {/* FLOATING BOTTOM-RIGHT LIQUID GLASS START/STOP & MUTE PILL */}
       <FloatingTransportPill />

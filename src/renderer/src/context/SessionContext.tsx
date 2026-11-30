@@ -74,6 +74,15 @@ import {
   sanitizeWorkspaceDisplaySettings
 } from '../utils/typographyPreferences'
 import {
+  hasNonEmptyStickyNote,
+  isStickyNoteShortcut,
+  loadStickyNoteOpen,
+  loadStickyNoteText,
+  sanitizeStickyNoteText,
+  saveStickyNoteOpen,
+  saveStickyNoteText
+} from '../utils/stickyNoteStorage'
+import {
   cancelUserSubscription,
   checkSessionStatus,
   claimGatewaySession,
@@ -268,6 +277,15 @@ export interface SessionState {
   isProductTourOpen: boolean
   startProductTour: () => void
   closeProductTour: (markCompleted?: boolean) => void
+
+  // Compact Top-Left Interpreter Sticky Note State (Local-Only Zero-Trust Scratchpad)
+  isStickyNoteOpen: boolean
+  stickyNoteText: string
+  hasStickyNoteContent: boolean
+  toggleStickyNote: () => void
+  setStickyNoteOpen: (open: boolean) => void
+  setStickyNoteText: (text: string) => void
+  clearStickyNote: () => void
 
   // Actions
   setAudioRoute: (route: AudioRouteMode) => void
@@ -511,6 +529,62 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [shortcutBindings, setShortcutBindings] = useState<ShortcutBinding[]>(() =>
     loadJsonStorage<ShortcutBinding[]>(STORAGE_KEY_SHORTCUTS, DEFAULT_SHORTCUT_BINDINGS)
   )
+
+  // Compact Top-Left Interpreter Sticky Note State (Local-Only Scratchpad)
+  const [isStickyNoteOpen, setIsStickyNoteOpenState] = useState<boolean>(() => loadStickyNoteOpen())
+  const [stickyNoteText, setStickyNoteTextState] = useState<string>(() => loadStickyNoteText())
+  const stickyNoteTextRef = useRef<string>(stickyNoteText)
+  const stickyNoteSaveTimerRef = useRef<number | null>(null)
+  const hasStickyNoteContent = useMemo(
+    () => hasNonEmptyStickyNote(stickyNoteText),
+    [stickyNoteText]
+  )
+
+  const setStickyNoteOpen = useCallback((open: boolean) => {
+    setIsStickyNoteOpenState(open)
+    saveStickyNoteOpen(open)
+  }, [])
+
+  const toggleStickyNote = useCallback(() => {
+    setIsStickyNoteOpenState((prev) => {
+      const next = !prev
+      saveStickyNoteOpen(next)
+      return next
+    })
+  }, [])
+
+  const setStickyNoteText = useCallback((rawText: string) => {
+    const sanitized = sanitizeStickyNoteText(rawText)
+    stickyNoteTextRef.current = sanitized
+    setStickyNoteTextState(sanitized)
+    if (stickyNoteSaveTimerRef.current !== null) {
+      window.clearTimeout(stickyNoteSaveTimerRef.current)
+    }
+    stickyNoteSaveTimerRef.current = window.setTimeout(() => {
+      saveStickyNoteText(stickyNoteTextRef.current)
+      stickyNoteSaveTimerRef.current = null
+    }, 250)
+  }, [])
+
+  const clearStickyNote = useCallback(() => {
+    stickyNoteTextRef.current = ''
+    setStickyNoteTextState('')
+    if (stickyNoteSaveTimerRef.current !== null) {
+      window.clearTimeout(stickyNoteSaveTimerRef.current)
+      stickyNoteSaveTimerRef.current = null
+    }
+    saveStickyNoteText('')
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (stickyNoteSaveTimerRef.current !== null) {
+        window.clearTimeout(stickyNoteSaveTimerRef.current)
+        stickyNoteSaveTimerRef.current = null
+        saveStickyNoteText(stickyNoteTextRef.current)
+      }
+    }
+  }, [])
 
   const routingDecision = useMemo(
     () =>
@@ -2844,6 +2918,18 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         target?.closest('[role="dialog"], [role="listbox"], [role="menu"]')
       )
 
+      const anyModalOpen =
+        isSettingsModalOpen || isGlossaryModalOpen || isAccountModalOpen || isProductTourOpen
+
+      if (isStickyNoteShortcut(e) && !insideModalOrMenu && !anyModalOpen) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!e.repeat) {
+          toggleStickyNote()
+        }
+        return
+      }
+
       if (e.code === 'Space' && !isEditable && !insideModalOrMenu) {
         e.preventDefault()
         e.stopPropagation()
@@ -2855,7 +2941,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     window.addEventListener('keydown', handleKeyDown, { capture: true })
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true })
-  }, [toggleCoughMute])
+  }, [
+    toggleCoughMute,
+    toggleStickyNote,
+    isSettingsModalOpen,
+    isGlossaryModalOpen,
+    isAccountModalOpen,
+    isProductTourOpen
+  ])
 
   // Listen to Electron Global Background Shortcuts & HUD IPC Events
   useEffect(() => {
@@ -3066,6 +3159,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         isProductTourOpen,
         startProductTour,
         closeProductTour,
+        isStickyNoteOpen,
+        stickyNoteText,
+        hasStickyNoteContent,
+        toggleStickyNote,
+        setStickyNoteOpen,
+        setStickyNoteText,
+        clearStickyNote,
         setAudioRoute,
         setOperatingMode,
         setDomainId,

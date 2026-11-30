@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Languages,
+  StickyNote,
   Volume2,
   Sparkles,
   Columns2,
@@ -49,6 +50,19 @@ const VIEWPORT_MARGIN = 16
 const CARET_GAP = 14
 
 const TOUR_STEPS: TourStepDefinition[] = [
+  {
+    id: 'quick-notes',
+    targetId: 'quick-notes',
+    section: 'Top Bar',
+    title: 'Quick Notes Scratchpad',
+    description:
+      'Toggle a compact, private side notepad to jot down addresses, phone numbers, DOBs, and confirmation codes without covering the live interpretation panes.',
+    shortcut: 'CommandOrControl+B',
+    icon: StickyNote,
+    padding: 5,
+    radius: 9999,
+    preferredPlacement: 'bottom'
+  },
   {
     id: 'languages',
     targetId: 'languages',
