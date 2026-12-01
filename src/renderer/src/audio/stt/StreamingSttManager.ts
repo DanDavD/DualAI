@@ -24,6 +24,7 @@ export interface SttManagerCallbacks {
   onUnifiedDraft?: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommit?: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommitUpdate?: (snapshot: UnifiedTurnSnapshot) => void
+  onUnifiedDraftDiscard?: (channelId: ChannelId, turnId: string) => void
   onConnectionChange: (channelId: ChannelId, state: SttConnectionState, details?: string) => void
   onTelemetry: (telemetry: SttTelemetry) => void
   onError: (channelId: ChannelId, error: Error) => void
@@ -143,12 +144,13 @@ export class StreamingSttManager {
 
     if (!this.isRunning) return
 
-    const needsReconnectForEndpointingA =
-      endpointingChanged &&
-      !(this.clientA instanceof GatewaySttClient && this.clientA.getActiveProvider() === 'soniox-unified')
-    const needsReconnectForEndpointingB =
-      endpointingChanged &&
-      !(this.clientB instanceof GatewaySttClient && this.clientB.getActiveProvider() === 'soniox-unified')
+    const isSonioxProvider = (client: GatewaySttClient | SimulatedStreamingClient | null): boolean => {
+      if (!(client instanceof GatewaySttClient)) return false
+      const p = client.getActiveProvider()
+      return p === 'soniox-stt' || p === 'soniox-unified'
+    }
+    const needsReconnectForEndpointingA = endpointingChanged && !isSonioxProvider(this.clientA)
+    const needsReconnectForEndpointingB = endpointingChanged && !isSonioxProvider(this.clientB)
 
     if (
       langAChanged ||
@@ -175,7 +177,11 @@ export class StreamingSttManager {
   private reconnectChannel(channelId: ChannelId, enabled: boolean): void {
     if (channelId === 'channel_a') {
       if (this.clientA) {
-        this.clientA.disconnect()
+        if (this.clientA instanceof GatewaySttClient) {
+          this.clientA.disconnect({ flushActiveTurn: true })
+        } else {
+          this.clientA.disconnect()
+        }
         this.clientA = null
       }
       if (enabled) {
@@ -191,7 +197,11 @@ export class StreamingSttManager {
     } else {
       const hadExisting = Boolean(this.clientB)
       if (this.clientB) {
-        this.clientB.disconnect()
+        if (this.clientB instanceof GatewaySttClient) {
+          this.clientB.disconnect({ flushActiveTurn: true })
+        } else {
+          this.clientB.disconnect()
+        }
         this.clientB = null
       }
       if (enabled) {
@@ -362,7 +372,8 @@ export class StreamingSttManager {
         onConcurrencyLimit: this.callbacks.onConcurrencyLimit,
         onUnifiedDraft: this.callbacks.onUnifiedDraft,
         onUnifiedCommit: this.callbacks.onUnifiedCommit,
-        onUnifiedCommitUpdate: this.callbacks.onUnifiedCommitUpdate
+        onUnifiedCommitUpdate: this.callbacks.onUnifiedCommitUpdate,
+        onUnifiedDraftDiscard: this.callbacks.onUnifiedDraftDiscard
       })
     }
 

@@ -62,6 +62,7 @@ import {
   IncrementalTurnLedger,
   TurnDeltaDispatch
 } from '../translation/incrementalTurnLedger'
+import { SonioxLiveGeminiTranslator } from '../translation/sonioxLiveGeminiTranslator'
 import {
   resolvePipelineState,
   PipelineStateSnapshot
@@ -233,6 +234,7 @@ export interface SessionState {
   sttStatusB: SttConnectionState
   sttLatencyMs: number
   sttProvider:
+    | 'soniox-stt'
     | 'soniox-unified'
     | 'deepgram-nova-3'
     | 'deepgram-nova-2'
@@ -477,7 +479,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [sttStatusB, setSttStatusB] = useState<SttConnectionState>('disconnected')
   const [sttLatencyMs, setSttLatencyMs] = useState(0)
   const [sttProvider, setSttProvider] = useState<
-    'soniox-unified' | 'deepgram-nova-3' | 'deepgram-nova-2' | 'whisper-turbo' | 'simulated-stt'
+    | 'soniox-stt'
+    | 'soniox-unified'
+    | 'deepgram-nova-3'
+    | 'deepgram-nova-2'
+    | 'whisper-turbo'
+    | 'simulated-stt'
   >('simulated-stt')
   const [sttReconnectCount, setSttReconnectCount] = useState(0)
   const [utterances, setUtterances] = useState<TranscriptUtterance[]>([])
@@ -642,6 +649,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     Map<string, { committed: TranscriptUtterance; sourceLang: string; targetLang: string }>
   >(new Map())
   const turnLedgerRef = useRef<IncrementalTurnLedger>(new IncrementalTurnLedger())
+  const sonioxLiveTranslatorRef = useRef<SonioxLiveGeminiTranslator | null>(null)
 
   domainIdRef.current = domainId
   operatingModeRef.current = operatingMode
@@ -802,9 +810,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!channelId) {
         delete lastDraftRequestedRef.current[ch]
         draftResultRef.current[ch] = null
-        pendingCommitPromotionRef.current.clear()
-        turnLedgerRef.current.clearChannel()
       }
+    }
+    if (!channelId) {
+      pendingCommitPromotionRef.current.clear()
+      turnLedgerRef.current.clearChannel()
     }
   }, [])
 
@@ -1600,44 +1610,216 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     paragraphAccumulatorRef.current = accumulator
 
+    // Isolated Soniox STT-Only Live Gemini Streaming Engine (0% Deepgram workarounds!)
+    const sonioxLiveTranslator = new SonioxLiveGeminiTranslator({
+      dispatchClause: (req) => {
+        const clauseUtterance: TranscriptUtterance = {
+          id: req.clauseId,
+          channelId: req.channelId,
+          speakerId: req.speakerId,
+          speakerLabel: req.speakerLabel,
+          language: req.sourceLang,
+          text: req.sourceClauseText,
+          tokens: [],
+          isFinal: true,
+          timestampMs: req.timestampMs,
+          durationMs: 0,
+          averageConfidence: 0.96,
+          receivedAtMs: Date.now()
+        }
+        void translationManagerRef.current?.translateSentenceDelta({
+          deltaUtterance: clauseUtterance,
+          domainId: req.domainId,
+          targetLang: req.targetLang,
+          operatingMode: req.operatingMode,
+          sourceLangOverride: req.sourceLang,
+          extraContextTurns: req.priorClausesHistory,
+          trustSourceLang: true,
+          compactPrompt: true,
+          onToken: (_token, accumulatedText) => {
+            req.onToken(accumulatedText)
+          },
+          onComplete: (result) => {
+            req.onComplete(result)
+          },
+          onError: (err) => {
+            req.onError(err)
+          }
+        })
+      },
+      onLiveUpdate: (snap) => {
+        setTranslationProvider('gemini-2.0-flash')
+        if (snap.result.timeToFirstTokenMs > 0) {
+          setTranslationLatencyMs(snap.result.timeToFirstTokenMs)
+        }
+        if (snap.result.endToEndLatencyMs > 0) {
+          setEndToEndLatencyMs(snap.result.endToEndLatencyMs)
+        }
+
+        if (!snap.isCommitted) {
+          const activeInterim =
+            snap.channelId === 'channel_a'
+              ? interimTranscriptARef.current
+              : interimTranscriptBRef.current
+          if (activeInterim?.id !== snap.turnId) {
+            return
+          }
+          if (snap.hasAnyTranslation) {
+            if (snap.channelId === 'channel_a') {
+              setDraftTranslationA(snap.result)
+            } else {
+              setDraftTranslationB(snap.result)
+            }
+          }
+          emitHudTurn({
+            id: snap.turnId,
+            speakerId: snap.result.speakerId || snap.channelId,
+            speakerLabel: snap.result.speakerLabel,
+            sourceText: snap.result.sourceText,
+            translatedText: snap.result.translatedText,
+            spokenLang: snap.result.sourceLang,
+            translatedLang: snap.result.targetLang,
+            timestampMs: snap.result.timestampMs,
+            isInterim: true
+          })
+          return
+        }
+
+        const committedUtterance = snap.committedUtterance
+        if (!snap.isFullySettled) {
+          // Tail clause still streaming live onto the committed paragraph row
+          setStreamingTranslations((prev) => ({
+            ...prev,
+            [snap.turnId]: snap.result
+          }))
+          if (snap.hasAnyTranslation) {
+            emitHudTurn({
+              id: snap.turnId,
+              speakerId: snap.result.speakerId || snap.channelId,
+              speakerLabel: snap.result.speakerLabel,
+              sourceText: snap.result.sourceText,
+              translatedText: snap.result.translatedText,
+              spokenLang: snap.result.sourceLang,
+              translatedLang: snap.result.targetLang,
+              timestampMs: snap.result.timestampMs,
+              isInterim: false
+            })
+          }
+          return
+        }
+
+        // Paragraph fully settled: clear streaming state and commit final translation
+        setStreamingTranslations((prev) => {
+          if (!(snap.turnId in prev)) return prev
+          const next = { ...prev }
+          delete next[snap.turnId]
+          return next
+        })
+
+        if (snap.hasAnyTranslation) {
+          setTranslations((prev) => {
+            const filtered = prev.filter((t) => t.utteranceId !== snap.turnId)
+            return [...filtered.slice(-999), snap.result]
+          })
+          // Never poison dialogue history if a middle clause errored and was omitted
+          if (committedUtterance && !snap.hasFailedSlot) {
+            translationManagerRef.current?.appendDialogueTurn({
+              id: `turn-${snap.turnId}`,
+              channelId: snap.channelId,
+              speakerLabel: snap.result.speakerLabel,
+              sourceLang: snap.result.sourceLang,
+              targetLang: snap.result.targetLang,
+              sourceText: committedUtterance.text,
+              translatedText: snap.result.translatedText,
+              domainId: snap.result.domainId,
+              timestampMs: Date.now()
+            })
+          }
+          emitHudTurn({
+            id: snap.turnId,
+            speakerId: snap.result.speakerId || snap.channelId,
+            speakerLabel: snap.result.speakerLabel,
+            sourceText: snap.result.sourceText,
+            translatedText: snap.result.translatedText,
+            spokenLang: snap.result.sourceLang,
+            translatedLang: snap.result.targetLang,
+            timestampMs: snap.result.timestampMs,
+            isInterim: false
+          })
+        }
+        if ((snap.erroredAll || snap.hasFailedSlot) && snap.lastErrorMessage) {
+          setPipelineErrorMessage(snap.lastErrorMessage)
+        }
+      }
+    })
+    sonioxLiveTranslatorRef.current = sonioxLiveTranslator
+
     const stt = new StreamingSttManager(
       {
+        // Isolated Deepgram + Gemini pipeline (ParagraphTurnAccumulator + IncrementalTurnLedger)
         onInterimTranscript: (utterance) => {
           accumulator.pushInterim(utterance)
         },
         onFinalTranscript: (utterance) => {
           accumulator.pushFinalSegment(utterance)
         },
-        // Primary Unified Engine: Soniox Real-Time (STT + 15-Speaker Diarization + 2-Way Translation)
+        // Isolated Soniox Baseline Engine (SonioxStreamAssembler -> Native Unified OR Live Gemini Streaming)
         onUnifiedDraft: ({ utterance, translation }) => {
+          const isSonioxUnified = translation.provider === 'soniox-unified'
           if (utterance.channelId === 'channel_a') {
             setInterimTranscriptA(utterance)
-            if (translation.translatedText.trim().length > 0) {
+            if (isSonioxUnified && translation.translatedText.trim().length > 0) {
               setDraftTranslationA(translation)
             }
           } else {
             setInterimTranscriptB(utterance)
-            if (translation.translatedText.trim().length > 0) {
+            if (isSonioxUnified && translation.translatedText.trim().length > 0) {
               setDraftTranslationB(translation)
             }
           }
-          setTranslationProvider('soniox-unified')
-          setTranslationLatencyMs(translation.timeToFirstTokenMs)
-          setEndToEndLatencyMs(translation.endToEndLatencyMs)
 
+          if (isSonioxUnified) {
+            setTranslationProvider('soniox-unified')
+            setTranslationLatencyMs(translation.timeToFirstTokenMs)
+            setEndToEndLatencyMs(translation.endToEndLatencyMs)
+            emitHudTurn({
+              id: utterance.id,
+              speakerId: utterance.speakerId || utterance.channelId,
+              speakerLabel: utterance.speakerLabel,
+              sourceText: utterance.text,
+              translatedText: translation.translatedText,
+              spokenLang: utterance.language,
+              translatedLang: translation.targetLang,
+              timestampMs: utterance.timestampMs,
+              isInterim: true
+            })
+            return
+          }
+
+          // Soniox STT-Only (~$0.12/hr) + Simultaneous Live Gemini Streaming
+          const existingLiveTrans =
+            sonioxLiveTranslatorRef.current?.getCurrentTranslation(utterance.id)
           emitHudTurn({
             id: utterance.id,
             speakerId: utterance.speakerId || utterance.channelId,
             speakerLabel: utterance.speakerLabel,
             sourceText: utterance.text,
-            translatedText: translation.translatedText,
+            translatedText: existingLiveTrans?.translatedText || '',
             spokenLang: utterance.language,
             translatedLang: translation.targetLang,
             timestampMs: utterance.timestampMs,
             isInterim: true
           })
+          sonioxLiveTranslatorRef.current?.ingestDraft({
+            utterance,
+            sourceLang: utterance.language,
+            targetLang: translation.targetLang,
+            operatingMode: operatingModeRef.current,
+            domainId: domainIdRef.current
+          })
         },
         onUnifiedCommit: ({ utterance, translation }) => {
+          const isSonioxUnified = translation.provider === 'soniox-unified'
           if (utterance.channelId === 'channel_a') {
             setInterimTranscriptA(null)
             setDraftTranslationA(null)
@@ -1646,25 +1828,38 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setDraftTranslationB(null)
           }
           setUtterances((prev) => [...prev.slice(-999), utterance])
-          setTranslations((prev) => {
-            const filtered = prev.filter((t) => t.utteranceId !== utterance.id)
-            return [...filtered.slice(-999), translation]
-          })
-          setTranslationProvider('soniox-unified')
 
-          emitHudTurn({
-            id: utterance.id,
-            speakerId: utterance.speakerId || utterance.channelId,
-            speakerLabel: utterance.speakerLabel,
-            sourceText: utterance.text,
-            translatedText: translation.translatedText,
-            spokenLang: utterance.language,
-            translatedLang: translation.targetLang,
-            timestampMs: utterance.timestampMs,
-            isInterim: false
+          if (isSonioxUnified) {
+            setTranslations((prev) => {
+              const filtered = prev.filter((t) => t.utteranceId !== utterance.id)
+              return [...filtered.slice(-999), translation]
+            })
+            setTranslationProvider('soniox-unified')
+            emitHudTurn({
+              id: utterance.id,
+              speakerId: utterance.speakerId || utterance.channelId,
+              speakerLabel: utterance.speakerLabel,
+              sourceText: utterance.text,
+              translatedText: translation.translatedText,
+              spokenLang: utterance.language,
+              translatedLang: translation.targetLang,
+              timestampMs: utterance.timestampMs,
+              isInterim: false
+            })
+            return
+          }
+
+          // Soniox STT-Only (~$0.12/hr): commit paragraph block (0ms if settled, or live-stream tail only)
+          sonioxLiveTranslatorRef.current?.ingestCommit({
+            utterance,
+            sourceLang: utterance.language,
+            targetLang: translation.targetLang,
+            operatingMode: operatingModeRef.current,
+            domainId: domainIdRef.current
           })
         },
         onUnifiedCommitUpdate: ({ utterance, translation }) => {
+          if (translation.provider !== 'soniox-unified') return
           // Seamlessly append trailing finalized translation tokens arriving ms after <end> or speaker switch
           setTranslations((prev) => {
             const idx = prev.findIndex((t) => t.utteranceId === utterance.id)
@@ -1684,6 +1879,16 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             timestampMs: utterance.timestampMs,
             isInterim: false
           })
+        },
+        onUnifiedDraftDiscard: (channelId, turnId) => {
+          sonioxLiveTranslatorRef.current?.discardTurn(turnId)
+          if (channelId === 'channel_a') {
+            setInterimTranscriptA((prev) => (prev?.id === turnId ? null : prev))
+            setDraftTranslationA((prev) => (prev?.utteranceId === turnId ? null : prev))
+          } else {
+            setInterimTranscriptB((prev) => (prev?.id === turnId ? null : prev))
+            setDraftTranslationB((prev) => (prev?.utteranceId === turnId ? null : prev))
+          }
         },
         onConnectionChange: (channelId, state) => {
           if (channelId === 'channel_a') {
@@ -1735,6 +1940,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           sttManagerRef.current?.stop()
           accumulator.reset()
           clearDraftTimers()
+          sonioxLiveTranslatorRef.current?.reset()
+          translationManagerRef.current?.cancelActive()
+          setInterimTranscriptA(null)
+          setInterimTranscriptB(null)
+          setDraftTranslationA(null)
+          setDraftTranslationB(null)
+          setStreamingTranslations({})
           setIsAudioActive(false)
           setAccountQuota((prev) =>
             prev ? { ...prev, remainingSeconds: 0, subscriptionStatus: 'exhausted' } : prev
@@ -1756,6 +1968,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           sttManagerRef.current?.stop()
           accumulator.reset()
           clearDraftTimers()
+          sonioxLiveTranslatorRef.current?.reset()
+          translationManagerRef.current?.cancelActive()
+          setInterimTranscriptA(null)
+          setInterimTranscriptB(null)
+          setDraftTranslationA(null)
+          setDraftTranslationB(null)
+          setStreamingTranslations({})
           setIsAudioActive(false)
           setPipelineErrorMessage(
             'Se detectó otra sesión activa interpretando al mismo tiempo. Solo puedes interpretar en un dispositivo a la vez.'
@@ -1770,7 +1989,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     )
 
     sttManagerRef.current = stt
-    setSttProvider(stt.isGatewayAuthenticated() ? 'soniox-unified' : 'simulated-stt')
+    setSttProvider(stt.isGatewayAuthenticated() ? 'soniox-stt' : 'simulated-stt')
     stt.updateRouting({
       languageA: routingDecisionRef.current.sttLangA,
       languageB: routingDecisionRef.current.sttLangB,
@@ -1787,6 +2006,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       accumulator.reset()
       clearDraftTimers()
       stt.stop()
+      sonioxLiveTranslator.reset()
+      sonioxLiveTranslatorRef.current = null
     }
   }, [clearDraftTimers])
 
@@ -1808,6 +2029,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     clearDraftTimers('channel_b')
     paragraphAccumulatorRef.current?.flushAll()
     translationManagerRef.current?.cancelDraftPreview()
+    setInterimTranscriptA(null)
+    setInterimTranscriptB(null)
     setDraftTranslationA(null)
     setDraftTranslationB(null)
     sttManagerRef.current?.updateRouting({
@@ -2137,6 +2360,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     sttManagerRef.current?.stop()
     paragraphAccumulatorRef.current?.reset()
     clearDraftTimers()
+    sonioxLiveTranslatorRef.current?.reset()
     translationManagerRef.current?.cancelActive()
     setSttStatusA('disconnected')
     setSttStatusB('disconnected')
@@ -2297,6 +2521,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const clearTranslations = useCallback(() => {
     paragraphAccumulatorRef.current?.reset()
     clearDraftTimers()
+    sonioxLiveTranslatorRef.current?.reset()
     setTranslations([])
     setStreamingTranslations({})
     setDraftTranslationA(null)
@@ -2599,8 +2824,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       sttManagerRef.current?.setAccessToken(saved.accessToken)
       translationManagerRef.current?.setAccessToken(saved.accessToken)
-      setSttProvider('soniox-unified')
-      setTranslationProvider('soniox-unified')
+      setSttProvider('soniox-stt')
+      setTranslationProvider('gemini-2.0-flash')
       try {
         await claimGatewaySession(saved.accessToken).catch(() => undefined)
         const snapshot = await fetchAuthoritativeQuota(saved.accessToken)
@@ -2673,8 +2898,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       writeAccountDisplayCache(result.session.user.userId, result.quota, result.subscription)
       sttManagerRef.current?.setAccessToken(result.session.accessToken)
       translationManagerRef.current?.setAccessToken(result.session.accessToken)
-      setSttProvider('soniox-unified')
-      setTranslationProvider('soniox-unified')
+      setSttProvider('soniox-stt')
+      setTranslationProvider('gemini-2.0-flash')
       setPipelineErrorMessage(null)
       return { emailVerificationRequired: false }
     },
@@ -2699,8 +2924,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       writeAccountDisplayCache(result.session.user.userId, result.quota, result.subscription)
       sttManagerRef.current?.setAccessToken(result.session.accessToken)
       translationManagerRef.current?.setAccessToken(result.session.accessToken)
-      setSttProvider('soniox-unified')
-      setTranslationProvider('soniox-unified')
+      setSttProvider('soniox-stt')
+      setTranslationProvider('gemini-2.0-flash')
       setPipelineErrorMessage(null)
       return { emailVerificationRequired: false }
     },

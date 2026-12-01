@@ -49,12 +49,15 @@ export interface SonioxAssemblerConfig {
   confidenceThreshold: number
   sameLanguageSettleMs?: number
   maxMonologueWords?: number
+  /** 'none' = Soniox STT-Only + Gemini Live Streaming; 'unified' = Soniox built-in translation */
+  translationMode?: 'none' | 'unified'
 }
 
 export interface SonioxAssemblerCallbacks {
   onUnifiedDraft: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommit: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommitUpdate: (snapshot: UnifiedTurnSnapshot) => void
+  onUnifiedDraftDiscard?: (channelId: ChannelId, turnId: string) => void
 }
 
 interface InternalTurnState {
@@ -207,6 +210,9 @@ export class SonioxStreamAssembler {
       const tokenSourceLang = this.constrainToActiveLanguagePair(raw.source_language)
 
       if (isTranslation) {
+        if (this.config.translationMode === 'none') {
+          continue
+        }
         sawTranslationActivity = true
         const targetTurn = this.resolveTranslationTargetTurn(tokenSpeaker, tokenSourceLang)
 
@@ -550,11 +556,8 @@ export class SonioxStreamAssembler {
   }
 
   private resolveTargetLanguage(spokenLang: string): string {
-    if (this.config.operatingMode === 'conversation') {
-      if (spokenLang === this.config.targetLang) {
-        return this.config.sourceLang
-      }
-      return this.config.targetLang
+    if (spokenLang === this.config.targetLang && this.config.sourceLang !== this.config.targetLang) {
+      return this.config.sourceLang
     }
     return this.config.targetLang
   }
@@ -609,6 +612,7 @@ export class SonioxStreamAssembler {
 
     const finalOrig = cleanJoinedText(turn.finalOriginalText)
     if (!finalOrig) {
+      this.callbacks.onUnifiedDraftDiscard?.(this.config.channelId, turn.id)
       return
     }
 
@@ -618,6 +622,7 @@ export class SonioxStreamAssembler {
       lastCommitted &&
       cleanJoinedText(lastCommitted.finalOriginalText).toLowerCase() === finalOrig.toLowerCase()
     ) {
+      this.callbacks.onUnifiedDraftDiscard?.(this.config.channelId, turn.id)
       return
     }
 
@@ -638,12 +643,17 @@ export class SonioxStreamAssembler {
   }
 
   private buildSnapshot(turn: InternalTurnState, isFinal: boolean): UnifiedTurnSnapshot | null {
+    const finalizedSourceText = cleanJoinedText(turn.finalOriginalText)
+    const interimSourceText = isFinal ? '' : cleanJoinedText(turn.interimOriginalText)
     const sourceText = isFinal
-      ? cleanJoinedText(turn.finalOriginalText)
+      ? finalizedSourceText
       : cleanJoinedText(turn.finalOriginalText + turn.interimOriginalText)
     if (!sourceText) return null
 
-    const translatedText = cleanJoinedText(turn.finalTranslatedText + turn.interimTranslatedText)
+    const isSttOnlyMode = this.config.translationMode === 'none'
+    const translatedText = isSttOnlyMode
+      ? ''
+      : cleanJoinedText(turn.finalTranslatedText + turn.interimTranslatedText)
     const now = Date.now()
     const avgConf =
       turn.confidenceCount > 0
@@ -659,6 +669,8 @@ export class SonioxStreamAssembler {
       speakerLabel,
       language: turn.sourceLanguage,
       text: sourceText,
+      finalizedText: finalizedSourceText,
+      interimText: interimSourceText,
       tokens: turn.finalOriginalTokens,
       isFinal,
       timestampMs: turn.startedAtMs,
@@ -693,7 +705,7 @@ export class SonioxStreamAssembler {
       timeToFirstTokenMs: 120,
       totalDurationMs: Math.max(0, now - turn.startedAtMs),
       endToEndLatencyMs: 190,
-      provider: 'soniox-unified',
+      provider: isSttOnlyMode ? 'gemini-2.0-flash' : 'soniox-unified',
       timestampMs: turn.startedAtMs
     }
 

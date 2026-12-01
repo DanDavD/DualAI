@@ -298,8 +298,8 @@ async function run(): Promise<void> {
     await sleep(120)
     // 1. Lazy Dial Check: client got quota handshake, ZERO Soniox connections opened yet!
     assert.ok(
-      clientMessages.some((m) => m.type === 'dualai_quota' && m.provider === 'soniox-unified'),
-      'Client must receive dualai_quota handshake immediately'
+      clientMessages.some((m) => m.type === 'dualai_quota' && m.provider === 'soniox-stt'),
+      'Client must receive dualai_quota handshake with provider=soniox-stt immediately'
     )
     assert.equal(mockUpstreamConnections, 0, 'Lazy dial must open 0 Soniox sockets while idle')
 
@@ -317,12 +317,37 @@ async function run(): Promise<void> {
     assert.equal(mockActiveConnections, 1)
     assert.equal(mockBinaryBytesReceived, 3072, 'All buffered PCM frames must flush with zero drops')
     assert.ok(
-      clientMessages.some((m) => m.type === 'soniox_tokens'),
-      'Relayed soniox_tokens must arrive at client'
+      clientMessages.some(
+        (m) =>
+          m.type === 'soniox_tokens' &&
+          (m as { translationMode?: string }).translationMode === 'none'
+      ),
+      'STT-Only mode must relay native soniox_tokens (translationMode=none) directly to SonioxStreamAssembler'
     )
-    // Check deduped glossary in init payload
-    const firstCtx = mockInitPayloads[0]?.context as { terms?: string[] } | undefined
+    assert.equal(
+      clientMessages.some((m) => m.type === 'Results'),
+      false,
+      'Soniox pipeline must NEVER route through Deepgram Results frames'
+    )
+    const relayedSonioxFrame = clientMessages.find((m) => m.type === 'soniox_tokens') as
+      | { tokens?: Array<{ translation_status?: string }> }
+      | undefined
+    assert.equal(
+      (relayedSonioxFrame?.tokens || []).some((t) => t.translation_status === 'translation'),
+      false,
+      'STT-Only relay must filter out any translation tokens as defense-in-depth'
+    )
+    assert.equal(
+      'translation' in (mockInitPayloads[0] || {}),
+      false,
+      'STT-Only init payload must omit Soniox translation block ($0.12/hr rate)'
+    )
+    // Check deduped glossary in init payload (without generic domain context overhead)
+    const firstCtx = mockInitPayloads[0]?.context as
+      | { terms?: string[]; general?: unknown }
+      | undefined
     assert.deepEqual(firstCtx?.terms, ['Amoxicillin', 'Dyspnea'])
+    assert.equal(firstCtx?.general, undefined, 'STT-Only mode must not pay $4/1M for generic domain text')
 
     // 3. Transparent Idle Hibernation: stop sending audio and wait > 550ms + 150ms drain
     await sleep(850)
@@ -416,6 +441,7 @@ async function run(): Promise<void> {
     'src/renderer/src/audio/stt/GatewaySttClient.ts',
     'src/renderer/src/audio/stt/StreamingSttManager.ts',
     'server/src/proxy/sonioxWsProxy.ts',
+    'src/renderer/src/translation/sonioxLiveGeminiTranslator.ts',
     'server/src/config.ts'
   ]
   const emojiRegex = /\p{Extended_Pictographic}/u

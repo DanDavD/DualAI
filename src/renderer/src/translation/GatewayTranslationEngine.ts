@@ -22,6 +22,10 @@ export interface TranslateStreamOptions {
   nonCancellingDelta?: boolean
   operatingMode?: 'translate' | 'conversation'
   sourceLangOverride?: string
+  /** When true (Soniox native multilingual ID), skips Deepgram's ambiguous two-way detection prompt. */
+  trustSourceLang?: boolean
+  /** When true (Soniox live clause streaming), uses a compact low-token prompt for minimum TTFT. */
+  compactPrompt?: boolean
 }
 
 const FETCH_TIMEOUT_MS = 12_000
@@ -139,7 +143,9 @@ export class GatewayTranslationEngine {
           operatingMode: options?.operatingMode || 'translate',
           domainId,
           speakerLabel: utterance.speakerLabel,
-          dialogueHistory: dialogueHistory.slice(-4).map((turn) => ({
+          ...(options?.trustSourceLang ? { trustSourceLang: true } : {}),
+          ...(options?.compactPrompt ? { compactPrompt: true } : {}),
+          dialogueHistory: dialogueHistory.slice(options?.compactPrompt ? -2 : -4).map((turn) => ({
             speakerLabel: turn.speakerLabel,
             sourceLang: turn.sourceLang,
             targetLang: turn.targetLang,

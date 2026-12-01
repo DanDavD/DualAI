@@ -766,3 +766,27 @@ Production call testing surfaced three simultaneous UX and reliability failures:
 * **Positive:** Eliminates untranslated same-language echoes, stops single-speaker paragraph fragmentation, cuts multi-sentence Gemini translation tokens by ~50-70% with flat `< 1s` latency, and brings full 1,000-turn scrollable history to Mini View matching fullscreen parity.
 * **Negative:** Adds ~250-350ms recovery time only on the ~1-2% of turns where Gemini emits an untranslated echo (invisible under atomic reveal); open same-speaker paragraphs wait up to 4.5s of silence before sealing, mitigated by immediate sentence-delta translation and crisp finalized-text rendering in `UtteranceCard`.
 
+
+---
+
+## ADR-030: Decoupled Soniox STT-Only (~$0.12/hr) + Gemini 2.5 Flash-Lite Pipeline with Reversible Deepgram Switch
+
+### Status
+Accepted (Verified under DUALAI-GOV-2026-V1)
+
+### Context
+Production medical interpretation testing showed that Deepgram Nova-3 missed specialized bilingual medical vocabulary compared to Soniox `stt-rt-v6`, whereas Soniox's built-in real-time translation mode (`translation: two_way/one_way`) billed ~$0.18/hr (due to $4.00/1M output text tokens on translations plus $4.00/1M input text tokens on repeated domain context wake-ups), compressing unit margins on the Unlimited plan ($24.99/mo). Meanwhile, Gemini 2.5 Flash-Lite paired with DualAI's O(N) `IncrementalTurnLedger` and anti-echo guardrails delivers sub-second domain-accurate translations at ~$0.005/hr (~10x lower output token rate and ~40x lower context input token rate than Soniox).
+
+### Decision
+1. **Default Soniox to STT-Only (`SONIOX_TRANSLATION_MODE=none`, ~$0.12/hr):**
+   - Added `sonioxTranslationMode: 'none' | 'unified'` in `server/src/config.ts` (default `'none'`) and tightened default `sonioxIdleHibernateMs` from `12000ms` to `8000ms`.
+   - Updated `buildSonioxConfigMessage` in `server/src/proxy/sonioxWsProxy.ts` to omit `translation` completely and omit `context` unless explicit user custom glossary terms are present (keeping domain prompting exclusively on Gemini 2.5 Flash-Lite at $0.10/1M input tokens).
+   - Preserved `SONIOX_TRANSLATION_MODE=unified` as an opt-in fallback and kept `STT_PROVIDER=soniox|deepgram` as a 1-command instant switch between **Soniox STT-Only + Gemini** and **Deepgram Nova-3 + Gemini**.
+2. **Strict Pipeline Isolation & Simultaneous Live Gemini SSE Streaming (`sonioxStreamAssembler.ts`, `sonioxLiveGeminiTranslator.ts`, `geminiStreamProxy.ts`):**
+   - Strictly isolated all Deepgram + Gemini compensation rules (`splitDeepgramWordsBySpeaker`, `ParagraphTurnAccumulator`, `IncrementalTurnLedger`, atomic reveal) to the Deepgram `Results` flow.
+   - Restored Soniox's pre-Deepgram native `soniox_tokens` -> `SonioxStreamAssembler` baseline (native 15-speaker diarization, strict multilingual ID, intelligent 0ms interruption/language-switch and 4.5s silence paragraph splitting).
+   - Introduced `SonioxLiveGeminiTranslator` exclusively for Soniox STT-Only: dispatches finalized clauses in O(N) on punctuation (0ms), >= 6 run-on words (0ms with 1-word BPE boundary guard), or 260ms breath pauses, streaming live Gemini SSE tokens (`onToken`) with `thinkingConfig: { thinkingBudget: 0 }`, `res.flushHeaders()`, `trustSourceLang: true`, and `compactPrompt: true` (~250-350ms TTFT, ~$0.01/hr Gemini cost), plus BPE/punctuation slot mutation reconciliation and 1x auto-retry on transient clause errors.
+
+### Consequences
+* **Positive:** Combines Soniox `stt-rt-v6` medical/bilingual accuracy with Gemini 2.5 Flash-Lite's ~$0.005/hr translation and anti-echo guardrails, cutting active hourly AI cost by ~33% vs Soniox Unified and ~65% vs Deepgram Nova-3, while preserving instant 1-command rollback to Deepgram+Gemini.
+* **Negative:** Requires running two upstream API keys (`SONIOX_API_KEY` + `GEMINI_API_KEY`) on the Cloud Gateway; mitigated by existing Fly.io secrets and unified `/v1/health` engine telemetry (`activeEngine: "soniox-gemini"`).

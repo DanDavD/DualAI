@@ -219,6 +219,9 @@ export class TranslationManager {
     operatingMode?: 'translate' | 'conversation'
     sourceLangOverride?: string
     extraContextTurns?: DialogueTurn[]
+    trustSourceLang?: boolean
+    compactPrompt?: boolean
+    onToken?: (token: TranslationToken, accumulatedText: string) => void
     onComplete: (result: TranslationResult) => void
     onError: (err: Error) => void
   }): Promise<void> {
@@ -229,13 +232,18 @@ export class TranslationManager {
       operatingMode,
       sourceLangOverride,
       extraContextTurns,
+      trustSourceLang,
+      compactPrompt,
+      onToken,
       onComplete,
       onError
     } = params
 
     const deltaCallbacks: TranslationCallbacks = {
       onStart: () => {},
-      onToken: () => {},
+      onToken: (token, accumulatedText) => {
+        onToken?.(token, accumulatedText)
+      },
       onComplete: (result) => onComplete(result),
       onTelemetry: (telemetry) => this.callbacks.onTelemetry(telemetry),
       onError: (err) => {
@@ -260,7 +268,9 @@ export class TranslationManager {
           isDraft: true,
           nonCancellingDelta: true,
           operatingMode,
-          sourceLangOverride
+          sourceLangOverride,
+          trustSourceLang,
+          compactPrompt
         }
       )
       return

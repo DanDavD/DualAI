@@ -14,12 +14,21 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { buildSonioxConfigMessage } from '../server/src/proxy/sonioxWsProxy.ts'
+import {
+  buildGeminiTranslationPrompt,
+  resolveEffectiveTranslationDirection
+} from '../server/src/proxy/geminiStreamProxy.ts'
 import { PLAN_CATALOG } from '../server/src/quota/quotaStore.ts'
 import { downsampleInt16Pcm } from '../src/renderer/src/audio/pcmDownsampler.ts'
 import {
   SonioxStreamAssembler,
   UnifiedTurnSnapshot
 } from '../src/renderer/src/audio/stt/sonioxStreamAssembler.ts'
+import {
+  SonioxLiveClauseRequest,
+  SonioxLiveGeminiTranslator,
+  SonioxLiveUpdateSnapshot
+} from '../src/renderer/src/translation/sonioxLiveGeminiTranslator.ts'
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -30,8 +39,185 @@ async function run(): Promise<void> {
   console.log('DUALAI SONIOX UNIFIED REAL-TIME ENGINE & STRESS AUDIT')
   console.log('==================================================================\n')
 
-  // TEST 1: Soniox Config Builder (Zero api_key, language_hints_strict, Two-Way + One-Way, Diarization)
-  console.log('[TEST 1] Verifying Soniox WebSocket config payload (Strict Hints, Two-Way, Zero Key)...')
+  // TEST 1: Soniox Config Builder (Default STT-Only ~$0.12/hr + Legacy Unified Opt-In, Zero Key)
+  console.log('[TEST 1] Verifying Soniox WebSocket config payload (STT-Only Default + Unified Opt-In, Zero Key)...')
+  const sttOnlyCfg = buildSonioxConfigMessage({
+    model: 'stt-rt-v6',
+    sampleRate: 16000,
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical',
+    endpointDelayMs: 2000
+  })
+
+  assert.equal('api_key' in sttOnlyCfg, false, 'api_key must NEVER be placed inside JSON payload')
+  assert.equal(sttOnlyCfg.model, 'stt-rt-v6')
+  assert.equal(sttOnlyCfg.audio_format, 'pcm_s16le')
+  assert.equal(sttOnlyCfg.sample_rate, 16000)
+  assert.equal(sttOnlyCfg.enable_speaker_diarization, true)
+  assert.equal(sttOnlyCfg.enable_language_identification, true)
+  assert.equal(
+    sttOnlyCfg.enable_endpoint_detection,
+    false,
+    'Endpoint detection must be disabled to maximize speaker diarization context per Soniox guidance'
+  )
+  assert.deepEqual(sttOnlyCfg.language_hints, ['en', 'es'])
+  assert.equal(sttOnlyCfg.language_hints_strict, true, 'Strict language hints must lock onto active pair')
+  assert.equal(
+    'translation' in sttOnlyCfg,
+    false,
+    'Default STT-Only mode MUST omit translation block to keep Soniox billing at ~$0.12/hr'
+  )
+  assert.equal(
+    'context' in sttOnlyCfg,
+    false,
+    'Default STT-Only mode with no custom glossary MUST omit context block to avoid $4/1M wake-up overhead'
+  )
+
+  // Verify Soniox native trustSourceLang + compactPrompt Gemini server optimizations
+  const trustedDir = resolveEffectiveTranslationDirection({
+    cleanSourceText: 'Metformin 500 mg',
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    trustSourceLang: true
+  })
+  assert.equal(trustedDir.isDirectionLocked, true, 'Soniox trustSourceLang must lock direction immediately')
+  assert.equal(trustedDir.effectiveSourceLang, 'en')
+  assert.equal(trustedDir.effectiveTargetLang, 'es')
+
+  const compactPromptText = buildGeminiTranslationPrompt({
+    cleanSourceText: 'Take metformin 500 mg daily.',
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    isDirectionLocked: true,
+    compactPrompt: true,
+    historyLines: [],
+    glossaryEntries: []
+  })
+  assert.ok(compactPromptText.includes('Translate English (EN) -> Spanish (ES) directly.'))
+
+  // Verify isolated SonioxStreamAssembler (translationMode: 'none') + SonioxLiveGeminiTranslator
+  // live streaming clauses (0ms punctuation, 0ms >=6 run-on words, 260ms breath pause, O(N) zero re-translation)
+  const liveDispatches: SonioxLiveClauseRequest[] = []
+  const liveUpdates: SonioxLiveUpdateSnapshot[] = []
+  const liveTranslator = new SonioxLiveGeminiTranslator(
+    {
+      dispatchClause: (req) => liveDispatches.push(req),
+      onLiveUpdate: (snap) => liveUpdates.push(snap)
+    },
+    { runOnChunkWords: 6, breathPauseMs: 120 }
+  )
+
+  const sttDrafts: UnifiedTurnSnapshot[] = []
+  const sttCommits: UnifiedTurnSnapshot[] = []
+  const sttAssembler = new SonioxStreamAssembler(
+    {
+      channelId: 'channel_b',
+      sourceLang: 'en',
+      targetLang: 'es',
+      operatingMode: 'conversation',
+      domainId: 'medical',
+      confidenceThreshold: 0.75,
+      sameLanguageSettleMs: 4500,
+      translationMode: 'none'
+    },
+    {
+      onUnifiedDraft: (snap) => {
+        sttDrafts.push(snap)
+        assert.equal(snap.translation.provider, 'gemini-2.0-flash')
+        liveTranslator.ingestDraft({
+          utterance: snap.utterance,
+          sourceLang: snap.utterance.language,
+          targetLang: snap.translation.targetLang,
+          operatingMode: 'conversation',
+          domainId: 'medical'
+        })
+      },
+      onUnifiedCommit: (snap) => {
+        sttCommits.push(snap)
+        liveTranslator.ingestCommit({
+          utterance: snap.utterance,
+          sourceLang: snap.utterance.language,
+          targetLang: snap.translation.targetLang,
+          operatingMode: 'conversation',
+          domainId: 'medical'
+        })
+      },
+      onUnifiedCommitUpdate: () => {},
+      onUnifiedDraftDiscard: (_ch, turnId) => {
+        liveTranslator.discardTurn(turnId)
+      }
+    }
+  )
+
+  // 1) Long unpunctuated run-on medical phrase (7 finalized words while interim active -> holds 1 BPE guard word!)
+  sttAssembler.ingestTokens([
+    { text: 'The', is_final: true, speaker: '1', language: 'en' },
+    { text: ' patient', is_final: true, speaker: '1', language: 'en' },
+    { text: ' takes', is_final: true, speaker: '1', language: 'en' },
+    { text: ' met', is_final: true, speaker: '1', language: 'en' },
+    { text: 'form', is_final: true, speaker: '1', language: 'en' },
+    { text: 'in', is_final: true, speaker: '1', language: 'en' },
+    { text: ' every', is_final: true, speaker: '1', language: 'en' },
+    { text: ' morning', is_final: true, speaker: '1', language: 'en' },
+    { text: ' 5', is_final: true, speaker: '1', language: 'en' },
+    { text: '00', is_final: false, speaker: '1', language: 'en' }
+  ])
+  assert.equal(liveDispatches.length, 1, '7 finalized run-on words must dispatch Clause 1 immediately (0ms) holding trailing BPE guard word')
+  assert.equal(liveDispatches[0].sourceClauseText, 'The patient takes metformin every morning')
+  // Stream live SSE tokens mid-flight
+  liveDispatches[0].onToken('El paciente toma')
+  assert.equal(liveUpdates[liveUpdates.length - 1].result.translatedText, 'El paciente toma')
+  assert.equal(liveUpdates[liveUpdates.length - 1].result.isStreaming, true)
+  liveDispatches[0].onComplete({
+    ...liveUpdates[liveUpdates.length - 1].result,
+    translatedText: 'El paciente toma metformina cada mañana',
+    isStreaming: false,
+    isComplete: true
+  })
+
+  // 2) BPE dosage completion ("5" + "00 mg.") + punctuation -> dispatches ONLY the complete dosage delta ("500 mg.")!
+  sttAssembler.ingestTokens([
+    { text: '00', is_final: true, speaker: '1', language: 'en' },
+    { text: ' mg', is_final: true, speaker: '1', language: 'en' },
+    { text: '.', is_final: true, speaker: '1', language: 'en' }
+  ])
+  assert.equal(liveDispatches.length, 2, 'Punctuated Clause 2 must dispatch immediately (0ms)')
+  assert.equal(liveDispatches[1].sourceClauseText, '500 mg.', 'BPE dosage must NEVER split into 5 vs 00')
+  assert.equal(liveDispatches[1].priorClausesHistory.length, 1, 'Clause 2 must carry Clause 1 as compact context')
+  // Test mid-stream error wipes truncated garbage and auto-retries once cleanly!
+  liveDispatches[1].onToken('500 m')
+  liveDispatches[1].onError(new Error('Transient 503'))
+  assert.equal(liveDispatches.length, 3, 'Failed clause must automatically retry once')
+  liveDispatches[2].onComplete({
+    ...liveUpdates[liveUpdates.length - 1].result,
+    translatedText: '500 mg.',
+    isStreaming: false,
+    isComplete: true
+  })
+
+  // 3) Speaker 2 interrupts in Spanish -> 0ms instant paragraph commit of Speaker 1 + new block for Speaker 2!
+  sttAssembler.ingestTokens([
+    { text: 'Perfecto,', is_final: true, speaker: '2', language: 'es' },
+    { text: ' gracias.', is_final: true, speaker: '2', language: 'es' }
+  ])
+  assert.equal(sttCommits.length, 1, 'Speaker 2 interruption must commit Speaker 1 paragraph in 0ms')
+  const settledSpeaker1 = liveUpdates.find((u) => u.turnId === sttCommits[0].utterance.id && u.isFullySettled)
+  assert.ok(settledSpeaker1, 'Speaker 1 must promote immediately in 0ms when all clauses are settled')
+  assert.equal(
+    settledSpeaker1.result.translatedText,
+    'El paciente toma metformina cada mañana 500 mg.'
+  )
+  assert.equal(liveDispatches.length, 4, 'Speaker 2 Spanish clause must dispatch immediately without waiting')
+  assert.equal(liveDispatches[3].sourceLang, 'es')
+  assert.equal(liveDispatches[3].targetLang, 'en')
+  liveTranslator.reset()
+  sttAssembler.reset()
+
+  // Verify legacy unified opt-in still builds two_way and one_way payloads
   const twoWayCfg = buildSonioxConfigMessage({
     model: 'stt-rt-v6',
     sampleRate: 16000,
@@ -40,22 +226,9 @@ async function run(): Promise<void> {
     operatingMode: 'conversation',
     domainId: 'medical',
     endpointDelayMs: 2000,
-    glossaryTerms: ['Amoxicillin', 'Dyspnea']
+    glossaryTerms: ['Amoxicillin', 'Dyspnea'],
+    translationMode: 'unified'
   })
-
-  assert.equal('api_key' in twoWayCfg, false, 'api_key must NEVER be placed inside JSON payload')
-  assert.equal(twoWayCfg.model, 'stt-rt-v6')
-  assert.equal(twoWayCfg.audio_format, 'pcm_s16le')
-  assert.equal(twoWayCfg.sample_rate, 16000)
-  assert.equal(twoWayCfg.enable_speaker_diarization, true)
-  assert.equal(twoWayCfg.enable_language_identification, true)
-  assert.equal(
-    twoWayCfg.enable_endpoint_detection,
-    false,
-    'Endpoint detection must be disabled to maximize speaker diarization context per Soniox guidance'
-  )
-  assert.deepEqual(twoWayCfg.language_hints, ['en', 'es'])
-  assert.equal(twoWayCfg.language_hints_strict, true, 'Strict language hints must lock onto active pair')
   assert.deepEqual(twoWayCfg.translation, { type: 'two_way', language_a: 'en', language_b: 'es' })
 
   const oneWayCfg = buildSonioxConfigMessage({
@@ -65,12 +238,13 @@ async function run(): Promise<void> {
     targetLang: 'de',
     operatingMode: 'translate',
     domainId: 'legal',
-    endpointDelayMs: 2000
+    endpointDelayMs: 2000,
+    translationMode: 'unified'
   })
   assert.deepEqual(oneWayCfg.language_hints, ['en'])
   assert.equal(oneWayCfg.language_hints_strict, true)
   assert.deepEqual(oneWayCfg.translation, { type: 'one_way', target_language: 'de' })
-  console.log('  Strict Hints + Two-Way (EN<->ES) & One-Way (EN->DE) + 2000ms Endpointing: VERIFIED')
+  console.log('  STT-Only Default + Isolated SonioxLiveGeminiTranslator (0ms live SSE, O(N), 0ms split) + Unified Opt-In: VERIFIED')
   console.log('PASS: Test 1 satisfied.\n')
 
   // TEST 2: Strict Multi-Speaker Interruption Separation (Speaker 1 -> Speaker 2 -> Speaker 3)

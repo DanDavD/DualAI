@@ -12,7 +12,12 @@
 import http, { IncomingMessage, ServerResponse } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer, WebSocket } from 'ws'
-import { GatewayConfig, loadGatewayConfig, resolveActiveSttProvider } from './config.js'
+import {
+  GatewayConfig,
+  loadGatewayConfig,
+  resolveActiveSttProvider,
+  resolveActiveTranslationProvider
+} from './config.js'
 import { AuthVerifier } from './security/authVerifier.js'
 import { GatewayRateLimiter } from './security/rateLimiter.js'
 import {
@@ -252,19 +257,35 @@ export async function createGatewayServer(
     // 1. Public Health & Plan Catalog (ZERO secrets ever exposed)
     if (req.method === 'GET' && pathname === '/v1/health') {
       const activeStt = resolveActiveSttProvider(config)
+      const activeTranslator = resolveActiveTranslationProvider(config)
+      const isSonioxUnified = activeStt === 'soniox' && config.sonioxTranslationMode === 'unified'
+      const activeEngine =
+        activeStt === 'soniox'
+          ? isSonioxUnified
+            ? 'soniox-unified'
+            : `soniox-${activeTranslator}`
+          : `deepgram-${activeTranslator}`
       sendJson(res, 200, {
         status: 'ok',
         mode: config.nodeEnv,
         sttProviderMode: config.sttProvider,
-        activeEngine: activeStt === 'soniox' ? 'soniox-unified' : 'deepgram-gemini',
+        translationProviderMode: config.translationProvider,
+        activeTranslationProvider: activeTranslator,
+        activeEngine,
         sonioxConfigured: Boolean(config.sonioxApiKey),
+        sonioxModel: config.sonioxModel,
+        sonioxTranslationMode: config.sonioxTranslationMode,
         deepgramConfigured: Boolean(config.deepgramApiKey),
         deepgramModel: config.deepgramModel,
+        openRouterConfigured: Boolean(config.openRouterApiKey),
+        openRouterModel: config.openRouterModel,
         geminiConfigured: Boolean(config.geminiApiKey),
+        geminiModel: config.geminiModel,
         sttConfigured:
           activeStt === 'soniox' ? Boolean(config.sonioxApiKey) : Boolean(config.deepgramApiKey),
-        translationConfigured:
-          activeStt === 'soniox' ? Boolean(config.sonioxApiKey) : Boolean(config.geminiApiKey),
+        translationConfigured: isSonioxUnified
+          ? Boolean(config.sonioxApiKey)
+          : Boolean(config.openRouterApiKey || config.geminiApiKey),
         supabaseAuthConfigured: Boolean(config.supabaseUrl && config.supabaseServiceRoleKey),
         msStoreConfigured: Boolean(
           config.msStoreTenantId && config.msStoreClientId && config.msStoreClientSecret
