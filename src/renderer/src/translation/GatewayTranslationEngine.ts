@@ -366,6 +366,14 @@ export class GatewayTranslationEngine {
     this.draftControllers.clear()
   }
 
+  public cancelRequest(utteranceId: string): void {
+    const ctrl = this.finalControllers.get(utteranceId)
+    if (ctrl) {
+      ctrl.abort()
+      this.finalControllers.delete(utteranceId)
+    }
+  }
+
   public cancelActiveStream(): void {
     this.cancelDraftPreview()
     for (const ctrl of this.finalControllers.values()) {

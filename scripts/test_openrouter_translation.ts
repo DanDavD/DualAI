@@ -1,9 +1,10 @@
 /**
- * DUALAI - OpenRouter (Llama 4 Scout Throughput-Sorted) Streaming Translation Verification Suite
+ * DUALAI - OpenRouter (Llama 4 Scout Latency-Sorted) Streaming Translation Verification Suite
  * Empirically verifies:
  * 1. resolveActiveTranslationProvider ('auto' / 'openrouter' / 'gemini') switching.
- * 2. Live Gateway /v1/translate -> mock OpenRouter SSE streaming (payload, throughput sorting,
- *    compact medical system prompt, token streaming, done event, and /v1/health telemetry).
+ * 2. Live Gateway /v1/translate -> mock OpenRouter SSE streaming (payload, latency sorting,
+ *    compact medical system prompt, compact history tail-trimming, max_tokens cap,
+ *    token streaming, done event, and /v1/health telemetry).
  */
 
 import assert from 'node:assert/strict'
@@ -21,7 +22,7 @@ async function run(): Promise<void> {
     nodeEnv: 'test',
     translationProvider: 'auto',
     openRouterApiKey: 'sk-or-v1-test-openrouter-key-1234567890',
-    geminiApiKey: 'AIzaSyTestGeminiKey1234567890123456789'
+    geminiApiKey: 'mock-gemini-test-key-local-only'
   })
   assert.equal(resolveActiveTranslationProvider(cfgAutoWithOR), 'openrouter')
 
@@ -29,7 +30,7 @@ async function run(): Promise<void> {
     nodeEnv: 'test',
     translationProvider: 'auto',
     openRouterApiKey: null,
-    geminiApiKey: 'AIzaSyTestGeminiKey1234567890123456789'
+    geminiApiKey: 'mock-gemini-test-key-local-only'
   })
   assert.equal(resolveActiveTranslationProvider(cfgAutoWithoutOR), 'gemini')
 
@@ -37,7 +38,7 @@ async function run(): Promise<void> {
     nodeEnv: 'test',
     translationProvider: 'gemini',
     openRouterApiKey: 'sk-or-v1-test-openrouter-key-1234567890',
-    geminiApiKey: 'AIzaSyTestGeminiKey1234567890123456789'
+    geminiApiKey: 'mock-gemini-test-key-local-only'
   })
   assert.equal(resolveActiveTranslationProvider(cfgForceGemini), 'gemini')
   console.log('PASS [1]: resolveActiveTranslationProvider (auto / openrouter / gemini) verified.')
@@ -47,6 +48,7 @@ async function run(): Promise<void> {
   let capturedBody: {
     model?: string
     stream?: boolean
+    max_tokens?: number
     provider?: { sort?: string; allow_fallbacks?: boolean }
     messages?: Array<{ role: string; content: string }>
   } | null = null
@@ -131,7 +133,18 @@ async function run(): Promise<void> {
         operatingMode: 'conversation',
         domainId: 'medical',
         trustSourceLang: true,
-        compactPrompt: true
+        compactPrompt: true,
+        dialogueHistory: [
+          {
+            speakerLabel: 'Speaker 1',
+            sourceLang: 'en',
+            targetLang: 'es',
+            sourceText:
+              'Good morning, welcome to the clinic today. Before we start, let us review every single medication you have been taking over the last six months at home including insulin.',
+            translatedText:
+              'Buenos días, bienvenido a la clínica hoy. Antes de empezar, revisemos cada uno de los medicamentos que ha estado tomando en los últimos seis meses en casa incluyendo insulina.'
+          }
+        ]
       })
     })
     assert.equal(translateRes.status, 200)
@@ -141,19 +154,29 @@ async function run(): Promise<void> {
     assert.ok(capturedBody, 'OpenRouter must receive request body')
     assert.equal(capturedBody.model, 'meta-llama/llama-4-scout')
     assert.equal(capturedBody.stream, true)
-    assert.equal(capturedBody.provider?.sort, 'throughput')
+    assert.equal(capturedBody.max_tokens, 256)
+    assert.equal(capturedBody.provider?.sort, 'latency')
     assert.equal(capturedBody.provider?.allow_fallbacks, true)
     const sysMsg = capturedBody.messages?.find((m) => m.role === 'system')?.content || ''
+    const userMsg = capturedBody.messages?.find((m) => m.role === 'user')?.content || ''
     assert.ok(
       sysMsg.length < 220,
       `Compact medical system instruction should be ultra-short (got ${sysMsg.length} chars)`
+    )
+    assert.ok(
+      userMsg.includes('including insulin.') && userMsg.includes('...'),
+      'Compact dialogueHistory must preserve the recent trailing tail while trimming long heads'
+    )
+    assert.ok(
+      !userMsg.includes('Good morning, welcome to the clinic today.'),
+      'Compact dialogueHistory must trim verbose leading text to keep input tokens low'
     )
     assert.ok(rawSse.includes('event: token'))
     assert.ok(rawSse.includes('El paciente '))
     assert.ok(rawSse.includes('toma metformina 500 mg.'))
     assert.ok(rawSse.includes('"provider":"openrouter"'))
     console.log(
-      'PASS [2]: Live /v1/translate -> OpenRouter SSE (meta-llama/llama-4-scout, throughput sort, compact prompt) verified.'
+      'PASS [2]: Live /v1/translate -> OpenRouter SSE (meta-llama/llama-4-scout, latency sort, compact prompt & tail-trimmed history) verified.'
     )
   } finally {
     await gw.close()

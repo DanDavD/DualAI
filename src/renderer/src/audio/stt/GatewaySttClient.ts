@@ -519,6 +519,10 @@ export class GatewaySttClient {
           return
         }
 
+        // Flush & reset assembler before reconnecting so a fresh Soniox session starting at 0ms
+        // never collides with stale lastTokenEndMs timestamps from the dropped socket.
+        this.sonioxAssembler.flushActiveTurn()
+        this.sonioxAssembler.reset()
         this.handleReconnection(`Gateway socket closed (code: ${event.code})`)
       }
     } catch (err) {

@@ -78,6 +78,7 @@ export const DualPaneWorkspace: React.FC = () => {
     operatingMode,
     setOperatingMode,
     latencyMode,
+    sttProvider,
     domainId,
     sourceLang,
     setSourceLang,
@@ -418,6 +419,7 @@ export const DualPaneWorkspace: React.FC = () => {
   const sourceDisplayName = getLanguageDisplay(sourceLang)
   const targetDisplayName = getLanguageDisplay(targetLang)
   const isLiveMode = latencyMode === 'sub_second_live'
+  const isBackgroundAtomicStt = sttProvider === 'soniox-stt'
 
   const renderFlagFilterPill = () =>
     flaggedIds.size > 0 ? (
@@ -607,7 +609,7 @@ export const DualPaneWorkspace: React.FC = () => {
                   return (
                     <div
                       key={item.id}
-                      className={`animate-utterance [content-visibility:auto] [contain-intrinsic-size:auto_96px] px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] hover:bg-white/[0.025] transition-colors space-y-1 max-w-4xl mx-auto`}
+                      className={`[content-visibility:auto] [contain-intrinsic-size:auto_96px] px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] hover:bg-white/[0.025] transition-colors space-y-1 max-w-4xl mx-auto`}
                     >
                       <div
                         className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
@@ -642,7 +644,7 @@ export const DualPaneWorkspace: React.FC = () => {
                 return (
                   <div
                     key={item.id}
-                    className="animate-utterance [content-visibility:auto] [contain-intrinsic-size:auto_88px] border-b border-white/[0.04] hover:bg-white/[0.02] transition-colors"
+                    className="[content-visibility:auto] [contain-intrinsic-size:auto_88px] border-b border-white/[0.04] hover:bg-white/[0.02] transition-colors"
                   >
                     {/* Top-Aligned Side-by-Side Row (Zero vertical dead space in Right Pane) */}
                     <div className="flex items-start">
@@ -695,13 +697,21 @@ export const DualPaneWorkspace: React.FC = () => {
               {/* Active Channel A In-Progress Paragraph Row */}
               {(interimTranscriptA || draftTranslationA) &&
                 (() => {
+                  const matchedDraftA =
+                    draftTranslationA &&
+                    (!interimTranscriptA || draftTranslationA.utteranceId === interimTranscriptA.id)
+                      ? draftTranslationA
+                      : null
+                  const hasReadyTranslationA = Boolean(
+                    matchedDraftA && matchedDraftA.translatedText.trim().length > 0
+                  )
                   const {
                     originalColor: draftOriginalColorA,
                     translationColor: draftTranslationColorA
                   } = resolveTurnPaneColors({
                     spokenLang:
-                      interimTranscriptA?.language || draftTranslationA?.sourceLang || sourceLang,
-                    translatedLang: draftTranslationA?.targetLang,
+                      interimTranscriptA?.language || matchedDraftA?.sourceLang || sourceLang,
+                    translatedLang: matchedDraftA?.targetLang,
                     sourceLang,
                     targetLang,
                     operatingMode,
@@ -710,7 +720,7 @@ export const DualPaneWorkspace: React.FC = () => {
 
                   if (isStackedView) {
                     return (
-                      <div className={`px-6 ${rowPaddingClass} bg-surface-panel/25 space-y-1 max-w-4xl mx-auto`}>
+                      <div className={`px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}>
                         {interimTranscriptA && (
                           <UtteranceCard
                             utterance={interimTranscriptA}
@@ -721,16 +731,16 @@ export const DualPaneWorkspace: React.FC = () => {
                             onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
                           />
                         )}
-                        {isLiveMode ? (
+                        {hasReadyTranslationA || (isLiveMode && !isBackgroundAtomicStt) ? (
                           <TranslationCard
-                            translation={draftTranslationA || undefined}
+                            translation={matchedDraftA || undefined}
                             utteranceId={
-                              draftTranslationA?.utteranceId ||
+                              matchedDraftA?.utteranceId ||
                               interimTranscriptA?.id ||
                               'draft-channel-a'
                             }
-                            isStreaming={draftTranslationA ? draftTranslationA.isStreaming : true}
-                            isDraft={true}
+                            isStreaming={matchedDraftA ? matchedDraftA.isStreaming : true}
+                            isDraft={!hasReadyTranslationA}
                             textColor={draftTranslationColorA}
                             displaySettings={workspaceDisplaySettings}
                             onToggleFlag={handleToggleFlag}
@@ -752,7 +762,7 @@ export const DualPaneWorkspace: React.FC = () => {
                   }
 
                   return (
-                    <div className="bg-surface-panel/20">
+                    <div className="border-b border-white/[0.04]">
                       <div className="flex">
                         <div
                           style={{ width: `${splitRatio}%` }}
@@ -777,16 +787,16 @@ export const DualPaneWorkspace: React.FC = () => {
                           className={`px-6 pt-1 pb-3 border-r ${dividerBorderClass}`}
                         />
                         <div style={{ width: `${100 - splitRatio}%` }} className="px-6 pt-1 pb-3">
-                          {isLiveMode ? (
+                          {hasReadyTranslationA || (isLiveMode && !isBackgroundAtomicStt) ? (
                             <TranslationCard
-                              translation={draftTranslationA || undefined}
+                              translation={matchedDraftA || undefined}
                               utteranceId={
-                                draftTranslationA?.utteranceId ||
+                                matchedDraftA?.utteranceId ||
                                 interimTranscriptA?.id ||
                                 'draft-channel-a'
                               }
-                              isStreaming={draftTranslationA ? draftTranslationA.isStreaming : true}
-                              isDraft={true}
+                              isStreaming={matchedDraftA ? matchedDraftA.isStreaming : true}
+                              isDraft={!hasReadyTranslationA}
                               textColor={draftTranslationColorA}
                               displaySettings={workspaceDisplaySettings}
                               onToggleFlag={handleToggleFlag}
@@ -812,13 +822,18 @@ export const DualPaneWorkspace: React.FC = () => {
               {/* Active Channel B In-Progress Paragraph Row */}
               {(interimTranscriptB || draftTranslationB) &&
                 (() => {
+                  const matchedDraftB =
+                    draftTranslationB &&
+                    (!interimTranscriptB || draftTranslationB.utteranceId === interimTranscriptB.id)
+                      ? draftTranslationB
+                      : null
                   const {
                     originalColor: draftOriginalColorB,
                     translationColor: draftTranslationColorB
                   } = resolveTurnPaneColors({
                     spokenLang:
-                      interimTranscriptB?.language || draftTranslationB?.sourceLang || sourceLang,
-                    translatedLang: draftTranslationB?.targetLang,
+                      interimTranscriptB?.language || matchedDraftB?.sourceLang || sourceLang,
+                    translatedLang: matchedDraftB?.targetLang,
                     sourceLang,
                     targetLang,
                     operatingMode,
@@ -826,17 +841,17 @@ export const DualPaneWorkspace: React.FC = () => {
                   })
 
                   const hasReadyTranslationB = Boolean(
-                    draftTranslationB && draftTranslationB.translatedText.trim().length > 0
+                    matchedDraftB && matchedDraftB.translatedText.trim().length > 0
                   )
                   const draftSrcIsoB = (
                     interimTranscriptB?.language ||
-                    draftTranslationB?.sourceLang ||
+                    matchedDraftB?.sourceLang ||
                     sourceLang
                   )
                     .split(/[-_]/)[0]
                     .toUpperCase()
                   const draftTgtIsoB = (
-                    draftTranslationB?.targetLang ||
+                    matchedDraftB?.targetLang ||
                     (draftSrcIsoB === targetLang.split(/[-_]/)[0].toUpperCase() &&
                     sourceLang.split(/[-_]/)[0].toUpperCase() !== targetLang.split(/[-_]/)[0].toUpperCase()
                       ? sourceLang
@@ -848,7 +863,7 @@ export const DualPaneWorkspace: React.FC = () => {
 
                   if (isStackedView) {
                     return (
-                      <div className={`px-5 sm:px-6 ${rowPaddingClass} bg-surface-panel/25 space-y-1 max-w-4xl mx-auto`}>
+                      <div className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}>
                         <div
                           className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
                           style={{ color: draftTranslationColorB }}
@@ -865,15 +880,15 @@ export const DualPaneWorkspace: React.FC = () => {
                             onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
                           />
                         )}
-                        {hasReadyTranslationB || isLiveMode ? (
+                        {hasReadyTranslationB || (isLiveMode && !isBackgroundAtomicStt) ? (
                           <TranslationCard
-                            translation={draftTranslationB || undefined}
+                            translation={matchedDraftB || undefined}
                             utteranceId={
-                              draftTranslationB?.utteranceId ||
+                              matchedDraftB?.utteranceId ||
                               interimTranscriptB?.id ||
                               'draft-channel-b'
                             }
-                            isStreaming={draftTranslationB ? draftTranslationB.isStreaming : true}
+                            isStreaming={matchedDraftB ? matchedDraftB.isStreaming : true}
                             isDraft={!hasReadyTranslationB}
                             textColor={draftTranslationColorB}
                             displaySettings={workspaceDisplaySettings}
@@ -896,7 +911,7 @@ export const DualPaneWorkspace: React.FC = () => {
                   }
 
                   return (
-                    <div className="bg-surface-panel/20">
+                    <div className="border-b border-white/[0.04]">
                       <div className="flex items-start">
                         <div
                           style={{ width: `${splitRatio}%` }}
@@ -928,15 +943,15 @@ export const DualPaneWorkspace: React.FC = () => {
                           >
                             {draftDirectionBadgeB}
                           </div>
-                          {hasReadyTranslationB || isLiveMode ? (
+                          {hasReadyTranslationB || (isLiveMode && !isBackgroundAtomicStt) ? (
                             <TranslationCard
-                              translation={draftTranslationB || undefined}
+                              translation={matchedDraftB || undefined}
                               utteranceId={
-                                draftTranslationB?.utteranceId ||
+                                matchedDraftB?.utteranceId ||
                                 interimTranscriptB?.id ||
                                 'draft-channel-b'
                               }
-                              isStreaming={draftTranslationB ? draftTranslationB.isStreaming : true}
+                              isStreaming={matchedDraftB ? matchedDraftB.isStreaming : true}
                               isDraft={!hasReadyTranslationB}
                               textColor={draftTranslationColorB}
                               displaySettings={workspaceDisplaySettings}

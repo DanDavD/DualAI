@@ -263,6 +263,14 @@ export const TeleprompterHud: React.FC = () => {
     if (window.electronAPI?.onHudTranscript) {
       cleanups.push(
         window.electronAPI.onHudTranscript((payload: TranscriptPayload) => {
+          if (payload.discarded && payload.id) {
+            const discardId = payload.id
+            knownLineIdsRef.current.delete(discardId)
+            knownLineOrderRef.current = knownLineOrderRef.current.filter((x) => x !== discardId)
+            setLines((prev) => prev.filter((item) => item.id !== discardId))
+            return
+          }
+
           const validated = payloadToHudLine(payload)
           if (!validated) return
 
@@ -903,7 +911,7 @@ export const TeleprompterHud: React.FC = () => {
                         {highlightCriticalEntities(line.translatedText)}
                       </div>
                     ) : line.isInterim ? (
-                      <div className="text-[0.82em] italic text-white/35">Translating...</div>
+                      <div className="text-[0.82em] italic text-white/35">Listening...</div>
                     ) : (
                       <div className="text-[0.82em] italic text-white/30">
                         Translation unavailable

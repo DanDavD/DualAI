@@ -96,6 +96,8 @@ export interface TranscriptPayload {
   translationColor?: string
   timestampMs: number
   isInterim: boolean
+  /** When true, removes an uncommitted discarded/stopped draft turn from Mini View cleanly. */
+  discarded?: boolean
 }
 
 export interface ShortcutRegistrationReport {

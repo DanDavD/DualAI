@@ -51,14 +51,28 @@ export interface SonioxLiveUpdateSnapshot {
 export interface SonioxLiveTranslatorCallbacks {
   dispatchClause: (request: SonioxLiveClauseRequest) => void
   onLiveUpdate: (snapshot: SonioxLiveUpdateSnapshot) => void
+  cancelClause?: (clauseId: string) => void
 }
 
 export interface SonioxLiveTranslatorConfig {
-  /** Number of unpunctuated finalized words that immediately trigger a live clause stream (default 6). */
+  /**
+   * 'atomic_on_commit' (default): Silently pre-translates finalized clauses in the background
+   * while the speaker talks (zero live draft flicker), reveals the full translation in-place
+   * inside the SAME paragraph box after `inPlacePauseRevealMs` (default 450ms) of silence so
+   * interpretation is ready in 0.5-0.9s WITHOUT splitting paragraphs, and promotes atomically
+   * on commit (0ms when already revealed, ~300ms on instant mid-sentence speaker/language switch).
+   * 'live_stream': Streams clause translations live onto the draft row while speaking.
+   */
+  revealMode?: 'atomic_on_commit' | 'live_stream'
+  /** Silence window (ms) with unchanged visible text before fast in-place reveal inside the same box (default 450ms; 0 disables). */
+  inPlacePauseRevealMs?: number
+  /** Number of unpunctuated finalized words that trigger a background/live clause (default 7 in atomic mode, 4 in live_stream). */
   runOnChunkWords?: number
-  /** Short breath pause before translating a partial phrase of 1-5 finalized words (default 260ms). */
+  /** Fast pause flush before translating remaining finalized words in live_stream mode (default 180ms). */
   breathPauseMs?: number
-  /** Maximum prior clauses from the same paragraph passed as Gemini context (default 2). */
+  /** Longer anti-fragmentation flush window while live interim speech is still streaming (default 900ms in atomic mode, 450ms in live_stream). */
+  activeInterimBreathMs?: number
+  /** Maximum prior clauses from the same paragraph passed as context (default 2). */
   maxPriorContextClauses?: number
   /** Maximum automatic retries per failed clause before surfacing error (default 1). */
   maxSlotRetries?: number
@@ -66,6 +80,7 @@ export interface SonioxLiveTranslatorConfig {
 
 interface LiveClauseSlot {
   clauseId: string
+  activeRequestId: string | null
   attemptId: number
   startWordIdx: number
   endWordIdx: number
@@ -88,10 +103,17 @@ interface SonioxTurnState {
   domainId: DomainId
   timestampMs: number
   latestFullSourceText: string
+  lastObservedFullText: string
   claimedWordCount: number
+  lastObservedFinalizedCount: number
+  lastHasLiveInterim: boolean
   slots: LiveClauseSlot[]
   inFlightClauseIds: Set<string>
   breathTimer: ReturnType<typeof setTimeout> | null
+  pauseRevealTimer: ReturnType<typeof setTimeout> | null
+  pauseRevealSlot: LiveClauseSlot | null
+  hasRevealedInPlace: boolean
+  lastRevealedText: string
   isCommitted: boolean
   committedUtterance: TranscriptUtterance | null
   lastTimeToFirstTokenMs: number
@@ -100,8 +122,13 @@ interface SonioxTurnState {
   lastErrorMessage?: string
 }
 
-const DEFAULT_RUN_ON_CHUNK_WORDS = 6
-const DEFAULT_BREATH_PAUSE_MS = 260
+const DEFAULT_REVEAL_MODE: 'atomic_on_commit' | 'live_stream' = 'atomic_on_commit'
+const DEFAULT_IN_PLACE_PAUSE_REVEAL_MS = 450
+const DEFAULT_ATOMIC_RUN_ON_CHUNK_WORDS = 7
+const DEFAULT_LIVE_RUN_ON_CHUNK_WORDS = 4
+const DEFAULT_BREATH_PAUSE_MS = 180
+const DEFAULT_ATOMIC_ACTIVE_INTERIM_BREATH_MS = 900
+const DEFAULT_LIVE_ACTIVE_INTERIM_BREATH_MS = 450
 const DEFAULT_MAX_PRIOR_CONTEXT_CLAUSES = 2
 const DEFAULT_MAX_SLOT_RETRIES = 1
 const MAX_TRACKED_TURNS = 40
@@ -141,8 +168,11 @@ function joinClauseTranslations(parts: string[]): string {
 
 export class SonioxLiveGeminiTranslator {
   private callbacks: SonioxLiveTranslatorCallbacks
+  private revealMode: 'atomic_on_commit' | 'live_stream'
+  private inPlacePauseRevealMs: number
   private runOnChunkWords: number
   private breathPauseMs: number
+  private activeInterimBreathMs: number
   private maxPriorContextClauses: number
   private maxSlotRetries: number
   private turns: Map<string, SonioxTurnState> = new Map()
@@ -151,8 +181,25 @@ export class SonioxLiveGeminiTranslator {
 
   constructor(callbacks: SonioxLiveTranslatorCallbacks, config?: SonioxLiveTranslatorConfig) {
     this.callbacks = callbacks
-    this.runOnChunkWords = Math.max(3, config?.runOnChunkWords ?? DEFAULT_RUN_ON_CHUNK_WORDS)
+    this.revealMode = config?.revealMode ?? DEFAULT_REVEAL_MODE
+    this.inPlacePauseRevealMs =
+      this.revealMode === 'atomic_on_commit'
+        ? Math.max(0, config?.inPlacePauseRevealMs ?? DEFAULT_IN_PLACE_PAUSE_REVEAL_MS)
+        : 0
+    const defaultRunOn =
+      this.revealMode === 'atomic_on_commit'
+        ? DEFAULT_ATOMIC_RUN_ON_CHUNK_WORDS
+        : DEFAULT_LIVE_RUN_ON_CHUNK_WORDS
+    const defaultActiveInterim =
+      this.revealMode === 'atomic_on_commit'
+        ? DEFAULT_ATOMIC_ACTIVE_INTERIM_BREATH_MS
+        : DEFAULT_LIVE_ACTIVE_INTERIM_BREATH_MS
+    this.runOnChunkWords = Math.max(3, config?.runOnChunkWords ?? defaultRunOn)
     this.breathPauseMs = Math.max(80, config?.breathPauseMs ?? DEFAULT_BREATH_PAUSE_MS)
+    this.activeInterimBreathMs = Math.max(
+      this.breathPauseMs,
+      config?.activeInterimBreathMs ?? Math.max(this.breathPauseMs * 2, defaultActiveInterim)
+    )
     this.maxPriorContextClauses = Math.max(
       1,
       config?.maxPriorContextClauses ?? DEFAULT_MAX_PRIOR_CONTEXT_CLAUSES
@@ -163,6 +210,18 @@ export class SonioxLiveGeminiTranslator {
   public getCurrentTranslation(turnId: string): TranslationResult | null {
     const entry = this.turns.get(turnId)
     if (!entry) return null
+    if (this.revealMode === 'atomic_on_commit') {
+      if (entry.isCommitted) {
+        if (entry.inFlightClauseIds.size > 0) return null
+        const assembled = this.assembleTranslatedText(entry)
+        if (!assembled) return null
+        return this.buildResult(entry, assembled, this.hasFailedSlot(entry))
+      }
+      if (!entry.lastRevealedText) {
+        return null
+      }
+      return this.buildResult(entry, entry.lastRevealedText, this.hasFailedSlot(entry), true)
+    }
     const assembled = this.assembleTranslatedText(entry)
     if (!assembled) return null
     return this.buildResult(entry, assembled, this.hasFailedSlot(entry))
@@ -170,12 +229,20 @@ export class SonioxLiveGeminiTranslator {
 
   /**
    * Explicitly discards an uncommitted draft turn (e.g. provisional-only or duplicate-suppressed
-   * turn dropped by SonioxStreamAssembler) so its breathTimer and state cannot leak or overwrite.
+   * turn dropped by SonioxStreamAssembler) so its timers and state cannot leak or overwrite.
    */
   public discardTurn(turnId: string): void {
     const entry = this.turns.get(turnId)
     if (!entry || entry.isCommitted) return
     this.clearBreathTimer(entry)
+    this.clearPauseRevealTimer(entry)
+    for (const slot of entry.slots) {
+      this.abortSlot(slot)
+    }
+    if (entry.pauseRevealSlot) {
+      this.abortSlot(entry.pauseRevealSlot)
+      entry.pauseRevealSlot = null
+    }
     if (this.activeDraftTurnByChannel.get(entry.channelId) === turnId) {
       this.activeDraftTurnByChannel.delete(entry.channelId)
     }
@@ -184,9 +251,10 @@ export class SonioxLiveGeminiTranslator {
 
   /**
    * Ingests a live Soniox draft snapshot from SonioxStreamAssembler.
-   * Claims newly finalized words into O(N) live-streaming Gemini clause requests
-   * immediately on clause punctuation, >= 6 run-on words (holding back 1 trailing word
-   * while live interim speech is active to prevent mid-word BPE splits), or a 260ms breath pause.
+   * Claims newly finalized words into O(N) live-streaming clause requests immediately on
+   * clause punctuation, >= 4 run-on words (holding back 1 trailing word while live interim
+   * speech is active to prevent mid-word BPE splits), a fast 180ms pause breath when live
+   * speech stops, or a 450ms anti-fragmentation flush window for 2-3 word phrases mid-speech.
    */
   public ingestDraft(params: {
     utterance: TranscriptUtterance
@@ -220,14 +288,41 @@ export class SonioxLiveGeminiTranslator {
     entry.targetLang = targetLang
     entry.domainId = domainId
 
+    const normalizedFullText = utterance.text.trim()
+    const fullTextChanged = normalizedFullText !== entry.lastObservedFullText
+    entry.lastObservedFullText = normalizedFullText
+
+    // Whenever new speech arrives on an already-revealed draft, pause further in-place
+    // emissions until the speaker pauses again (450ms) or commits, while preserving
+    // entry.lastRevealedText on screen so there is zero blank flash.
+    if (this.revealMode === 'atomic_on_commit' && this.inPlacePauseRevealMs > 0) {
+      if (fullTextChanged) {
+        entry.hasRevealedInPlace = false
+        this.scheduleInPlacePauseReveal(entry, normalizedFullText)
+      } else if (!entry.pauseRevealTimer && !entry.hasRevealedInPlace && normalizedFullText) {
+        this.scheduleInPlacePauseReveal(entry, normalizedFullText)
+      }
+    }
+
     const finalizedSource = (utterance.finalizedText ?? '').trim()
     const finalizedWords = splitWords(finalizedSource)
     const hasLiveInterim = Boolean(utterance.interimText?.trim())
+    const finalizedChanged = finalizedWords.length !== entry.lastObservedFinalizedCount
+    const interimStateChanged = hasLiveInterim !== entry.lastHasLiveInterim
+    entry.lastObservedFinalizedCount = finalizedWords.length
+    entry.lastHasLiveInterim = hasLiveInterim
 
     // Reconcile last claimed slot if BPE suffix ("5"->"500", "met"->"metformin") or "?"/"!" mutated it
     this.reconcileLastSlotMutation(entry, finalizedWords)
 
     if (finalizedWords.length <= entry.claimedWordCount) {
+      this.clearBreathTimer(entry)
+      return
+    }
+
+    // If neither the finalized word count nor the active-interim state changed, keep any
+    // armed breath timer running undisturbed so interim frame noise cannot starve or thrash it.
+    if (!finalizedChanged && !interimStateChanged && entry.breathTimer) {
       return
     }
 
@@ -238,11 +333,12 @@ export class SonioxLiveGeminiTranslator {
       const unclaimed = finalizedWords.slice(entry.claimedWordCount)
 
       // Trigger A (0ms): Clause or sentence punctuation boundary
+      const minSoftPunctWords = this.revealMode === 'atomic_on_commit' ? 3 : 2
       let punctCutIdx = -1
       for (let i = unclaimed.length - 1; i >= 0; i--) {
         if (CLAUSE_PUNCT_REGEX.test(unclaimed[i])) {
           const isSentenceEnd = SENTENCE_END_PUNCT_REGEX.test(unclaimed[i])
-          if (i + 1 >= 2 || isSentenceEnd) {
+          if (i + 1 >= minSoftPunctWords || isSentenceEnd) {
             punctCutIdx = i
             break
           }
@@ -253,7 +349,7 @@ export class SonioxLiveGeminiTranslator {
         const startIdx = entry.claimedWordCount
         const chunkWords = unclaimed.slice(0, punctCutIdx + 1)
         entry.claimedWordCount = startIdx + chunkWords.length
-        this.dispatchNewSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
+        this.promoteOrDispatchSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
         continue
       }
 
@@ -269,16 +365,27 @@ export class SonioxLiveGeminiTranslator {
         const takeCount = Math.max(this.runOnChunkWords, Math.min(maxTake, this.runOnChunkWords + 2))
         const chunkWords = unclaimed.slice(0, takeCount)
         entry.claimedWordCount = startIdx + chunkWords.length
-        this.dispatchNewSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
+        this.promoteOrDispatchSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
         continue
       }
 
-      // Trigger C (260ms micro-timer): Short phrase or valid single-word answer without punctuation
-      const isMeaningfulShortPhrase =
-        unclaimed.length >= 2 ||
-        (unclaimed.length === 1 && unclaimed[0].replace(/[^\p{L}\p{N}]/gu, '').length >= 2)
+      // Trigger C: In atomic_on_commit with in-place pause reveal enabled, do NOT permanently lock
+      // short unpunctuated stubs into entry.slots (so if the speaker continues after a 0.6s breath,
+      // the full grammatical phrase translates cleanly together!). Ephemeral pauseReveal handles
+      // the 450ms fast reveal and promotes cleanly on commit with 0 duplicate calls.
+      if (this.revealMode === 'atomic_on_commit' && this.inPlacePauseRevealMs > 0) {
+        break
+      }
+
+      // Breath/pause micro-timer (for live_stream or commit-only mode with inPlacePauseRevealMs=0)
+      const minActiveInterimWords = this.revealMode === 'atomic_on_commit' ? 3 : 2
+      const isMeaningfulShortPhrase = hasLiveInterim
+        ? unclaimed.length >= minActiveInterimWords
+        : unclaimed.length >= 2 ||
+          (unclaimed.length === 1 && unclaimed[0].replace(/[^\p{L}\p{N}]/gu, '').length >= 2)
 
       if (isMeaningfulShortPhrase) {
+        const timerDelayMs = hasLiveInterim ? this.activeInterimBreathMs : this.breathPauseMs
         const snapshotStartIdx = entry.claimedWordCount
         const snapshotEndIdx = finalizedWords.length
         const pendingWords = [...unclaimed]
@@ -292,7 +399,7 @@ export class SonioxLiveGeminiTranslator {
           const actualStart = entry.claimedWordCount
           entry.claimedWordCount = actualStart + sliceToSend.length
           this.dispatchNewSlot(entry, actualStart, entry.claimedWordCount, sliceToSend)
-        }, this.breathPauseMs)
+        }, timerDelayMs)
       }
       break
     }
@@ -301,8 +408,8 @@ export class SonioxLiveGeminiTranslator {
   /**
    * Commits a Soniox paragraph block (triggered by speaker interruption, language switch,
    * long silence pause, <fin>, or monologue cap). Reconciles any BPE/punctuation mutation,
-   * retries any previously failed clause once, and dispatches ONLY untranslated trailing tail words
-   * (or promotes in 0ms if all clauses are already settled).
+   * promotes matching in-place pause reveal with ZERO duplicate API calls, retries any failed
+   * clause once, and dispatches ONLY untranslated trailing tail words.
    */
   public ingestCommit(params: {
     utterance: TranscriptUtterance
@@ -324,10 +431,12 @@ export class SonioxLiveGeminiTranslator {
       domainId
     })
     this.clearBreathTimer(entry)
+    this.clearPauseRevealTimer(entry)
 
     entry.isCommitted = true
     entry.committedUtterance = utterance
     entry.latestFullSourceText = utterance.text
+    entry.lastObservedFullText = utterance.text.trim()
     entry.speakerId = utterance.speakerId ?? entry.speakerId
     entry.speakerLabel = utterance.speakerLabel || entry.speakerLabel
     entry.sourceLang = sourceLang
@@ -347,12 +456,15 @@ export class SonioxLiveGeminiTranslator {
       }
     }
 
-    // 3. Dispatch ONLY any unclaimed trailing tail words
+    // 3. Promote matching ephemeral pauseReveal (0 duplicate API calls!) or dispatch ONLY unclaimed tail
     if (committedWords.length > entry.claimedWordCount) {
       const startIdx = entry.claimedWordCount
       const tailWords = committedWords.slice(startIdx)
       entry.claimedWordCount = committedWords.length
-      this.dispatchNewSlot(entry, startIdx, entry.claimedWordCount, tailWords)
+      this.promoteOrDispatchSlot(entry, startIdx, entry.claimedWordCount, tailWords)
+    } else if (entry.pauseRevealSlot) {
+      this.abortSlot(entry.pauseRevealSlot)
+      entry.pauseRevealSlot = null
     }
 
     this.emitUpdate(entry)
@@ -362,6 +474,14 @@ export class SonioxLiveGeminiTranslator {
   public reset(): void {
     for (const entry of this.turns.values()) {
       this.clearBreathTimer(entry)
+      this.clearPauseRevealTimer(entry)
+      for (const slot of entry.slots) {
+        this.abortSlot(slot)
+      }
+      if (entry.pauseRevealSlot) {
+        this.abortSlot(entry.pauseRevealSlot)
+        entry.pauseRevealSlot = null
+      }
     }
     this.turns.clear()
     this.activeDraftTurnByChannel.clear()
@@ -389,10 +509,17 @@ export class SonioxLiveGeminiTranslator {
       domainId,
       timestampMs: utterance.timestampMs,
       latestFullSourceText: utterance.text,
+      lastObservedFullText: '',
       claimedWordCount: 0,
+      lastObservedFinalizedCount: 0,
+      lastHasLiveInterim: false,
       slots: [],
       inFlightClauseIds: new Set(),
       breathTimer: null,
+      pauseRevealTimer: null,
+      pauseRevealSlot: null,
+      hasRevealedInPlace: false,
+      lastRevealedText: '',
       isCommitted: false,
       committedUtterance: null,
       lastTimeToFirstTokenMs: 0,
@@ -401,6 +528,40 @@ export class SonioxLiveGeminiTranslator {
     }
     this.turns.set(utterance.id, created)
     return created
+  }
+
+  private abortSlot(slot: LiveClauseSlot): void {
+    slot.attemptId += 1
+    if (slot.activeRequestId) {
+      const reqId = slot.activeRequestId
+      slot.activeRequestId = null
+      this.callbacks.cancelClause?.(reqId)
+    }
+  }
+
+  private promoteOrDispatchSlot(
+    entry: SonioxTurnState,
+    startWordIdx: number,
+    endWordIdx: number,
+    chunkWords: string[]
+  ): void {
+    const pr = entry.pauseRevealSlot
+    if (
+      pr &&
+      pr.status !== 'error' &&
+      pr.startWordIdx === startWordIdx &&
+      wordsEqual(pr.sourceWords, chunkWords)
+    ) {
+      entry.pauseRevealSlot = null
+      pr.endWordIdx = endWordIdx
+      entry.slots.push(pr)
+      if (pr.status === 'streaming') {
+        entry.inFlightClauseIds.add(pr.clauseId)
+      }
+      return
+    }
+    this.invalidateSupersededPauseReveal(entry)
+    this.dispatchNewSlot(entry, startWordIdx, endWordIdx, chunkWords)
   }
 
   /**
@@ -416,6 +577,8 @@ export class SonioxLiveGeminiTranslator {
     const latestSpan = currentFinalizedWords.slice(lastSlot.startWordIdx, lastSlot.endWordIdx)
     if (wordsEqual(latestSpan, lastSlot.sourceWords)) return
 
+    this.abortSlot(lastSlot)
+    lastSlot.retries = 0
     lastSlot.sourceWords = latestSpan
     lastSlot.sourceText = latestSpan.join(' ')
     this.executeSlotRequest(entry, lastSlot)
@@ -433,6 +596,7 @@ export class SonioxLiveGeminiTranslator {
     this.clauseSeq += 1
     const slot: LiveClauseSlot = {
       clauseId: `${entry.turnId}-sc-${this.clauseSeq}`,
+      activeRequestId: null,
       attemptId: 0,
       startWordIdx,
       endWordIdx,
@@ -449,10 +613,16 @@ export class SonioxLiveGeminiTranslator {
   }
 
   private executeSlotRequest(entry: SonioxTurnState, slot: LiveClauseSlot): void {
+    if (slot.activeRequestId) {
+      const prevReqId = slot.activeRequestId
+      slot.activeRequestId = null
+      this.callbacks.cancelClause?.(prevReqId)
+    }
     slot.attemptId += 1
     const activeAttempt = slot.attemptId
     const requestId =
       activeAttempt === 1 ? slot.clauseId : `${slot.clauseId}-r${activeAttempt}`
+    slot.activeRequestId = requestId
 
     slot.status = 'streaming'
     slot.streamedText = ''
@@ -494,11 +664,14 @@ export class SonioxLiveGeminiTranslator {
         if (this.turns.get(entry.turnId) !== entry) return
         if (slot.attemptId !== activeAttempt || slot.status !== 'streaming') return
         slot.streamedText = accumulatedClauseText
-        this.emitUpdate(entry)
+        if (this.revealMode === 'live_stream') {
+          this.emitUpdate(entry)
+        }
       },
       onComplete: (result) => {
         if (this.turns.get(entry.turnId) !== entry) return
         if (slot.attemptId !== activeAttempt) return
+        slot.activeRequestId = null
         slot.finalText = result.translatedText.trim()
         slot.streamedText = slot.finalText
         slot.status = 'complete'
@@ -512,12 +685,22 @@ export class SonioxLiveGeminiTranslator {
         if (result.endToEndLatencyMs > 0) {
           entry.lastEndToEndLatencyMs = result.endToEndLatencyMs
         }
-        this.emitUpdate(entry)
+        if (
+          this.revealMode === 'live_stream' ||
+          (entry.isCommitted && entry.inFlightClauseIds.size === 0) ||
+          (!entry.isCommitted &&
+            entry.hasRevealedInPlace &&
+            entry.inFlightClauseIds.size === 0 &&
+            (!entry.pauseRevealSlot || entry.pauseRevealSlot.status === 'complete'))
+        ) {
+          this.emitUpdate(entry)
+        }
         this.pruneSettledTurns()
       },
       onError: (error) => {
         if (this.turns.get(entry.turnId) !== entry) return
         if (slot.attemptId !== activeAttempt) return
+        slot.activeRequestId = null
         // Immediately wipe any truncated partial tokens so mid-stream errors never leak garbage
         slot.streamedText = ''
         slot.finalText = null
@@ -531,8 +714,218 @@ export class SonioxLiveGeminiTranslator {
 
         slot.status = 'error'
         entry.inFlightClauseIds.delete(slot.clauseId)
-        this.emitUpdate(entry)
+        if (
+          this.revealMode === 'live_stream' ||
+          (entry.isCommitted && entry.inFlightClauseIds.size === 0)
+        ) {
+          this.emitUpdate(entry)
+        }
         this.pruneSettledTurns()
+      }
+    })
+  }
+
+  private scheduleInPlacePauseReveal(entry: SonioxTurnState, normalizedFullText: string): void {
+    this.clearPauseRevealTimer(entry)
+    const fullWords = splitWords(normalizedFullText)
+    const isMeaningful =
+      fullWords.length >= 2 ||
+      (fullWords.length === 1 && fullWords[0].replace(/[^\p{L}\p{N}]/gu, '').length >= 2)
+    if (!isMeaningful) return
+
+    entry.pauseRevealTimer = setTimeout(() => {
+      entry.pauseRevealTimer = null
+      this.triggerInPlacePauseReveal(entry)
+    }, this.inPlacePauseRevealMs)
+  }
+
+  private invalidateSupersededPauseReveal(entry: SonioxTurnState): void {
+    if (entry.pauseRevealSlot && entry.claimedWordCount > entry.pauseRevealSlot.startWordIdx) {
+      this.abortSlot(entry.pauseRevealSlot)
+      entry.pauseRevealSlot = null
+    }
+  }
+
+  /**
+   * Fires after `inPlacePauseRevealMs` (default 450ms) of unchanged visible text on an open turn.
+   * Translates any remaining unclaimed tail (including stable provisional Soniox words) silently
+   * and reveals the complete paragraph inside the SAME box in 0.5-0.9s WITHOUT splitting it.
+   */
+  private triggerInPlacePauseReveal(entry: SonioxTurnState): void {
+    if (this.turns.get(entry.turnId) !== entry || entry.isCommitted) return
+
+    const fullWords = splitWords(entry.latestFullSourceText)
+    if (fullWords.length === 0) return
+
+    const tailStartIdx = Math.min(entry.claimedWordCount, fullWords.length)
+    const tailWords = fullWords.slice(tailStartIdx)
+
+    if (tailWords.length === 0) {
+      if (entry.pauseRevealSlot) {
+        this.abortSlot(entry.pauseRevealSlot)
+        entry.pauseRevealSlot = null
+      }
+      entry.hasRevealedInPlace = true
+      if (entry.inFlightClauseIds.size === 0) {
+        this.emitUpdate(entry)
+      }
+      return
+    }
+
+    const existing = entry.pauseRevealSlot
+    if (
+      existing &&
+      existing.status !== 'error' &&
+      existing.startWordIdx === tailStartIdx &&
+      wordsEqual(existing.sourceWords, tailWords)
+    ) {
+      entry.hasRevealedInPlace = true
+      if (existing.status === 'complete' && entry.inFlightClauseIds.size === 0) {
+        this.emitUpdate(entry)
+      }
+      return
+    }
+
+    if (existing) {
+      this.abortSlot(existing)
+    }
+
+    const cleanTail = tailWords.join(' ').trim()
+    if (!cleanTail) return
+
+    this.clauseSeq += 1
+    const pauseSlot: LiveClauseSlot = {
+      clauseId: `${entry.turnId}-pr-${this.clauseSeq}`,
+      activeRequestId: null,
+      attemptId: 0,
+      startWordIdx: tailStartIdx,
+      endWordIdx: fullWords.length,
+      sourceWords: [...tailWords],
+      sourceText: cleanTail,
+      streamedText: '',
+      finalText: null,
+      status: 'streaming',
+      retries: 0
+    }
+    entry.pauseRevealSlot = pauseSlot
+    entry.hasRevealedInPlace = true
+    this.executePauseRevealSlot(entry, pauseSlot)
+  }
+
+  private executePauseRevealSlot(entry: SonioxTurnState, slot: LiveClauseSlot): void {
+    if (slot.activeRequestId) {
+      const prevReqId = slot.activeRequestId
+      slot.activeRequestId = null
+      this.callbacks.cancelClause?.(prevReqId)
+    }
+    slot.attemptId += 1
+    const activeAttempt = slot.attemptId
+    const requestId =
+      activeAttempt === 1 ? slot.clauseId : `${slot.clauseId}-r${activeAttempt}`
+    slot.activeRequestId = requestId
+
+    slot.status = 'streaming'
+    slot.streamedText = ''
+    slot.finalText = null
+
+    const priorClausesHistory: DialogueTurn[] = entry.slots
+      .filter((s) => s.status === 'complete' && Boolean(s.finalText?.trim()))
+      .slice(-this.maxPriorContextClauses)
+      .map((s) => ({
+        id: `ctx-${s.clauseId}`,
+        channelId: entry.channelId,
+        speakerLabel: entry.speakerLabel,
+        sourceLang: entry.sourceLang,
+        targetLang: entry.targetLang,
+        sourceText: s.sourceText,
+        translatedText: s.finalText || '',
+        domainId: entry.domainId,
+        timestampMs: entry.timestampMs
+      }))
+
+    this.callbacks.dispatchClause({
+      turnId: entry.turnId,
+      clauseId: requestId,
+      channelId: entry.channelId,
+      speakerId: entry.speakerId,
+      speakerLabel: entry.speakerLabel,
+      sourceLang: entry.sourceLang,
+      targetLang: entry.targetLang,
+      operatingMode: entry.operatingMode,
+      domainId: entry.domainId,
+      sourceClauseText: slot.sourceText,
+      priorClausesHistory,
+      timestampMs: entry.timestampMs,
+      onToken: (accumulatedClauseText) => {
+        if (this.turns.get(entry.turnId) !== entry) return
+        if (slot.attemptId !== activeAttempt || slot.status !== 'streaming') return
+        slot.streamedText = accumulatedClauseText
+      },
+      onComplete: (result) => {
+        if (this.turns.get(entry.turnId) !== entry) return
+        if (slot.attemptId !== activeAttempt) return
+        slot.activeRequestId = null
+        slot.finalText = result.translatedText.trim()
+        slot.streamedText = slot.finalText
+        slot.status = 'complete'
+        if (result.timeToFirstTokenMs > 0) {
+          entry.lastTimeToFirstTokenMs = result.timeToFirstTokenMs
+        }
+        if (result.totalDurationMs > 0) {
+          entry.lastTotalDurationMs = result.totalDurationMs
+        }
+        if (result.endToEndLatencyMs > 0) {
+          entry.lastEndToEndLatencyMs = result.endToEndLatencyMs
+        }
+
+        // If Trigger A/B or ingestCommit promoted this in-flight pauseRevealSlot directly into
+        // entry.slots, settle cleanly with zero duplicate API calls.
+        if (entry.slots.includes(slot)) {
+          entry.inFlightClauseIds.delete(slot.clauseId)
+          if (
+            (entry.isCommitted && entry.inFlightClauseIds.size === 0) ||
+            (!entry.isCommitted &&
+              entry.hasRevealedInPlace &&
+              entry.inFlightClauseIds.size === 0 &&
+              (!entry.pauseRevealSlot || entry.pauseRevealSlot.status === 'complete'))
+          ) {
+            this.emitUpdate(entry)
+          }
+          this.pruneSettledTurns()
+          return
+        }
+
+        if (
+          entry.pauseRevealSlot === slot &&
+          !entry.isCommitted &&
+          entry.hasRevealedInPlace &&
+          entry.inFlightClauseIds.size === 0
+        ) {
+          this.emitUpdate(entry)
+        }
+      },
+      onError: (error) => {
+        if (this.turns.get(entry.turnId) !== entry) return
+        if (slot.attemptId !== activeAttempt) return
+        slot.activeRequestId = null
+        slot.streamedText = ''
+        slot.finalText = null
+        entry.lastErrorMessage = error.message
+
+        if (slot.retries < this.maxSlotRetries) {
+          slot.retries += 1
+          this.executePauseRevealSlot(entry, slot)
+          return
+        }
+
+        slot.status = 'error'
+        if (entry.slots.includes(slot)) {
+          entry.inFlightClauseIds.delete(slot.clauseId)
+          if (entry.isCommitted && entry.inFlightClauseIds.size === 0) {
+            this.emitUpdate(entry)
+          }
+          this.pruneSettledTurns()
+        }
       }
     })
   }
@@ -558,13 +951,25 @@ export class SonioxLiveGeminiTranslator {
       }
       parts.push(txt)
     }
+
+    if (
+      !entry.isCommitted &&
+      entry.pauseRevealSlot &&
+      entry.pauseRevealSlot.status === 'complete' &&
+      entry.pauseRevealSlot.startWordIdx === entry.claimedWordCount &&
+      entry.pauseRevealSlot.finalText
+    ) {
+      parts.push(entry.pauseRevealSlot.finalText)
+    }
+
     return joinClauseTranslations(parts)
   }
 
   private buildResult(
     entry: SonioxTurnState,
     assembledText: string,
-    hasFailedSlot: boolean
+    hasFailedSlot: boolean,
+    isInPlaceSettledReveal: boolean = false
   ): TranslationResult {
     const isFullySettled = entry.isCommitted && entry.inFlightClauseIds.size === 0
     const now = Date.now()
@@ -586,7 +991,7 @@ export class SonioxLiveGeminiTranslator {
             timestampMs: now
           }))
         : [],
-      isStreaming: !isFullySettled,
+      isStreaming: isInPlaceSettledReveal ? false : !isFullySettled,
       isComplete: isFullySettled && assembledText.length > 0 && !hasFailedSlot,
       domainId: entry.domainId,
       timeToFirstTokenMs: entry.lastTimeToFirstTokenMs,
@@ -598,8 +1003,40 @@ export class SonioxLiveGeminiTranslator {
   }
 
   private emitUpdate(entry: SonioxTurnState): void {
-    const assembled = this.assembleTranslatedText(entry)
+    if (this.revealMode === 'atomic_on_commit' && !entry.isCommitted) {
+      if (!entry.hasRevealedInPlace) {
+        return
+      }
+      if (
+        entry.inFlightClauseIds.size > 0 ||
+        (entry.pauseRevealSlot && entry.pauseRevealSlot.status !== 'complete')
+      ) {
+        return
+      }
+      const assembled = this.assembleTranslatedText(entry)
+      if (!assembled) return
+      entry.lastRevealedText = assembled
+      const hasFailedSlot = this.hasFailedSlot(entry)
+      this.callbacks.onLiveUpdate({
+        turnId: entry.turnId,
+        channelId: entry.channelId,
+        isCommitted: false,
+        isFullySettled: false,
+        hasAnyTranslation: true,
+        hasFailedSlot,
+        committedUtterance: null,
+        result: this.buildResult(entry, assembled, hasFailedSlot, true),
+        erroredAll: false,
+        lastErrorMessage: entry.lastErrorMessage
+      })
+      return
+    }
+
     const isFullySettled = entry.isCommitted && entry.inFlightClauseIds.size === 0
+    const assembled =
+      this.revealMode === 'atomic_on_commit' && !isFullySettled
+        ? entry.lastRevealedText
+        : this.assembleTranslatedText(entry)
     const hasAnyTranslation = assembled.length > 0
     const hasFailedSlot = this.hasFailedSlot(entry)
     const erroredAll =
@@ -629,11 +1066,19 @@ export class SonioxLiveGeminiTranslator {
     }
   }
 
+  private clearPauseRevealTimer(entry: SonioxTurnState): void {
+    if (entry.pauseRevealTimer) {
+      clearTimeout(entry.pauseRevealTimer)
+      entry.pauseRevealTimer = null
+    }
+  }
+
   private pruneSettledTurns(): void {
     if (this.turns.size <= MAX_TRACKED_TURNS) return
     for (const [id, entry] of this.turns.entries()) {
       if (entry.isCommitted && entry.inFlightClauseIds.size === 0) {
         this.clearBreathTimer(entry)
+        this.clearPauseRevealTimer(entry)
         this.turns.delete(id)
         if (this.turns.size <= MAX_TRACKED_TURNS) break
       }
