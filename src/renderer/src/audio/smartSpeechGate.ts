@@ -11,10 +11,11 @@
  *    with 2-frame onset confirmation (rejects single-sample clicks and steady ambient hum).
  * 3. Buffers the trailing 320ms of audio locally while closed and flushes it immediately
  *    when speech begins so first syllables are never clipped.
- * 4. Batches small 8ms AudioWorklet quanta into 48ms frames (768 samples @ 16kHz),
- *    reducing WebSocket frame overhead by 6x.
- * 5. Enforces a 2,200ms hangover followed by ONE clean finalize so brief natural breaths
- *    never chop sentences mid-phrase.
+ * 4. Batches small 8ms AudioWorklet quanta into 32ms frames (512 samples @ 16kHz),
+ *    reducing WebSocket frame overhead while keeping streaming latency minimal.
+ * 5. Enforces a 2,200ms silence hangover followed by ONE clean finalize so brief natural
+ *    breaths never clip soft syllables or chop sentences mid-phrase (fast 0.5-0.9s translation
+ *    reveal is handled independently inside SonioxLiveGeminiTranslator without cutting audio).
  */
 
 export interface SmartSpeechGateConfig {

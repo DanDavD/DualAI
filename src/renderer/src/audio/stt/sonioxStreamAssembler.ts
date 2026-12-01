@@ -181,7 +181,6 @@ export class SonioxStreamAssembler {
     let sawOriginalActivity = false
     let sawTranslationActivity = false
     let sawSoftEnd = false
-    let sawHardFinalize = false
 
     const updatedCommittedTurns = new Set<InternalTurnState>()
     const committedInterimTranslations = new Map<InternalTurnState, string>()
@@ -199,7 +198,18 @@ export class SonioxStreamAssembler {
       }
 
       if (raw.text === '<fin>') {
-        sawHardFinalize = true
+        // Commit inline at the exact <fin> boundary so any Turn 2 tokens later in the same
+        // batch start cleanly on a brand-new turn instead of fusing into Turn 1 or being lost.
+        if (this.activeTurn) {
+          this.activeTurn.interimOriginalText = ''
+          this.activeTurn.interimTranslatedText = ''
+          this.commitActiveTurn()
+        }
+        frameInterimOriginal = ''
+        frameInterimTranslation = ''
+        sawOriginalActivity = false
+        sawTranslationActivity = false
+        sawSoftEnd = false
         continue
       }
 
@@ -357,14 +367,16 @@ export class SonioxStreamAssembler {
         }
 
         // Prevent infinite walls of text during nonstop monologues: once >= maxMonologueWords (75),
-        // split immediately and cleanly at the sentence-ending punctuation (. ? !) so trailing
-        // tokens in the same batch start cleanly on the next paragraph and never leak across speakers.
+        // split cleanly at sentence-ending punctuation (. ? !), or enforce a hard safety cap at
+        // 1.5x maxMonologueWords (~112 words) if the speaker runs on without punctuation.
         const maxWords = this.config.maxMonologueWords ?? DEFAULT_MAX_MONOLOGUE_WORDS
         const currentClean = cleanJoinedText(this.activeTurn.finalOriginalText)
+        const currentWordCount = currentClean ? currentClean.split(/\s+/).length : 0
+        const hardFallbackWords = Math.round(maxWords * 1.5)
         if (
           maxWords > 0 &&
-          SENTENCE_END_REGEX.test(currentClean) &&
-          currentClean.split(/\s+/).length >= maxWords
+          ((SENTENCE_END_REGEX.test(currentClean) && currentWordCount >= maxWords) ||
+            currentWordCount >= hardFallbackWords)
         ) {
           this.commitActiveTurn()
         }
@@ -401,22 +413,14 @@ export class SonioxStreamAssembler {
     }
 
     if (this.activeTurn) {
-      if (sawOriginalActivity || sawSoftEnd || sawHardFinalize) {
-        this.activeTurn.interimOriginalText =
-          sawSoftEnd || sawHardFinalize ? '' : frameInterimOriginal
+      if (sawOriginalActivity || sawSoftEnd) {
+        this.activeTurn.interimOriginalText = sawSoftEnd ? '' : frameInterimOriginal
       }
-      if (sawTranslationActivity || sawSoftEnd || sawHardFinalize) {
-        this.activeTurn.interimTranslatedText =
-          sawSoftEnd || sawHardFinalize ? '' : frameInterimTranslation
+      if (sawTranslationActivity || sawSoftEnd) {
+        this.activeTurn.interimTranslatedText = sawSoftEnd ? '' : frameInterimTranslation
       }
 
-      // Hard finalize (<fin> after confirmed 2.2s audio silence pause) commits cleanly
-      if (sawHardFinalize) {
-        this.commitActiveTurn()
-        return
-      }
-
-      // Silence-threshold settle commit (default 2,200ms):
+      // Silence-threshold settle commit (default 4,500ms):
       // Arms whenever finalized text is present and no provisional speech is currently streaming
       // (including after a dropped transient provisional frame when endpoint detection is OFF).
       const hasFinalizedText = cleanJoinedText(this.activeTurn.finalOriginalText).length > 0
@@ -616,10 +620,15 @@ export class SonioxStreamAssembler {
       return
     }
 
-    // Suppress back-to-back exact duplicate committed paragraph within 6s window
+    // Suppress back-to-back exact duplicate committed paragraph (>= 12 chars, same speaker,
+    // within 6s window) without ever deleting valid short replies like "Sí.", "Bien.", or "OK.".
     const lastCommitted = this.recentCommitted[this.recentCommitted.length - 1]
     if (
+      finalOrig.length >= 12 &&
       lastCommitted &&
+      lastCommitted.speakerId === turn.speakerId &&
+      lastCommitted.committedAtMs !== null &&
+      Date.now() - lastCommitted.committedAtMs <= 6000 &&
       cleanJoinedText(lastCommitted.finalOriginalText).toLowerCase() === finalOrig.toLowerCase()
     ) {
       this.callbacks.onUnifiedDraftDiscard?.(this.config.channelId, turn.id)

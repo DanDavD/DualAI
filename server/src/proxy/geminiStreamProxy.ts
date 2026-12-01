@@ -494,8 +494,7 @@ function sanitizeErrorSecrets(msg: string): string {
 
 /**
  * Streams a live translation from OpenRouter (OpenAI-compatible SSE `/chat/completions`),
- * sorting upstream providers by maximum throughput (Groq/Cerebras/Fireworks) with automatic
- * multi-provider failover.
+ * sorting upstream providers by lowest latency (minimum TTFT) with automatic failover.
  */
 async function streamOpenRouterChat(params: {
   apiKey: string
@@ -504,10 +503,20 @@ async function streamOpenRouterChat(params: {
   systemInstruction: string
   prompt: string
   temperature: number
+  maxTokens: number
+  clientSignal?: AbortSignal
   isAborted: () => boolean
   onToken: (text: string) => void
 }): Promise<string> {
   const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort()
+  if (params.clientSignal) {
+    if (params.clientSignal.aborted) {
+      controller.abort()
+    } else {
+      params.clientSignal.addEventListener('abort', onClientAbort, { once: true })
+    }
+  }
   const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
 
   try {
@@ -524,9 +533,9 @@ async function streamOpenRouterChat(params: {
         model: params.model,
         stream: true,
         temperature: params.temperature,
-        max_tokens: 512,
+        max_tokens: params.maxTokens,
         provider: {
-          sort: 'throughput',
+          sort: 'latency',
           allow_fallbacks: true
         },
         messages: [
@@ -546,6 +555,36 @@ async function streamOpenRouterChat(params: {
     let sseBuffer = ''
     let fullOutput = ''
 
+    const processSseLine = (rawLine: string): void => {
+      const line = rawLine.trim()
+      if (!line || line.startsWith(':')) return
+      if (!line.startsWith('data:')) return
+      const dataStr = line.slice(5).trim()
+      if (!dataStr || dataStr === '[DONE]') return
+
+      try {
+        const parsed = JSON.parse(dataStr) as {
+          choices?: Array<{ delta?: { content?: string | null } }>
+          error?: { message?: string; code?: number }
+        }
+        if (parsed.error?.message) {
+          throw new Error(
+            `OpenRouter stream error (${parsed.error.code ?? 'unknown'}): ${parsed.error.message}`
+          )
+        }
+        const deltaText = parsed.choices?.[0]?.delta?.content
+        if (typeof deltaText === 'string' && deltaText.length > 0) {
+          fullOutput += deltaText
+          params.onToken(deltaText)
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.message.startsWith('OpenRouter stream error')) {
+          throw parseErr
+        }
+        // Ignore malformed keepalive fragments
+      }
+    }
+
     try {
       while (true) {
         if (params.isAborted()) {
@@ -553,40 +592,22 @@ async function streamOpenRouterChat(params: {
           break
         }
         const { done, value } = await reader.read()
-        if (done) break
+        if (done) {
+          sseBuffer += decoder.decode()
+          if (sseBuffer.trim().length > 0 && !params.isAborted()) {
+            for (const trailingLine of sseBuffer.split(/\r?\n/)) {
+              processSseLine(trailingLine)
+            }
+          }
+          break
+        }
 
         sseBuffer += decoder.decode(value, { stream: true })
         const lines = sseBuffer.split(/\r?\n/)
         sseBuffer = lines.pop() || ''
 
         for (const rawLine of lines) {
-          const line = rawLine.trim()
-          if (!line || line.startsWith(':')) continue
-          if (!line.startsWith('data:')) continue
-          const dataStr = line.slice(5).trim()
-          if (!dataStr || dataStr === '[DONE]') continue
-
-          try {
-            const parsed = JSON.parse(dataStr) as {
-              choices?: Array<{ delta?: { content?: string | null } }>
-              error?: { message?: string; code?: number }
-            }
-            if (parsed.error?.message) {
-              throw new Error(
-                `OpenRouter stream error (${parsed.error.code ?? 'unknown'}): ${parsed.error.message}`
-              )
-            }
-            const deltaText = parsed.choices?.[0]?.delta?.content
-            if (typeof deltaText === 'string' && deltaText.length > 0) {
-              fullOutput += deltaText
-              params.onToken(deltaText)
-            }
-          } catch (parseErr) {
-            if (parseErr instanceof Error && parseErr.message.startsWith('OpenRouter stream error')) {
-              throw parseErr
-            }
-            // Ignore malformed keepalive fragments
-          }
+          processSseLine(rawLine)
         }
       }
     } finally {
@@ -596,6 +617,7 @@ async function streamOpenRouterChat(params: {
     return fullOutput
   } finally {
     clearTimeout(timer)
+    params.clientSignal?.removeEventListener('abort', onClientAbort)
   }
 }
 
@@ -606,8 +628,17 @@ async function callOpenRouterChatOnce(params: {
   systemInstruction: string
   prompt: string
   temperature: number
+  clientSignal?: AbortSignal
 }): Promise<string> {
   const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort()
+  if (params.clientSignal) {
+    if (params.clientSignal.aborted) {
+      controller.abort()
+    } else {
+      params.clientSignal.addEventListener('abort', onClientAbort, { once: true })
+    }
+  }
   const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
 
   try {
@@ -626,7 +657,7 @@ async function callOpenRouterChatOnce(params: {
         temperature: params.temperature,
         max_tokens: 512,
         provider: {
-          sort: 'throughput',
+          sort: 'latency',
           allow_fallbacks: true
         },
         messages: [
@@ -642,6 +673,7 @@ async function callOpenRouterChatOnce(params: {
     return parsed.choices?.[0]?.message?.content?.trim() || ''
   } finally {
     clearTimeout(timer)
+    params.clientSignal?.removeEventListener('abort', onClientAbort)
   }
 }
 
@@ -741,13 +773,24 @@ export async function handleGeminiTranslateStream(params: {
     : DOMAIN_INSTRUCTIONS[domainKey]
 
   const maxHistory = payload.compactPrompt ? 2 : MAX_HISTORY_TURNS
+  const historySnippetMaxChars = payload.compactPrompt ? 110 : 300
+  const formatHistorySnippet = (raw: unknown): string => {
+    const str = String(raw || '').trim()
+    if (str.length <= historySnippetMaxChars) return str
+    return payload.compactPrompt
+      ? `...${str.slice(-(historySnippetMaxChars - 3)).trimStart()}`
+      : str.slice(0, historySnippetMaxChars)
+  }
   const historyLines = (Array.isArray(payload.dialogueHistory) ? payload.dialogueHistory : [])
     .slice(-maxHistory)
     .map((turn) => {
+      if (payload.compactPrompt) {
+        return `"${formatHistorySnippet(turn.sourceText)}" -> "${formatHistorySnippet(turn.translatedText)}"`
+      }
       const turnSrc = normalizeBaseLangCode(turn.sourceLang).toUpperCase()
       const turnTgt = normalizeBaseLangCode(turn.targetLang).toUpperCase()
       const langBadge = turnSrc && turnTgt ? ` [${turnSrc} -> ${turnTgt}]` : ''
-      return `${String(turn.speakerLabel || 'Speaker').slice(0, 40)}${langBadge}: "${String(turn.sourceText || '').slice(0, 300)}" -> "${String(turn.translatedText || '').slice(0, 300)}"`
+      return `${String(turn.speakerLabel || 'Speaker').slice(0, 40)}${langBadge}: "${formatHistorySnippet(turn.sourceText)}" -> "${formatHistorySnippet(turn.translatedText)}"`
     })
 
   const glossaryEntries =
@@ -803,6 +846,16 @@ export async function handleGeminiTranslateStream(params: {
     return
   }
 
+  const clientAbortController = new AbortController()
+  const onResClose = (): void => {
+    if (!res.writableEnded) {
+      clientAbortController.abort()
+    }
+  }
+  res.on('close', onResClose)
+  const isClientDisconnected = (): boolean =>
+    clientAbortController.signal.aborted || res.destroyed || res.writableEnded
+
   try {
     let lastError: unknown = null
     let succeeded = false
@@ -812,24 +865,30 @@ export async function handleGeminiTranslateStream(params: {
     let fullOutput = ''
     let emittedAnyPriorTokens = false
 
-    // Primary Path A: OpenRouter (meta-llama/llama-4-scout sorted by max throughput, ~$0.015/hr)
+    // Primary Path A: OpenRouter (default meta-llama/llama-4-scout sorted by lowest latency, ~$0.012/hr)
     if (activeTranslator === 'openrouter' && config.openRouterApiKey) {
-      let attemptOutput = ''
+      let openRouterEmitted = false
       try {
-        attemptOutput = await streamOpenRouterChat({
+        const attemptOutput = await streamOpenRouterChat({
           apiKey: config.openRouterApiKey,
           baseUrl: config.openRouterBaseUrl,
           model: config.openRouterModel,
           systemInstruction,
           prompt,
           temperature: 0.1,
-          isAborted: () => res.writableEnded,
+          maxTokens: payload.compactPrompt ? 256 : 512,
+          clientSignal: clientAbortController.signal,
+          isAborted: isClientDisconnected,
           onToken: (text) => {
             if (!emittedAnyPriorTokens) {
+              openRouterEmitted = true
               sendSseEvent(res, 'token', { text })
             }
           }
         })
+        if (isClientDisconnected()) {
+          return
+        }
         if (attemptOutput.trim().length > 0) {
           fullOutput = attemptOutput
           usedBackend = 'openrouter'
@@ -839,7 +898,10 @@ export async function handleGeminiTranslateStream(params: {
           throw new Error('OpenRouter returned empty translation stream')
         }
       } catch (openRouterErr) {
-        if (attemptOutput.length > 0) {
+        if (isClientDisconnected()) {
+          return
+        }
+        if (openRouterEmitted) {
           emittedAnyPriorTokens = true
         }
         lastError = openRouterErr
@@ -856,7 +918,7 @@ export async function handleGeminiTranslateStream(params: {
     }
 
     // Path B: Gemini (Primary when TRANSLATION_PROVIDER=gemini / no OpenRouter key, or automatic fallback)
-    if (!succeeded && config.geminiApiKey) {
+    if (!succeeded && !isClientDisconnected() && config.geminiApiKey) {
       const client = getGenAiClient(config.geminiApiKey)
       const rawCandidates = Array.from(
         new Set([
@@ -870,6 +932,7 @@ export async function handleGeminiTranslateStream(params: {
       const candidateModels = filteredCandidates.length > 0 ? filteredCandidates : rawCandidates
 
       for (const modelName of candidateModels) {
+        if (isClientDisconnected()) return
         let attemptOutput = ''
         try {
           const isGemini3 = modelName.includes('gemini-3')
@@ -884,7 +947,7 @@ export async function handleGeminiTranslateStream(params: {
           })
 
           for await (const chunk of stream) {
-            if (res.writableEnded) break
+            if (isClientDisconnected()) break
             const text = chunk.text
             if (text) {
               attemptOutput += text
@@ -893,6 +956,8 @@ export async function handleGeminiTranslateStream(params: {
               }
             }
           }
+
+          if (isClientDisconnected()) return
 
           fullOutput = attemptOutput
           if (emittedAnyPriorTokens && fullOutput.trim().length > 0) {
@@ -923,6 +988,10 @@ export async function handleGeminiTranslateStream(params: {
       }
     }
 
+    if (isClientDisconnected()) {
+      return
+    }
+
     if (!succeeded) {
       throw lastError || new Error('All configured translation models unavailable.')
     }
@@ -931,7 +1000,7 @@ export async function handleGeminiTranslateStream(params: {
     // If the model echoed/cleaned the source language instead of translating, self-heal
     // transparently with one strict corrective call and emit `event: replace` before `done`.
     if (
-      !res.writableEnded &&
+      !isClientDisconnected() &&
       fullOutput.trim().length > 0 &&
       direction.isDirectionLocked &&
       isLikelyUntranslatedSameLanguage(cleanSourceText, fullOutput, sourceLang, targetLang)
@@ -953,7 +1022,8 @@ export async function handleGeminiTranslateStream(params: {
             model: usedModel,
             systemInstruction,
             prompt: correctivePrompt,
-            temperature: 0.05
+            temperature: 0.05,
+            clientSignal: clientAbortController.signal
           })
         } else if (config.geminiApiKey) {
           const client = getGenAiClient(config.geminiApiKey)
@@ -973,6 +1043,7 @@ export async function handleGeminiTranslateStream(params: {
         }
 
         if (
+          !isClientDisconnected() &&
           correctedText.length > 0 &&
           !isLikelyUntranslatedSameLanguage(cleanSourceText, correctedText, sourceLang, targetLang)
         ) {
@@ -983,15 +1054,20 @@ export async function handleGeminiTranslateStream(params: {
       }
     }
 
-    sendSseEvent(res, 'done', {
-      provider: usedBackend === 'openrouter' ? 'openrouter' : 'gemini-2.0-flash',
-      model: usedModel,
-      remainingSeconds,
-      detectedSourceLang: sourceLang,
-      effectiveTargetLang: targetLang
-    })
-    res.end()
+    if (!isClientDisconnected()) {
+      sendSseEvent(res, 'done', {
+        provider: usedBackend === 'openrouter' ? 'openrouter' : 'gemini-2.0-flash',
+        model: usedModel,
+        remainingSeconds,
+        detectedSourceLang: sourceLang,
+        effectiveTargetLang: targetLang
+      })
+      res.end()
+    }
   } catch (err) {
+    if (isClientDisconnected()) {
+      return
+    }
     // Sanitize upstream provider errors (strip any accidental key pattern) while preserving actionable status
     const rawMsg = err instanceof Error ? err.message : String(err)
     console.warn(
@@ -1011,5 +1087,7 @@ export async function handleGeminiTranslateStream(params: {
       message: safeMessage
     })
     res.end()
+  } finally {
+    res.removeListener('close', onResClose)
   }
 }

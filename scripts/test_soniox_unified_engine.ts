@@ -100,7 +100,7 @@ async function run(): Promise<void> {
   assert.ok(compactPromptText.includes('Translate English (EN) -> Spanish (ES) directly.'))
 
   // Verify isolated SonioxStreamAssembler (translationMode: 'none') + SonioxLiveGeminiTranslator
-  // live streaming clauses (0ms punctuation, 0ms >=6 run-on words, 260ms breath pause, O(N) zero re-translation)
+  // live_stream mode (0ms punctuation, 0ms >=6 run-on words, O(N) zero re-translation)
   const liveDispatches: SonioxLiveClauseRequest[] = []
   const liveUpdates: SonioxLiveUpdateSnapshot[] = []
   const liveTranslator = new SonioxLiveGeminiTranslator(
@@ -108,7 +108,7 @@ async function run(): Promise<void> {
       dispatchClause: (req) => liveDispatches.push(req),
       onLiveUpdate: (snap) => liveUpdates.push(snap)
     },
-    { runOnChunkWords: 6, breathPauseMs: 120 }
+    { revealMode: 'live_stream', runOnChunkWords: 6, breathPauseMs: 120 }
   )
 
   const sttDrafts: UnifiedTurnSnapshot[] = []
@@ -216,6 +216,288 @@ async function run(): Promise<void> {
   assert.equal(liveDispatches[3].targetLang, 'en')
   liveTranslator.reset()
   sttAssembler.reset()
+
+  // 4) Default atomic_on_commit + 450ms in-place fast pause reveal (decoupled from paragraph split):
+  //    Verifies ZERO live flicker while speaking, 450ms in-place reveal inside SAME box,
+  //    ZERO duplicate API calls on Trigger A/B & commit promotion, seamless continuation after
+  //    a short breath without splitting paragraphs, in-flight adoption on language switch,
+  //    errored pauseReveal truncation guard, and abort cancellation of superseded slots.
+  const atomicDispatches: SonioxLiveClauseRequest[] = []
+  const atomicUpdates: SonioxLiveUpdateSnapshot[] = []
+  const atomicCancelled: string[] = []
+  const atomicTranslator = new SonioxLiveGeminiTranslator(
+    {
+      dispatchClause: (req) => atomicDispatches.push(req),
+      onLiveUpdate: (snap) => atomicUpdates.push(snap),
+      cancelClause: (id) => atomicCancelled.push(id)
+    },
+    { inPlacePauseRevealMs: 80, breathPauseMs: 80, activeInterimBreathMs: 260 }
+  )
+
+  const makeDraftUtterance = (
+    id: string,
+    finalizedText: string,
+    interimText: string,
+    language = 'en',
+    speakerId = '1'
+  ) => ({
+    id,
+    channelId: 'channel_b' as const,
+    speakerId,
+    speakerLabel: `Speaker ${speakerId}`,
+    language,
+    text: `${finalizedText}${finalizedText && interimText ? ' ' : ''}${interimText}`.trim(),
+    finalizedText,
+    interimText,
+    tokens: [],
+    isFinal: false,
+    timestampMs: Date.now(),
+    durationMs: 0,
+    averageConfidence: 0.96,
+    receivedAtMs: Date.now()
+  })
+
+  const makeTransResult = (id: string, sourceText: string, translatedText: string, src = 'en', tgt = 'es') => ({
+    id: `trans-${id}`,
+    utteranceId: id,
+    channelId: 'channel_b' as const,
+    speakerId: '1',
+    speakerLabel: 'Speaker 1',
+    sourceLang: src,
+    targetLang: tgt,
+    sourceText,
+    translatedText,
+    tokens: [],
+    isStreaming: false,
+    isComplete: true,
+    domainId: 'medical' as const,
+    timeToFirstTokenMs: 220,
+    totalDurationMs: 310,
+    endToEndLatencyMs: 350,
+    provider: 'gemini-2.0-flash' as const,
+    timestampMs: Date.now()
+  })
+
+  // 4a) Scenario 1: Speaker finishes sentence (last word still provisional) -> 80ms pauseReveal translates
+  //     (Call #1) & reveals in-place (isStreaming=false crisp opacity) -> Soniox finalizes exact same
+  //     text (Trigger A promotes with 0 duplicate calls!) -> <fin> commits (0 duplicate calls!).
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-s1', 'I take metformin every', 'morning.'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(atomicDispatches.length, 0, 'No call fired before pauseRevealMs while speaking')
+  assert.equal(atomicUpdates.length, 0, 'Zero live draft flicker while speaking')
+  await sleep(110)
+  assert.equal(atomicDispatches.length, 1, 'pauseReveal must dispatch once after silence window')
+  assert.equal(atomicDispatches[0].sourceClauseText, 'I take metformin every morning.')
+  atomicDispatches[0].onToken('Tomo metformina')
+  assert.equal(atomicUpdates.length, 0, 'No mid-stream flicker during pauseReveal')
+  atomicDispatches[0].onComplete(
+    makeTransResult('turn-s1', 'I take metformin every morning.', 'Tomo metformina cada mañana.')
+  )
+  assert.equal(atomicUpdates.length, 1, 'Complete in-place reveal must emit once inside SAME box')
+  assert.equal(atomicUpdates[0].isCommitted, false)
+  assert.equal(atomicUpdates[0].result.isStreaming, false, 'In-place reveal must render at crisp full opacity')
+  assert.equal(atomicUpdates[0].result.translatedText, 'Tomo metformina cada mañana.')
+
+  // Soniox finalizes "morning." before <fin> -> Trigger A MUST promote pauseReveal with ZERO duplicate calls!
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-s1', 'I take metformin every morning.', ''),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(
+    atomicDispatches.length,
+    1,
+    'Trigger A MUST promote matching pauseRevealSlot with ZERO duplicate API calls'
+  )
+
+  // <fin> commits 2.2s later -> 0ms promotion, ZERO duplicate calls!
+  atomicTranslator.ingestCommit({
+    utterance: {
+      ...makeDraftUtterance('turn-s1', 'I take metformin every morning.', ''),
+      isFinal: true
+    },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(atomicDispatches.length, 1, 'Commit after promoted pauseReveal MUST make ZERO extra API calls')
+  assert.equal(atomicUpdates.length, 2)
+  assert.equal(atomicUpdates[1].isCommitted, true)
+  assert.equal(atomicUpdates[1].isFullySettled, true)
+  assert.equal(atomicUpdates[1].result.translatedText, 'Tomo metformina cada mañana.')
+
+  // 4b) Scenario 2 (Exact screenshot regression): Speaker pauses 0.6s mid-sentence ("O sea que suena un poco")
+  //     -> pauseReveal reveals inside Box 1 -> speaker CONTINUES in SAME language ("miedoso, pero en
+  //     realidad es bueno.") -> stays ONE paragraph, translates FULL coherent clause without locking
+  //     incomplete stub, preserves lastRevealedText across commit settle with zero blank flash!
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-s2', 'O sea que suena un poco', '', 'es'),
+    sourceLang: 'es',
+    targetLang: 'en',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  await sleep(110)
+  assert.equal(atomicDispatches.length, 2)
+  atomicDispatches[1].onComplete(
+    makeTransResult('turn-s2', 'O sea que suena un poco', 'So it sounds a bit', 'es', 'en')
+  )
+  assert.equal(atomicUpdates[atomicUpdates.length - 1].result.translatedText, 'So it sounds a bit')
+
+  // Speaker resumes in SAME language -> full coherent clause "O sea que suena un poco miedoso," fires!
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance(
+      'turn-s2',
+      'O sea que suena un poco miedoso,',
+      'pero en realidad es bueno.',
+      'es'
+    ),
+    sourceLang: 'es',
+    targetLang: 'en',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(atomicDispatches.length, 3, 'Coherent full comma clause must dispatch without locking old stub')
+  assert.equal(atomicDispatches[2].sourceClauseText, 'O sea que suena un poco miedoso,')
+  atomicDispatches[2].onComplete(
+    makeTransResult(
+      'turn-s2',
+      'O sea que suena un poco miedoso,',
+      'I mean, it sounds a little scary,',
+      'es',
+      'en'
+    )
+  )
+  // Still speaking -> must NOT flash partial update mid-sentence, while getCurrentTranslation preserves lastRevealedText
+  assert.equal(
+    atomicTranslator.getCurrentTranslation('turn-s2')?.translatedText,
+    'So it sounds a bit',
+    'While continuing after a breath, previous revealed text must stay calm on screen with zero blank flash'
+  )
+
+  // Speaker finishes -> commit with tail ("pero en realidad es bueno.") -> preserves lastRevealedText while tail runs,
+  // then swaps atomically to complete paragraph!
+  atomicTranslator.ingestCommit({
+    utterance: {
+      ...makeDraftUtterance(
+        'turn-s2',
+        'O sea que suena un poco miedoso, pero en realidad es bueno.',
+        '',
+        'es'
+      ),
+      isFinal: true
+    },
+    sourceLang: 'es',
+    targetLang: 'en',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(atomicDispatches.length, 4)
+  assert.equal(atomicDispatches[3].sourceClauseText, 'pero en realidad es bueno.')
+  assert.equal(
+    atomicUpdates[atomicUpdates.length - 1].result.translatedText,
+    'So it sounds a bit',
+    'Commit with in-flight tail must preserve lastRevealedText (zero blank Translating flash)'
+  )
+  atomicDispatches[3].onComplete(
+    makeTransResult('turn-s2', 'pero en realidad es bueno.', "but it's actually good.", 'es', 'en')
+  )
+  assert.equal(atomicUpdates[atomicUpdates.length - 1].isFullySettled, true)
+  assert.equal(
+    atomicUpdates[atomicUpdates.length - 1].result.translatedText,
+    "I mean, it sounds a little scary, but it's actually good."
+  )
+
+  // 4c) Scenario 3: In-flight pauseRevealSlot adopted seamlessly on instant language-switch commit (0 duplicate calls!)
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-s3', 'Just fine.', '', 'en'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  // Trigger A already dispatched "Just fine." as slot 0; test an unpunctuated turn with in-flight pauseRevealSlot
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-s4', 'Right away', '', 'en'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  await sleep(110)
+  const dispatchCountBeforeSwitch = atomicDispatches.length
+  const inFlightPr = atomicDispatches[atomicDispatches.length - 1]
+  assert.equal(inFlightPr.sourceClauseText, 'Right away')
+  // Speaker 2 interrupts in Spanish while pauseRevealSlot is STILL in-flight!
+  atomicTranslator.ingestCommit({
+    utterance: { ...makeDraftUtterance('turn-s4', 'Right away', '', 'en'), isFinal: true },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(
+    atomicDispatches.length,
+    dispatchCountBeforeSwitch,
+    'Instant language-switch commit MUST adopt matching in-flight pauseRevealSlot with ZERO duplicate calls'
+  )
+  inFlightPr.onComplete(makeTransResult('turn-s4', 'Right away', 'De inmediato'))
+  assert.equal(atomicUpdates[atomicUpdates.length - 1].turnId, 'turn-s4')
+  assert.equal(atomicUpdates[atomicUpdates.length - 1].isFullySettled, true)
+  assert.equal(atomicUpdates[atomicUpdates.length - 1].result.translatedText, 'De inmediato')
+  // Verify discard aborts superseded active request cleanly via cancelClause
+  atomicTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-s5', 'Cancel me', '', 'en'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  await sleep(110)
+  atomicTranslator.discardTurn('turn-s5')
+  assert.ok(atomicCancelled.length >= 1, 'Discarding an in-flight turn must invoke cancelClause to abort HTTP/SSE')
+  atomicTranslator.reset()
+
+  // 4d) Short replies ("Sí.", "Bien.") repeated within 5s must NEVER be deleted by dedup,
+  //     and inline <fin> with Turn 2 in the same token batch must separate both turns cleanly!
+  const shortReplyCommits: UnifiedTurnSnapshot[] = []
+  const shortReplyAsm = new SonioxStreamAssembler(
+    {
+      channelId: 'channel_b',
+      sourceLang: 'en',
+      targetLang: 'es',
+      operatingMode: 'conversation',
+      domainId: 'medical',
+      confidenceThreshold: 0.75,
+      sameLanguageSettleMs: 4500,
+      translationMode: 'none'
+    },
+    {
+      onUnifiedDraft: () => {},
+      onUnifiedCommit: (snap) => shortReplyCommits.push(snap),
+      onUnifiedCommitUpdate: () => {}
+    }
+  )
+  shortReplyAsm.ingestTokens([
+    { text: 'Sí.', is_final: true, speaker: '2', language: 'es' },
+    { text: '<fin>', is_final: true },
+    { text: 'Sí.', is_final: true, speaker: '2', language: 'es' },
+    { text: '<fin>', is_final: true }
+  ])
+  shortReplyAsm.reset()
+  assert.equal(
+    shortReplyCommits.length,
+    2,
+    'Repeated short replies ("Sí.") and inline <fin> boundaries in the same batch must BOTH commit cleanly'
+  )
 
   // Verify legacy unified opt-in still builds two_way and one_way payloads
   const twoWayCfg = buildSonioxConfigMessage({

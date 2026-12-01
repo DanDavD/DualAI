@@ -314,6 +314,10 @@ export class TranslationManager {
     this.cancelActive()
   }
 
+  public cancelRequest(utteranceId: string): void {
+    this.gatewayEngine?.cancelRequest(utteranceId)
+  }
+
   public cancelActive(): void {
     this.gatewayEngine?.cancelActiveStream()
     this.simulatedEngine.cancelActiveStream()

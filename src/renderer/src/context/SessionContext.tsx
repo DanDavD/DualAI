@@ -729,11 +729,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ]
 
     for (const { interim, draftTrans } of activeDraftPairs) {
-      if (!interim && !draftTrans) continue
-      const id = interim?.id || draftTrans?.utteranceId || ''
+      const matchedDraft =
+        draftTrans && (!interim || draftTrans.utteranceId === interim.id) ? draftTrans : null
+      if (!interim && !matchedDraft) continue
+      const id = interim?.id || matchedDraft?.utteranceId || ''
       if (!id || seenIds.has(id)) continue
-      const spokenLang = interim?.language || draftTrans?.sourceLang || sourceLangRef.current
-      const translatedLang = draftTrans?.targetLang
+      const spokenLang = interim?.language || matchedDraft?.sourceLang || sourceLangRef.current
+      const translatedLang = matchedDraft?.targetLang
       const { originalColor, translationColor } = resolveTurnPaneColors({
         spokenLang,
         translatedLang,
@@ -745,20 +747,34 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       seenIds.add(id)
       items.push({
         id,
-        speakerId: interim?.speakerId || draftTrans?.speakerId || interim?.channelId || 'channel_b',
-        speakerLabel: interim?.speakerLabel || draftTrans?.speakerLabel || 'Speaker 1',
-        sourceText: interim?.text || draftTrans?.sourceText || '',
-        translatedText: draftTrans?.translatedText || '',
+        speakerId: interim?.speakerId || matchedDraft?.speakerId || interim?.channelId || 'channel_b',
+        speakerLabel: interim?.speakerLabel || matchedDraft?.speakerLabel || 'Speaker 1',
+        sourceText: interim?.text || matchedDraft?.sourceText || '',
+        translatedText: matchedDraft?.translatedText || '',
         sourceLang: spokenLang,
         targetLang: translatedLang,
         originalColor,
         translationColor,
-        timestampMs: interim?.timestampMs || draftTrans?.timestampMs || Date.now(),
+        timestampMs: interim?.timestampMs || matchedDraft?.timestampMs || Date.now(),
         isInterim: true
       })
     }
 
     return items.slice(-1000)
+  }, [])
+
+  const emitHudDiscard = useCallback((turnId?: string | null) => {
+    if (!turnId) return
+    window.electronAPI?.sendHudTranscript?.({
+      id: turnId,
+      speakerId: 'channel_b',
+      speakerLabel: '',
+      sourceText: '',
+      translatedText: '',
+      timestampMs: Date.now(),
+      isInterim: false,
+      discarded: true
+    })
   }, [])
 
   const emitHudTurn = useCallback(
@@ -1610,8 +1626,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     paragraphAccumulatorRef.current = accumulator
 
-    // Isolated Soniox STT-Only Live Gemini Streaming Engine (0% Deepgram workarounds!)
+    // Isolated Soniox STT-Only Background-Buffered Atomic Translator (0% Deepgram workarounds!)
     const sonioxLiveTranslator = new SonioxLiveGeminiTranslator({
+      cancelClause: (clauseId) => {
+        translationManagerRef.current?.cancelRequest(clauseId)
+      },
       dispatchClause: (req) => {
         const clauseUtterance: TranscriptUtterance = {
           id: req.clauseId,
@@ -1666,8 +1685,10 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
           if (snap.hasAnyTranslation) {
             if (snap.channelId === 'channel_a') {
+              draftTranslationARef.current = snap.result
               setDraftTranslationA(snap.result)
             } else {
+              draftTranslationBRef.current = snap.result
               setDraftTranslationB(snap.result)
             }
           }
@@ -1687,24 +1708,23 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const committedUtterance = snap.committedUtterance
         if (!snap.isFullySettled) {
-          // Tail clause still streaming live onto the committed paragraph row
+          // Tail clause still finishing in background (< 1s): hold atomic reveal cleanly
+          // without showing partial half-paragraph text on Full View or Mini View.
           setStreamingTranslations((prev) => ({
             ...prev,
             [snap.turnId]: snap.result
           }))
-          if (snap.hasAnyTranslation) {
-            emitHudTurn({
-              id: snap.turnId,
-              speakerId: snap.result.speakerId || snap.channelId,
-              speakerLabel: snap.result.speakerLabel,
-              sourceText: snap.result.sourceText,
-              translatedText: snap.result.translatedText,
-              spokenLang: snap.result.sourceLang,
-              translatedLang: snap.result.targetLang,
-              timestampMs: snap.result.timestampMs,
-              isInterim: false
-            })
-          }
+          emitHudTurn({
+            id: snap.turnId,
+            speakerId: snap.result.speakerId || snap.channelId,
+            speakerLabel: snap.result.speakerLabel,
+            sourceText: snap.result.sourceText,
+            translatedText: snap.hasAnyTranslation ? snap.result.translatedText : '',
+            spokenLang: snap.result.sourceLang,
+            translatedLang: snap.result.targetLang,
+            timestampMs: snap.result.timestampMs,
+            isInterim: !snap.hasAnyTranslation
+          })
           return
         }
 
@@ -1746,6 +1766,18 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             timestampMs: snap.result.timestampMs,
             isInterim: false
           })
+        } else if (snap.erroredAll) {
+          emitHudTurn({
+            id: snap.turnId,
+            speakerId: snap.result.speakerId || snap.channelId,
+            speakerLabel: snap.result.speakerLabel,
+            sourceText: snap.result.sourceText,
+            translatedText: '',
+            spokenLang: snap.result.sourceLang,
+            translatedLang: snap.result.targetLang,
+            timestampMs: snap.result.timestampMs,
+            isInterim: false
+          })
         }
         if ((snap.erroredAll || snap.hasFailedSlot) && snap.lastErrorMessage) {
           setPipelineErrorMessage(snap.lastErrorMessage)
@@ -1767,14 +1799,30 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         onUnifiedDraft: ({ utterance, translation }) => {
           const isSonioxUnified = translation.provider === 'soniox-unified'
           if (utterance.channelId === 'channel_a') {
+            interimTranscriptARef.current = utterance
             setInterimTranscriptA(utterance)
             if (isSonioxUnified && translation.translatedText.trim().length > 0) {
+              draftTranslationARef.current = translation
               setDraftTranslationA(translation)
+            } else if (
+              draftTranslationARef.current &&
+              draftTranslationARef.current.utteranceId !== utterance.id
+            ) {
+              draftTranslationARef.current = null
+              setDraftTranslationA(null)
             }
           } else {
+            interimTranscriptBRef.current = utterance
             setInterimTranscriptB(utterance)
             if (isSonioxUnified && translation.translatedText.trim().length > 0) {
+              draftTranslationBRef.current = translation
               setDraftTranslationB(translation)
+            } else if (
+              draftTranslationBRef.current &&
+              draftTranslationBRef.current.utteranceId !== utterance.id
+            ) {
+              draftTranslationBRef.current = null
+              setDraftTranslationB(null)
             }
           }
 
@@ -1821,9 +1869,13 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         onUnifiedCommit: ({ utterance, translation }) => {
           const isSonioxUnified = translation.provider === 'soniox-unified'
           if (utterance.channelId === 'channel_a') {
+            interimTranscriptARef.current = null
+            draftTranslationARef.current = null
             setInterimTranscriptA(null)
             setDraftTranslationA(null)
           } else {
+            interimTranscriptBRef.current = null
+            draftTranslationBRef.current = null
             setInterimTranscriptB(null)
             setDraftTranslationB(null)
           }
@@ -1882,10 +1934,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         },
         onUnifiedDraftDiscard: (channelId, turnId) => {
           sonioxLiveTranslatorRef.current?.discardTurn(turnId)
+          emitHudDiscard(turnId)
           if (channelId === 'channel_a') {
+            if (interimTranscriptARef.current?.id === turnId) interimTranscriptARef.current = null
+            if (draftTranslationARef.current?.utteranceId === turnId) draftTranslationARef.current = null
             setInterimTranscriptA((prev) => (prev?.id === turnId ? null : prev))
             setDraftTranslationA((prev) => (prev?.utteranceId === turnId ? null : prev))
           } else {
+            if (interimTranscriptBRef.current?.id === turnId) interimTranscriptBRef.current = null
+            if (draftTranslationBRef.current?.utteranceId === turnId) draftTranslationBRef.current = null
             setInterimTranscriptB((prev) => (prev?.id === turnId ? null : prev))
             setDraftTranslationB((prev) => (prev?.utteranceId === turnId ? null : prev))
           }
@@ -1942,6 +1999,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           clearDraftTimers()
           sonioxLiveTranslatorRef.current?.reset()
           translationManagerRef.current?.cancelActive()
+          emitHudDiscard(interimTranscriptARef.current?.id)
+          emitHudDiscard(interimTranscriptBRef.current?.id)
+          interimTranscriptARef.current = null
+          interimTranscriptBRef.current = null
+          draftTranslationARef.current = null
+          draftTranslationBRef.current = null
           setInterimTranscriptA(null)
           setInterimTranscriptB(null)
           setDraftTranslationA(null)
@@ -1970,6 +2033,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           clearDraftTimers()
           sonioxLiveTranslatorRef.current?.reset()
           translationManagerRef.current?.cancelActive()
+          emitHudDiscard(interimTranscriptARef.current?.id)
+          emitHudDiscard(interimTranscriptBRef.current?.id)
+          interimTranscriptARef.current = null
+          interimTranscriptBRef.current = null
+          draftTranslationARef.current = null
+          draftTranslationBRef.current = null
           setInterimTranscriptA(null)
           setInterimTranscriptB(null)
           setDraftTranslationA(null)
@@ -2008,31 +2077,46 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       stt.stop()
       sonioxLiveTranslator.reset()
       sonioxLiveTranslatorRef.current = null
+      translationManagerRef.current?.cancelActive()
     }
-  }, [clearDraftTimers])
+  }, [clearDraftTimers, emitHudDiscard])
 
   // Cancel any live draft preview cleanly if user switches to Accurate mode mid-utterance
   useEffect(() => {
     if (latencyMode === 'sentence_accurate') {
       clearDraftTimers()
       translationManagerRef.current?.cancelDraftPreview()
+      draftTranslationARef.current = null
+      draftTranslationBRef.current = null
       setDraftTranslationA(null)
       setDraftTranslationB(null)
     }
   }, [latencyMode, clearDraftTimers])
 
   // Sync routing, language direction, operating mode, latency mode, and domain changes with STT Manager
+  const prevRoutingKeyRef = useRef<string>('')
   useEffect(() => {
+    const routingKey = `${routingDecision.sttLangA}|${routingDecision.sttLangB}|${routingDecision.translationTargetA}|${routingDecision.translationTargetB}|${operatingMode}|${routingDecision.captureChannelA}|${routingDecision.captureChannelB}`
+    const routingOrModeChanged = prevRoutingKeyRef.current !== '' && prevRoutingKeyRef.current !== routingKey
+    prevRoutingKeyRef.current = routingKey
+
     // Flush any open paragraph cleanly and clear ONLY debounce timers (never wipe committed
     // in-flight ledger entries that flushAll() just handed off to streamingTranslations).
+    // When only latencyMode toggles during a Soniox session (no reconnect), preserve active draft UI.
     clearDraftTimers('channel_a')
     clearDraftTimers('channel_b')
     paragraphAccumulatorRef.current?.flushAll()
     translationManagerRef.current?.cancelDraftPreview()
-    setInterimTranscriptA(null)
-    setInterimTranscriptB(null)
-    setDraftTranslationA(null)
-    setDraftTranslationB(null)
+    if (routingOrModeChanged) {
+      interimTranscriptARef.current = null
+      interimTranscriptBRef.current = null
+      draftTranslationARef.current = null
+      draftTranslationBRef.current = null
+      setInterimTranscriptA(null)
+      setInterimTranscriptB(null)
+      setDraftTranslationA(null)
+      setDraftTranslationB(null)
+    }
     sttManagerRef.current?.updateRouting({
       languageA: routingDecision.sttLangA,
       languageB: routingDecision.sttLangB,
@@ -2362,6 +2446,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     clearDraftTimers()
     sonioxLiveTranslatorRef.current?.reset()
     translationManagerRef.current?.cancelActive()
+    emitHudDiscard(interimTranscriptARef.current?.id)
+    emitHudDiscard(interimTranscriptBRef.current?.id)
+    interimTranscriptARef.current = null
+    interimTranscriptBRef.current = null
+    draftTranslationARef.current = null
+    draftTranslationBRef.current = null
     setSttStatusA('disconnected')
     setSttStatusB('disconnected')
     setInterimTranscriptA(null)
@@ -2369,7 +2459,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setDraftTranslationA(null)
     setDraftTranslationB(null)
     setStreamingTranslations({})
-  }, [clearDraftTimers])
+  }, [clearDraftTimers, emitHudDiscard])
 
   const handleSessionSuperseded = useCallback(
     async (

@@ -108,7 +108,7 @@ function normalizeTranslationProvider(val?: string): TranslationProviderPreferen
 
 /**
  * Resolves the active LLM translation engine without requiring deleted credentials.
- * In 'auto' mode, prefers OpenRouter (e.g. meta-llama/llama-4-scout sorted by throughput)
+ * In 'auto' mode, prefers OpenRouter (default meta-llama/llama-4-scout sorted by lowest latency)
  * whenever OPENROUTER_API_KEY is configured, falling back to Gemini otherwise.
  */
 export function resolveActiveTranslationProvider(

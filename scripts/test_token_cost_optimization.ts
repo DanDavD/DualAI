@@ -136,7 +136,27 @@ async function run(): Promise<void> {
   const afterClose = speechGate.processChunk(new Int16Array(128), t)
   assert.equal(afterClose.shouldFinalize, false, 'Must never emit duplicate finalize')
   assert.equal(afterClose.framesToSend.length, 0)
-  console.log('  320ms pre-roll (marker=777) + 48ms batching (768 samples) + 2.2s hangover: VERIFIED')
+
+  // Verify production default SmartSpeechGate() preserves continuous 2,200ms hangover
+  // (fast 0.5-0.9s translation reveal is decoupled in SonioxLiveGeminiTranslator so soft
+  // words after brief breaths are never clipped and sentences are never chopped mid-thought)
+  const defaultContinuousGate = new SmartSpeechGate()
+  let ft = 80_000
+  defaultContinuousGate.updateVadTelemetry(0.85, true, ft)
+  defaultContinuousGate.processChunk(makeConstantTone(128, 1200, 300), ft)
+  assert.equal(defaultContinuousGate.getIsOpen(), true)
+  ft += 800
+  defaultContinuousGate.updateVadTelemetry(0.02, false, ft)
+  const briefBreath = defaultContinuousGate.processChunk(new Int16Array(128), ft)
+  assert.equal(briefBreath.isOpen, true, 'Default gate must stay open through 800ms mid-sentence breath')
+  assert.equal(briefBreath.shouldFinalize, false)
+  ft += 1500 // 2,300ms > 2,200ms continuous hangover
+  defaultContinuousGate.updateVadTelemetry(0.01, false, ft)
+  const truePauseFinalize = defaultContinuousGate.processChunk(new Int16Array(128), ft)
+  assert.equal(truePauseFinalize.isOpen, false, 'Default gate must close after 2.2s true silence')
+  assert.equal(truePauseFinalize.shouldFinalize, true, 'Default gate must emit finalize after 2.2s silence')
+
+  console.log('  320ms pre-roll (marker=777) + 48ms batching (768 samples) + 2.2s continuous hangover: VERIFIED')
   console.log('PASS: Test 2 satisfied.\n')
 
   // TEST 3: Immediate Mute Cutoff & Non-Chopping Self-Voice Call Echo Blocking
