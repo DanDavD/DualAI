@@ -8,6 +8,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 export type SttProviderPreference = 'auto' | 'soniox' | 'deepgram'
+export type SonioxTranslationMode = 'none' | 'unified'
+export type TranslationProviderPreference = 'auto' | 'openrouter' | 'gemini'
 
 export interface GatewayConfig {
   nodeEnv: 'development' | 'production' | 'test'
@@ -17,6 +19,7 @@ export interface GatewayConfig {
   sttProvider: SttProviderPreference
   sonioxApiKey: string | null
   sonioxModel: string
+  sonioxTranslationMode: SonioxTranslationMode
   sonioxWsUrl: string
   sonioxIdleHibernateMs: number
   sonioxMuteHibernateMs: number
@@ -27,6 +30,10 @@ export interface GatewayConfig {
   deepgramIdleHibernateMs: number
   deepgramMuteHibernateMs: number
   deepgramFinalizeDrainMs: number
+  translationProvider: TranslationProviderPreference
+  openRouterApiKey: string | null
+  openRouterModel: string
+  openRouterBaseUrl: string
   geminiApiKey: string | null
   geminiModel: string
   supabaseUrl: string | null
@@ -83,6 +90,35 @@ function normalizeSttProvider(val?: string): SttProviderPreference {
   return 'auto'
 }
 
+function normalizeSonioxTranslationMode(val?: string): SonioxTranslationMode {
+  const cleaned = val?.trim().toLowerCase()
+  if (cleaned === 'unified') {
+    return 'unified'
+  }
+  return 'none'
+}
+
+function normalizeTranslationProvider(val?: string): TranslationProviderPreference {
+  const cleaned = val?.trim().toLowerCase()
+  if (cleaned === 'openrouter' || cleaned === 'gemini') {
+    return cleaned
+  }
+  return 'auto'
+}
+
+/**
+ * Resolves the active LLM translation engine without requiring deleted credentials.
+ * In 'auto' mode, prefers OpenRouter (e.g. meta-llama/llama-4-scout sorted by throughput)
+ * whenever OPENROUTER_API_KEY is configured, falling back to Gemini otherwise.
+ */
+export function resolveActiveTranslationProvider(
+  config: GatewayConfig
+): 'openrouter' | 'gemini' {
+  if (config.translationProvider === 'openrouter') return 'openrouter'
+  if (config.translationProvider === 'gemini') return 'gemini'
+  return config.openRouterApiKey ? 'openrouter' : 'gemini'
+}
+
 /**
  * Resolves the active real-time STT engine without requiring the operator to delete
  * stored provider credentials. Setting STT_PROVIDER=deepgram strictly disables Soniox
@@ -121,11 +157,12 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
     sttProvider: normalizeSttProvider(process.env.STT_PROVIDER),
     sonioxApiKey: normalizeSecret(process.env.SONIOX_API_KEY),
     sonioxModel: process.env.SONIOX_MODEL?.trim() || 'stt-rt-v6',
+    sonioxTranslationMode: normalizeSonioxTranslationMode(process.env.SONIOX_TRANSLATION_MODE),
     sonioxWsUrl:
       process.env.SONIOX_WS_URL?.trim() || 'wss://stt-rt.soniox.com/transcribe-websocket',
     sonioxIdleHibernateMs: Math.max(
       2000,
-      Number(process.env.SONIOX_IDLE_HIBERNATE_MS || 12000) || 12000
+      Number(process.env.SONIOX_IDLE_HIBERNATE_MS || 8000) || 8000
     ),
     sonioxMuteHibernateMs: Math.max(
       300,
@@ -151,8 +188,14 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
       200,
       Number(process.env.DEEPGRAM_FINALIZE_DRAIN_MS || 900) || 900
     ),
+    translationProvider: normalizeTranslationProvider(process.env.TRANSLATION_PROVIDER),
+    openRouterApiKey: normalizeSecret(process.env.OPENROUTER_API_KEY),
+    openRouterModel: process.env.OPENROUTER_MODEL?.trim() || 'meta-llama/llama-4-scout',
+    openRouterBaseUrl:
+      process.env.OPENROUTER_BASE_URL?.trim().replace(/\/+$/, '') ||
+      'https://openrouter.ai/api/v1',
     geminiApiKey: normalizeSecret(process.env.GEMINI_API_KEY),
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash-lite',
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
     supabaseUrl: process.env.SUPABASE_URL?.trim() || null,
     supabaseServiceRoleKey: normalizeSecret(process.env.SUPABASE_SERVICE_ROLE_KEY),
     msStoreTenantId: process.env.MS_STORE_TENANT_ID?.trim() || null,

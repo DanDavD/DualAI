@@ -54,6 +54,7 @@ export interface SttTelemetry {
   connectionState: SttConnectionState
   reconnectCount: number
   provider:
+    | 'soniox-stt'
     | 'soniox-unified'
     | 'deepgram-nova-3'
     | 'deepgram-nova-2'

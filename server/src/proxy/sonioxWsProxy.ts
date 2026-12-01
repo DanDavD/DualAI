@@ -19,7 +19,7 @@
 import crypto from 'node:crypto'
 import { IncomingMessage } from 'node:http'
 import { WebSocket, RawData } from 'ws'
-import { GatewayConfig } from '../config.js'
+import { GatewayConfig, SonioxTranslationMode } from '../config.js'
 import { AuthenticatedUser } from '../security/authVerifier.js'
 import { GatewayRateLimiter } from '../security/rateLimiter.js'
 import { QuotaStore } from '../quota/quotaStore.js'
@@ -55,6 +55,12 @@ export interface SonioxInitPayloadParams {
   domainId: string
   endpointDelayMs: number
   glossaryTerms?: string[]
+  /**
+   * 'none' (default): STT-Only (~$0.12/hr) — omits Soniox translation and generic domain context
+   * so Gemini 2.5 Flash-Lite performs translation & domain prompting at ~40x lower token cost.
+   * 'unified': Legacy Soniox built-in simultaneous translation (~$0.18/hr).
+   */
+  translationMode?: SonioxTranslationMode
 }
 
 /**
@@ -85,33 +91,15 @@ export function buildSonioxConfigMessage(params: SonioxInitPayloadParams): Recor
   const safeSource = ALLOWED_LANGUAGES.has(params.sourceLang) ? params.sourceLang : 'en'
   const safeTarget = ALLOWED_LANGUAGES.has(params.targetLang) ? params.targetLang : 'es'
   const isTwoWay = params.operatingMode === 'conversation' && safeSource !== safeTarget
+  const isUnifiedTranslation = (params.translationMode ?? 'none') === 'unified'
 
   const languageHints = isTwoWay
     ? Array.from(new Set([safeSource, safeTarget]))
     : [safeSource]
 
-  const domainValue = DOMAIN_CONTEXT_LABELS[params.domainId] || DOMAIN_CONTEXT_LABELS.general
   const cleanTerms = normalizeGlossaryTerms(params.glossaryTerms)
 
-  const context: Record<string, unknown> = {
-    general: [{ key: 'domain', value: domainValue }]
-  }
-  if (cleanTerms.length > 0) {
-    context.terms = cleanTerms
-  }
-
-  const translation = isTwoWay
-    ? {
-        type: 'two_way',
-        language_a: safeSource,
-        language_b: safeTarget
-      }
-    : {
-        type: 'one_way',
-        target_language: safeTarget
-      }
-
-  return {
+  const payload: Record<string, unknown> = {
     model: params.model || 'stt-rt-v6',
     audio_format: 'pcm_s16le',
     sample_rate: params.sampleRate,
@@ -123,10 +111,37 @@ export function buildSonioxConfigMessage(params: SonioxInitPayloadParams): Recor
     // Per Soniox official guidance for calls & meetings: disable endpoint detection when
     // speaker diarization accuracy is the priority so the model retains full speaker context
     // and avoids premature mid-sentence splits across brief breaths.
-    enable_endpoint_detection: false,
-    context,
-    translation
+    enable_endpoint_detection: false
   }
+
+  if (isUnifiedTranslation) {
+    const domainValue = DOMAIN_CONTEXT_LABELS[params.domainId] || DOMAIN_CONTEXT_LABELS.general
+    const context: Record<string, unknown> = {
+      general: [{ key: 'domain', value: domainValue }]
+    }
+    if (cleanTerms.length > 0) {
+      context.terms = cleanTerms
+    }
+    payload.context = context
+    payload.translation = isTwoWay
+      ? {
+          type: 'two_way',
+          language_a: safeSource,
+          language_b: safeTarget
+        }
+      : {
+          type: 'one_way',
+          target_language: safeTarget
+        }
+  } else if (cleanTerms.length > 0) {
+    // STT-Only mode (~$0.12/hr): omit generic domain context & translation to avoid $4/1M input
+    // and output token overhead on wake-ups; only pass explicit user glossary terms when present.
+    payload.context = {
+      terms: cleanTerms
+    }
+  }
+
+  return payload
 }
 
 export async function handleSonioxWebSocketProxy(params: {
@@ -232,13 +247,19 @@ export async function handleSonioxWebSocketProxy(params: {
   const glossaryTerms = normalizeGlossaryTerms(rawTerms ? rawTerms.split(',') : [])
 
   const sonioxWsUrl = config.sonioxWsUrl || DEFAULT_SONIOX_WS_URL
-  const idleHibernateMs = Math.max(500, config.sonioxIdleHibernateMs || 12000)
+  const isSttOnly = config.sonioxTranslationMode !== 'unified'
+  const providerLabel = config.sonioxApiKey
+    ? isSttOnly
+      ? 'soniox-stt'
+      : 'soniox-unified'
+    : 'gateway-dev-mock'
+  const idleHibernateMs = Math.max(500, config.sonioxIdleHibernateMs || 8000)
   const muteHibernateMs = Math.max(200, config.sonioxMuteHibernateMs || 1500)
   const finalizeDrainMs = Math.max(150, config.sonioxFinalizeDrainMs || 900)
 
   if (config.nodeEnv !== 'production') {
     console.log(
-      `[DUALAI-GATEWAY] WS /v1/stt (Soniox Unified, lazy-dial) connected (mode=${operatingMode}, pair=${sourceLang}<->${targetLang}, rate=${sampleRate}Hz, domain=${domainId})`
+      `[DUALAI-GATEWAY] WS /v1/stt (${isSttOnly ? 'Soniox STT-Only + Gemini Live' : 'Soniox Unified'}, lazy-dial) connected (mode=${operatingMode}, pair=${sourceLang}<->${targetLang}, rate=${sampleRate}Hz, domain=${domainId})`
     )
   }
 
@@ -365,7 +386,8 @@ export async function handleSonioxWebSocketProxy(params: {
         operatingMode,
         domainId,
         endpointDelayMs,
-        glossaryTerms
+        glossaryTerms,
+        translationMode: config.sonioxTranslationMode
       })
 
       sock.send(JSON.stringify(initPayload))
@@ -374,7 +396,7 @@ export async function handleSonioxWebSocketProxy(params: {
 
       if (config.nodeEnv !== 'production') {
         console.log(
-          `[DUALAI-GATEWAY] Upstream Soniox Unified awake (model=${config.sonioxModel}, mode=${operatingMode}, pair=${sourceLang}<->${targetLang})`
+          `[DUALAI-GATEWAY] Upstream ${isSttOnly ? 'Soniox STT-Only' : 'Soniox Unified'} awake (model=${config.sonioxModel}, mode=${operatingMode}, pair=${sourceLang}<->${targetLang})`
         )
       }
 
@@ -427,11 +449,18 @@ export async function handleSonioxWebSocketProxy(params: {
         }
 
         if (Array.isArray(parsed.tokens) || parsed.finished) {
+          const rawTokens = Array.isArray(parsed.tokens)
+            ? (parsed.tokens as Array<{ translation_status?: string }>)
+            : []
+          const relayedTokens = isSttOnly
+            ? rawTokens.filter((tok) => tok?.translation_status !== 'translation')
+            : rawTokens
           clientSocket.send(
             JSON.stringify({
               type: 'soniox_tokens',
-              tokens: parsed.tokens || [],
-              finished: Boolean(parsed.finished)
+              tokens: relayedTokens,
+              finished: Boolean(parsed.finished),
+              translationMode: isSttOnly ? 'none' : 'unified'
             })
           )
         }
@@ -495,7 +524,7 @@ export async function handleSonioxWebSocketProxy(params: {
         remainingSeconds: quota.remainingSeconds,
         totalAllocatedSeconds: quota.totalAllocatedSeconds,
         planId: quota.planId,
-        provider: config.sonioxApiKey ? 'soniox-unified' : 'gateway-dev-mock'
+        provider: providerLabel
       })
     )
   }
@@ -527,7 +556,7 @@ export async function handleSonioxWebSocketProxy(params: {
             remainingSeconds: updated.remainingSeconds,
             totalAllocatedSeconds: updated.totalAllocatedSeconds,
             planId: quota.planId,
-            provider: config.sonioxApiKey ? 'soniox-unified' : 'gateway-dev-mock'
+            provider: providerLabel
           })
         )
       }

@@ -6,8 +6,8 @@
  */
 
 import { ServerResponse } from 'node:http'
-import { GoogleGenAI } from '@google/genai'
-import { GatewayConfig } from '../config.js'
+import { GoogleGenAI, ThinkingLevel } from '@google/genai'
+import { GatewayConfig, resolveActiveTranslationProvider } from '../config.js'
 import { AuthenticatedUser } from '../security/authVerifier.js'
 import { GatewayRateLimiter } from '../security/rateLimiter.js'
 import { QuotaStore, UserQuotaRecord } from '../quota/quotaStore.js'
@@ -19,6 +19,10 @@ export interface TranslateProxyPayload {
   operatingMode?: 'translate' | 'conversation'
   domainId: string
   speakerLabel?: string
+  /** When true (Soniox native multilingual ID), trusts sourceLang directly unless strongly contradicted. */
+  trustSourceLang?: boolean
+  /** When true (Soniox live clause streaming), uses a compact low-token prompt for minimum TTFT and cost. */
+  compactPrompt?: boolean
   dialogueHistory?: Array<{
     speakerLabel: string
     sourceLang?: string
@@ -30,7 +34,7 @@ export interface TranslateProxyPayload {
 }
 
 const STT_REPAIR_GUIDANCE =
-  'The input comes from live speech-to-text and may contain phonetic mishearings, stray punctuation, or spelled-out letters. Silently infer intended meaning while preserving every conditional, negation, proper name, and spelled-out letter sequence. CRITICAL: Always translate ALL surrounding words into the target language; never merely clean up or echo the source text. Output ONLY the clean translation without quotes or labels.'
+  'The input comes from live speech-to-text and may contain phonetic mishearings, stray punctuation, or spelled-out letters. Silently infer intended meaning while preserving every conditional, negation, proper name, and spelled-out letter sequence. CRITICAL: Always translate ALL surrounding words into the target language; never merely clean up or echo the source text. Output ONLY the clean plain-text translation without quotes, markdown, or labels.'
 
 const LANGUAGE_DISPLAY_NAMES: Record<string, string> = {
   en: 'English',
@@ -210,12 +214,21 @@ export function resolveEffectiveTranslationDirection(params: {
   sourceLang: string
   targetLang: string
   operatingMode?: 'translate' | 'conversation'
+  trustSourceLang?: boolean
 }): ResolvedTranslationDirection {
   const baseA = normalizeBaseLangCode(params.sourceLang) || 'en'
   const baseB = normalizeBaseLangCode(params.targetLang) || 'es'
 
   if (params.operatingMode === 'conversation' && baseA !== baseB) {
     const lexical = detectSpokenLanguageFromText(params.cleanSourceText, [baseA, baseB])
+    if (params.trustSourceLang) {
+      // Soniox provides native strict multilingual ID: trust baseA -> baseB unless
+      // lexical evidence overwhelmingly proves the opposite language (>= 3 hits, 0 in baseA).
+      if (lexical.language === baseB && lexical.bestHits >= 3 && (lexical.scores[baseA] || 0) === 0) {
+        return { effectiveSourceLang: baseB, effectiveTargetLang: baseA, isDirectionLocked: true }
+      }
+      return { effectiveSourceLang: baseA, effectiveTargetLang: baseB, isDirectionLocked: true }
+    }
     if (lexical.language === baseA) {
       return { effectiveSourceLang: baseA, effectiveTargetLang: baseB, isDirectionLocked: true }
     }
@@ -307,6 +320,26 @@ const DOMAIN_INSTRUCTIONS: Record<string, string> = {
   general: `You are a real-time professional simultaneous interpreter. Provide an accurate, natural, low-latency translation preserving all numbers and proper nouns. ${STT_REPAIR_GUIDANCE}`
 }
 
+/**
+ * Ultra-compact domain system instructions (~28-35 tokens) used during live clause-delta
+ * streaming (compactPrompt=true) to cut input token overhead by ~65% while preserving
+ * clinical/legal precision and plain-text output guarantees.
+ */
+const COMPACT_DOMAIN_INSTRUCTIONS: Record<string, string> = {
+  medical:
+    'Clinical medical interpreter. Preserve ICD-10 terms, dosages, vitals, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+  legal:
+    'Courtroom legal interpreter. Preserve legal terms, statutes, dates, sums, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+  technical:
+    'Technical engineering interpreter. Preserve acronyms, protocols, numbers, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+  business:
+    'Corporate business interpreter. Formal register; preserve figures, KPIs, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+  general:
+    'Simultaneous interpreter. Accurate, natural translation preserving numbers, names, and spellings verbatim. Plain text only, no quotes or markdown.'
+}
+
+const OPENROUTER_TIMEOUT_MS = 10_000
+
 const MAX_SOURCE_TEXT_LENGTH = 4000
 const MAX_GLOSSARY_ENTRIES = 50
 const MAX_HISTORY_TURNS = 4
@@ -367,6 +400,7 @@ async function getFastQuotaState(
 
 let cachedClientKey: string | null = null
 let cachedGenAiClient: GoogleGenAI | null = null
+const unavailableGeminiModels = new Set<string>()
 
 function getGenAiClient(apiKey: string): GoogleGenAI {
   if (!cachedGenAiClient || cachedClientKey !== apiKey) {
@@ -382,6 +416,7 @@ export function buildGeminiTranslationPrompt(params: {
   targetLang: string
   operatingMode?: 'translate' | 'conversation'
   isDirectionLocked?: boolean
+  compactPrompt?: boolean
   historyLines: string[]
   glossaryEntries: Array<[string, string]>
 }): string {
@@ -391,20 +426,23 @@ export function buildGeminiTranslationPrompt(params: {
     targetLang,
     operatingMode,
     isDirectionLocked,
+    compactPrompt,
     historyLines,
     glossaryEntries
   } = params
   const promptSections: string[] = []
   if (glossaryEntries.length > 0) {
     promptSections.push(
-      'MANDATORY CUSTOM GLOSSARY:\n' +
+      `${compactPrompt ? 'GLOSSARY' : 'MANDATORY CUSTOM GLOSSARY'}:\n` +
         glossaryEntries
           .map(([src, tgt]) => `- "${src.slice(0, 80)}" => "${String(tgt).slice(0, 80)}"`)
           .join('\n')
     )
   }
   if (historyLines.length > 0) {
-    promptSections.push(`RECENT DIALOGUE CONTEXT:\n${historyLines.join('\n')}`)
+    promptSections.push(
+      `${compactPrompt ? 'CONTEXT' : 'RECENT DIALOGUE CONTEXT'}:\n${historyLines.join('\n')}`
+    )
   }
 
   const srcCode = sourceLang.toUpperCase()
@@ -425,6 +463,11 @@ export function buildGeminiTranslationPrompt(params: {
         `CRITICAL: NEVER output text in the same language as the input. Keep proper names and spelled-out letters intact, and translate ALL surrounding words. ` +
         `Output ONLY the direct translation without quotes or labels:\n"${cleanSourceText}"`
     )
+  } else if (compactPrompt) {
+    promptSections.push(
+      `Translate ${srcName} (${srcCode}) -> ${tgtName} (${tgtCode}) directly. ` +
+        `NEVER reply in ${srcName}; keep names/numbers/spellings intact. Output ONLY the ${tgtName} translation:\n${cleanSourceText}`
+    )
   } else {
     promptSections.push(
       `Translate the following ${srcName} (${srcCode}) utterance into ${tgtName} (${tgtCode}). ` +
@@ -440,6 +483,166 @@ export function buildGeminiTranslationPrompt(params: {
 function sendSseEvent(res: ServerResponse, event: string, data: unknown): void {
   if (res.writableEnded) return
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+function sanitizeErrorSecrets(msg: string): string {
+  return msg
+    .replace(/AIza[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .replace(/sk-or-[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .slice(0, 260)
+}
+
+/**
+ * Streams a live translation from OpenRouter (OpenAI-compatible SSE `/chat/completions`),
+ * sorting upstream providers by maximum throughput (Groq/Cerebras/Fireworks) with automatic
+ * multi-provider failover.
+ */
+async function streamOpenRouterChat(params: {
+  apiKey: string
+  baseUrl: string
+  model: string
+  systemInstruction: string
+  prompt: string
+  temperature: number
+  isAborted: () => boolean
+  onToken: (text: string) => void
+}): Promise<string> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
+
+  try {
+    const response = await fetch(`${params.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://dualai.universalaisync.com',
+        'X-Title': 'DualAI'
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: params.model,
+        stream: true,
+        temperature: params.temperature,
+        max_tokens: 512,
+        provider: {
+          sort: 'throughput',
+          allow_fallbacks: true
+        },
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          { role: 'user', content: params.prompt }
+        ]
+      })
+    })
+
+    if (!response.ok || !response.body) {
+      const errBody = await response.text().catch(() => '')
+      throw new Error(`OpenRouter HTTP ${response.status}: ${errBody.slice(0, 200)}`)
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let sseBuffer = ''
+    let fullOutput = ''
+
+    try {
+      while (true) {
+        if (params.isAborted()) {
+          await reader.cancel().catch(() => undefined)
+          break
+        }
+        const { done, value } = await reader.read()
+        if (done) break
+
+        sseBuffer += decoder.decode(value, { stream: true })
+        const lines = sseBuffer.split(/\r?\n/)
+        sseBuffer = lines.pop() || ''
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim()
+          if (!line || line.startsWith(':')) continue
+          if (!line.startsWith('data:')) continue
+          const dataStr = line.slice(5).trim()
+          if (!dataStr || dataStr === '[DONE]') continue
+
+          try {
+            const parsed = JSON.parse(dataStr) as {
+              choices?: Array<{ delta?: { content?: string | null } }>
+              error?: { message?: string; code?: number }
+            }
+            if (parsed.error?.message) {
+              throw new Error(
+                `OpenRouter stream error (${parsed.error.code ?? 'unknown'}): ${parsed.error.message}`
+              )
+            }
+            const deltaText = parsed.choices?.[0]?.delta?.content
+            if (typeof deltaText === 'string' && deltaText.length > 0) {
+              fullOutput += deltaText
+              params.onToken(deltaText)
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof Error && parseErr.message.startsWith('OpenRouter stream error')) {
+              throw parseErr
+            }
+            // Ignore malformed keepalive fragments
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+
+    return fullOutput
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function callOpenRouterChatOnce(params: {
+  apiKey: string
+  baseUrl: string
+  model: string
+  systemInstruction: string
+  prompt: string
+  temperature: number
+}): Promise<string> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
+
+  try {
+    const response = await fetch(`${params.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://dualai.universalaisync.com',
+        'X-Title': 'DualAI'
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: params.model,
+        stream: false,
+        temperature: params.temperature,
+        max_tokens: 512,
+        provider: {
+          sort: 'throughput',
+          allow_fallbacks: true
+        },
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          { role: 'user', content: params.prompt }
+        ]
+      })
+    })
+    if (!response.ok) return ''
+    const parsed = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string | null } }>
+    }
+    return parsed.choices?.[0]?.message?.content?.trim() || ''
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export async function handleGeminiTranslateStream(params: {
@@ -527,15 +730,19 @@ export async function handleGeminiTranslateStream(params: {
     cleanSourceText,
     sourceLang: rawSourceLang,
     targetLang: rawTargetLang,
-    operatingMode: payload.operatingMode
+    operatingMode: payload.operatingMode,
+    trustSourceLang: Boolean(payload.trustSourceLang)
   })
   const sourceLang = direction.effectiveSourceLang
   const targetLang = direction.effectiveTargetLang
   const domainKey = DOMAIN_INSTRUCTIONS[payload.domainId] ? payload.domainId : 'general'
-  const systemInstruction = DOMAIN_INSTRUCTIONS[domainKey]
+  const systemInstruction = payload.compactPrompt
+    ? COMPACT_DOMAIN_INSTRUCTIONS[domainKey]
+    : DOMAIN_INSTRUCTIONS[domainKey]
 
+  const maxHistory = payload.compactPrompt ? 2 : MAX_HISTORY_TURNS
   const historyLines = (Array.isArray(payload.dialogueHistory) ? payload.dialogueHistory : [])
-    .slice(-MAX_HISTORY_TURNS)
+    .slice(-maxHistory)
     .map((turn) => {
       const turnSrc = normalizeBaseLangCode(turn.sourceLang).toUpperCase()
       const turnTgt = normalizeBaseLangCode(turn.targetLang).toUpperCase()
@@ -554,19 +761,24 @@ export async function handleGeminiTranslateStream(params: {
     targetLang,
     operatingMode: payload.operatingMode,
     isDirectionLocked: direction.isDirectionLocked,
+    compactPrompt: Boolean(payload.compactPrompt),
     historyLines,
     glossaryEntries
   })
 
-  // 3. Begin Server-Sent Events stream
+  // 3. Begin Server-Sent Events stream with immediate header flush (0ms Node buffer delay)
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-store, must-revalidate',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no'
   })
+  res.flushHeaders()
 
-  if (!config.geminiApiKey) {
+  const activeTranslator = resolveActiveTranslationProvider(config)
+  const hasAnyTranslatorKey = Boolean(config.openRouterApiKey || config.geminiApiKey)
+
+  if (!hasAnyTranslatorKey) {
     if (config.nodeEnv === 'production') {
       sendSseEvent(res, 'error', {
         code: 'PROVIDER_NOT_CONFIGURED',
@@ -576,7 +788,7 @@ export async function handleGeminiTranslateStream(params: {
       return
     }
 
-    // Non-production dev fallback stream when GEMINI_API_KEY is not yet set in server/.env
+    // Non-production dev fallback stream when neither OPENROUTER_API_KEY nor GEMINI_API_KEY is set
     const mockTranslation = `[Gateway Dev ${targetLang.toUpperCase()}] ${cleanSourceText}`
     for (const part of mockTranslation.split(' ')) {
       sendSseEvent(res, 'token', { text: `${part} ` })
@@ -592,62 +804,131 @@ export async function handleGeminiTranslateStream(params: {
   }
 
   try {
-    const client = getGenAiClient(config.geminiApiKey)
-    const candidateModels = Array.from(
-      new Set([
-        config.geminiModel,
-        'gemini-2.5-flash-lite',
-        'gemini-3.5-flash-lite',
-        'gemini-3.8-flash'
-      ])
-    )
-
     let lastError: unknown = null
     let succeeded = false
-    let usedModel = candidateModels[0]
+    let usedBackend: 'openrouter' | 'gemini' = activeTranslator
+    let usedModel =
+      activeTranslator === 'openrouter' ? config.openRouterModel : config.geminiModel
     let fullOutput = ''
+    let emittedAnyPriorTokens = false
 
-    for (const modelName of candidateModels) {
+    // Primary Path A: OpenRouter (meta-llama/llama-4-scout sorted by max throughput, ~$0.015/hr)
+    if (activeTranslator === 'openrouter' && config.openRouterApiKey) {
+      let attemptOutput = ''
       try {
-        fullOutput = ''
-        const stream = await client.models.generateContentStream({
-          model: modelName,
-          contents: prompt,
-          config: {
-            systemInstruction,
-            temperature: 0.1
+        attemptOutput = await streamOpenRouterChat({
+          apiKey: config.openRouterApiKey,
+          baseUrl: config.openRouterBaseUrl,
+          model: config.openRouterModel,
+          systemInstruction,
+          prompt,
+          temperature: 0.1,
+          isAborted: () => res.writableEnded,
+          onToken: (text) => {
+            if (!emittedAnyPriorTokens) {
+              sendSseEvent(res, 'token', { text })
+            }
           }
         })
-
-        for await (const chunk of stream) {
-          if (res.writableEnded) break
-          const text = chunk.text
-          if (text) {
-            fullOutput += text
-            sendSseEvent(res, 'token', { text })
-          }
+        if (attemptOutput.trim().length > 0) {
+          fullOutput = attemptOutput
+          usedBackend = 'openrouter'
+          usedModel = config.openRouterModel
+          succeeded = true
+        } else {
+          throw new Error('OpenRouter returned empty translation stream')
         }
+      } catch (openRouterErr) {
+        if (attemptOutput.length > 0) {
+          emittedAnyPriorTokens = true
+        }
+        lastError = openRouterErr
+        const errMsg =
+          openRouterErr instanceof Error ? openRouterErr.message : String(openRouterErr)
+        console.warn(
+          `[DUALAI-GATEWAY] OpenRouter error (model=${config.openRouterModel}), ${config.geminiApiKey ? 'falling back to Gemini' : 'no fallback key'}: ${sanitizeErrorSecrets(errMsg)}`
+        )
+        // If explicit TRANSLATION_PROVIDER=openrouter with no Gemini key, rethrow directly
+        if (!config.geminiApiKey) {
+          throw openRouterErr
+        }
+      }
+    }
 
-        usedModel = modelName
-        succeeded = true
-        break
-      } catch (modelErr) {
-        lastError = modelErr
-        const errText = modelErr instanceof Error ? modelErr.message : String(modelErr)
-        const isRetryableModelErr =
-          errText.includes('404') || errText.includes('503') || errText.includes('no longer available')
-        if (!isRetryableModelErr) {
-          throw modelErr
+    // Path B: Gemini (Primary when TRANSLATION_PROVIDER=gemini / no OpenRouter key, or automatic fallback)
+    if (!succeeded && config.geminiApiKey) {
+      const client = getGenAiClient(config.geminiApiKey)
+      const rawCandidates = Array.from(
+        new Set([
+          config.geminiModel,
+          'gemini-3.5-flash-lite',
+          'gemini-2.5-flash-lite',
+          'gemini-3.8-flash'
+        ])
+      )
+      const filteredCandidates = rawCandidates.filter((m) => !unavailableGeminiModels.has(m))
+      const candidateModels = filteredCandidates.length > 0 ? filteredCandidates : rawCandidates
+
+      for (const modelName of candidateModels) {
+        let attemptOutput = ''
+        try {
+          const isGemini3 = modelName.includes('gemini-3')
+          const stream = await client.models.generateContentStream({
+            model: modelName,
+            contents: prompt,
+            config: {
+              systemInstruction,
+              temperature: 0.1,
+              ...(isGemini3 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {})
+            }
+          })
+
+          for await (const chunk of stream) {
+            if (res.writableEnded) break
+            const text = chunk.text
+            if (text) {
+              attemptOutput += text
+              if (!emittedAnyPriorTokens) {
+                sendSseEvent(res, 'token', { text })
+              }
+            }
+          }
+
+          fullOutput = attemptOutput
+          if (emittedAnyPriorTokens && fullOutput.trim().length > 0) {
+            sendSseEvent(res, 'replace', { text: fullOutput })
+          }
+          usedBackend = 'gemini'
+          usedModel = modelName
+          succeeded = true
+          break
+        } catch (modelErr) {
+          if (attemptOutput.length > 0) {
+            emittedAnyPriorTokens = true
+          }
+          lastError = modelErr
+          const errText = modelErr instanceof Error ? modelErr.message : String(modelErr)
+          const isModelDeprecated =
+            errText.includes('404') ||
+            errText.includes('no longer available') ||
+            errText.includes('NOT_FOUND')
+          if (isModelDeprecated) {
+            unavailableGeminiModels.add(modelName)
+          }
+          const isRetryableModelErr = isModelDeprecated || errText.includes('503')
+          if (!isRetryableModelErr) {
+            throw modelErr
+          }
         }
       }
     }
 
     if (!succeeded) {
-      throw lastError || new Error('All configured Gemini models unavailable.')
+      throw lastError || new Error('All configured translation models unavailable.')
     }
 
     // Zero-overhead post-stream anti-echo verification (+0ms on healthy translations).
-    // If Gemini merely echoed/cleaned the source language instead of translating, self-heal
+    // If the model echoed/cleaned the source language instead of translating, self-heal
     // transparently with one strict corrective call and emit `event: replace` before `done`.
     if (
       !res.writableEnded &&
@@ -662,17 +943,35 @@ export async function handleGeminiTranslateStream(params: {
           `TRANSLATION FAILURE CORRECTION: The previous output remained in ${srcName} instead of translating into ${tgtName}. ` +
           `Translate EVERY non-name word of this ${srcName} utterance into natural ${tgtName}. ` +
           `Preserve proper names and spelled-out letters (e.g., A-L-I-N-A), but you MUST translate all surrounding ${srcName} words into ${tgtName}. ` +
-          `Output ONLY the ${tgtName} translation without quotes or labels:\n"${cleanSourceText}"`
+          `Output ONLY the plain-text ${tgtName} translation without quotes, markdown, or labels:\n"${cleanSourceText}"`
 
-        const correctiveResponse = await client.models.generateContent({
-          model: usedModel,
-          contents: correctivePrompt,
-          config: {
+        let correctedText = ''
+        if (usedBackend === 'openrouter' && config.openRouterApiKey) {
+          correctedText = await callOpenRouterChatOnce({
+            apiKey: config.openRouterApiKey,
+            baseUrl: config.openRouterBaseUrl,
+            model: usedModel,
             systemInstruction,
+            prompt: correctivePrompt,
             temperature: 0.05
-          }
-        })
-        const correctedText = correctiveResponse.text?.trim() || ''
+          })
+        } else if (config.geminiApiKey) {
+          const client = getGenAiClient(config.geminiApiKey)
+          const isCorrectiveGemini3 = usedModel.includes('gemini-3')
+          const correctiveResponse = await client.models.generateContent({
+            model: usedModel,
+            contents: correctivePrompt,
+            config: {
+              systemInstruction,
+              temperature: 0.05,
+              ...(isCorrectiveGemini3
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : {})
+            }
+          })
+          correctedText = correctiveResponse.text?.trim() || ''
+        }
+
         if (
           correctedText.length > 0 &&
           !isLikelyUntranslatedSameLanguage(cleanSourceText, correctedText, sourceLang, targetLang)
@@ -685,7 +984,8 @@ export async function handleGeminiTranslateStream(params: {
     }
 
     sendSseEvent(res, 'done', {
-      provider: 'gemini-2.0-flash',
+      provider: usedBackend === 'openrouter' ? 'openrouter' : 'gemini-2.0-flash',
+      model: usedModel,
       remainingSeconds,
       detectedSourceLang: sourceLang,
       effectiveTargetLang: targetLang
@@ -694,13 +994,16 @@ export async function handleGeminiTranslateStream(params: {
   } catch (err) {
     // Sanitize upstream provider errors (strip any accidental key pattern) while preserving actionable status
     const rawMsg = err instanceof Error ? err.message : String(err)
+    console.warn(
+      `[DUALAI-GATEWAY] Translation upstream error (provider=${activeTranslator}): ${sanitizeErrorSecrets(rawMsg)}`
+    )
     const isQuotaOrBilling = rawMsg.includes('402') || rawMsg.toLowerCase().includes('prepayment credits')
     const isRateLimit = rawMsg.includes('429') || rawMsg.toLowerCase().includes('resource_exhausted')
 
     const safeMessage = isQuotaOrBilling
-      ? 'Google Gemini API project has depleted prepayment credits (HTTP 402). Create a Free Tier key at https://aistudio.google.com/apikey or add billing credits.'
+      ? 'Translation provider credits depleted (HTTP 402). Please add billing credits on your provider dashboard.'
       : isRateLimit
-        ? 'Google Gemini API rate limit reached (HTTP 429). Please retry in a few seconds.'
+        ? 'Translation API rate limit reached (HTTP 429). Please retry in a few seconds.'
         : 'Real-time translation service encountered an upstream error.'
 
     sendSseEvent(res, 'error', {

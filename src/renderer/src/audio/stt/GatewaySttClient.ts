@@ -334,6 +334,7 @@ interface RelayedGatewayMessage {
   speech_final?: boolean
   tokens?: SonioxRawToken[]
   finished?: boolean
+  translationMode?: 'none' | 'unified'
   channel?: {
     alternatives?: Array<{
       transcript: string
@@ -352,6 +353,7 @@ export interface GatewaySttExtraCallbacks {
   onUnifiedDraft?: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommit?: (snapshot: UnifiedTurnSnapshot) => void
   onUnifiedCommitUpdate?: (snapshot: UnifiedTurnSnapshot) => void
+  onUnifiedDraftDiscard?: (channelId: ChannelId, turnId: string) => void
 }
 
 export class GatewaySttClient {
@@ -368,8 +370,8 @@ export class GatewaySttClient {
   private currentUtteranceId: string = ''
   private isManuallyClosed: boolean = false
   private allowConcurrencyRetryOnce: boolean = false
-  private activeProvider: 'soniox-unified' | 'deepgram-nova-3' | 'deepgram-nova-2' =
-    'soniox-unified'
+  private activeProvider: 'soniox-stt' | 'soniox-unified' | 'deepgram-nova-3' | 'deepgram-nova-2' =
+    'soniox-stt'
   private sonioxAssembler: SonioxStreamAssembler
   private finalOriginalTokens: number = 0
   private finalTranslationTokens: number = 0
@@ -398,7 +400,8 @@ export class GatewaySttClient {
       {
         onUnifiedDraft: (snap) => this.callbacks.onUnifiedDraft?.(snap),
         onUnifiedCommit: (snap) => this.callbacks.onUnifiedCommit?.(snap),
-        onUnifiedCommitUpdate: (snap) => this.callbacks.onUnifiedCommitUpdate?.(snap)
+        onUnifiedCommitUpdate: (snap) => this.callbacks.onUnifiedCommitUpdate?.(snap),
+        onUnifiedDraftDiscard: (chId, turnId) => this.callbacks.onUnifiedDraftDiscard?.(chId, turnId)
       }
     )
   }
@@ -595,7 +598,11 @@ export class GatewaySttClient {
     }
   }
 
-  public getActiveProvider(): 'soniox-unified' | 'deepgram-nova-3' | 'deepgram-nova-2' {
+  public getActiveProvider():
+    | 'soniox-stt'
+    | 'soniox-unified'
+    | 'deepgram-nova-3'
+    | 'deepgram-nova-2' {
     return this.activeProvider
   }
 
@@ -606,8 +613,12 @@ export class GatewaySttClient {
       const data = JSON.parse(event.data) as RelayedGatewayMessage
 
       if (data.type === 'dualai_quota') {
-        if (data.provider === 'soniox-unified') {
+        if (data.provider === 'soniox-stt') {
+          this.activeProvider = 'soniox-stt'
+          this.sonioxAssembler.updateConfig({ translationMode: 'none' })
+        } else if (data.provider === 'soniox-unified') {
           this.activeProvider = 'soniox-unified'
+          this.sonioxAssembler.updateConfig({ translationMode: 'unified' })
         } else if (data.provider === 'deepgram-nova-3') {
           this.activeProvider = 'deepgram-nova-3'
         } else if (data.provider === 'deepgram-nova-2') {
@@ -653,9 +664,20 @@ export class GatewaySttClient {
         return
       }
 
-      // Primary Unified Engine: Soniox Real-Time Token Stream (STT + Diarization + 2-Way Translation)
+      // Isolated Soniox Real-Time Token Stream (STT-Only + Gemini Live OR Unified Translation)
+      // Bypasses Deepgram's splitDeepgramWordsBySpeaker & ParagraphTurnAccumulator completely.
       if (data.type === 'soniox_tokens' && Array.isArray(data.tokens)) {
-        this.activeProvider = 'soniox-unified'
+        const hasBuiltInTranslation = data.tokens.some(
+          (tok) => tok?.translation_status === 'translation'
+        )
+        const isSttOnly =
+          data.translationMode === 'none' ||
+          (data.translationMode !== 'unified' &&
+            !hasBuiltInTranslation &&
+            this.activeProvider === 'soniox-stt')
+        this.activeProvider = isSttOnly ? 'soniox-stt' : 'soniox-unified'
+        this.sonioxAssembler.updateConfig({ translationMode: isSttOnly ? 'none' : 'unified' })
+
         const now = performance.now()
         const latencyMs =
           this.speechStartTimestamp > 0
@@ -681,7 +703,7 @@ export class GatewaySttClient {
           tokensCount: data.tokens.length,
           connectionState: this.connectionState,
           reconnectCount: this.reconnectAttempts,
-          provider: 'soniox-unified'
+          provider: this.activeProvider
         })
 
         if (data.finished) {
@@ -825,10 +847,13 @@ export class GatewaySttClient {
     this.callbacks.onConnectionStateChange(state, details)
   }
 
-  public disconnect(): void {
+  public disconnect(options?: { flushActiveTurn?: boolean }): void {
     this.isManuallyClosed = true
     this.clearReconnectTimer()
     this.stopKeepalive()
+    if (options?.flushActiveTurn) {
+      this.sonioxAssembler.flushActiveTurn()
+    }
     this.sonioxAssembler.reset()
 
     if (this.socket) {

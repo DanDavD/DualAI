@@ -837,8 +837,8 @@ export const DualPaneWorkspace: React.FC = () => {
                     .toUpperCase()
                   const draftTgtIsoB = (
                     draftTranslationB?.targetLang ||
-                    (operatingMode === 'conversation' &&
-                    draftSrcIsoB === targetLang.split(/[-_]/)[0].toUpperCase()
+                    (draftSrcIsoB === targetLang.split(/[-_]/)[0].toUpperCase() &&
+                    sourceLang.split(/[-_]/)[0].toUpperCase() !== targetLang.split(/[-_]/)[0].toUpperCase()
                       ? sourceLang
                       : targetLang)
                   )
