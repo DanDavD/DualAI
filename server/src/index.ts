@@ -18,7 +18,7 @@ import {
   resolveActiveSttProvider,
   resolveActiveTranslationProvider
 } from './config.js'
-import { AuthVerifier } from './security/authVerifier.js'
+import { AuthServiceUnavailableError, AuthVerifier } from './security/authVerifier.js'
 import { GatewayRateLimiter } from './security/rateLimiter.js'
 import {
   SecurityEventLogger,
@@ -89,7 +89,7 @@ function applySecurityHeaders(
   res.setHeader('Referrer-Policy', 'no-referrer')
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=()')
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-site')
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
 
   const forwardedProto = req.headers['x-forwarded-proto']
   const isHttps =
@@ -107,6 +107,7 @@ function applySecurityHeaders(
     res.setHeader('Vary', 'Origin')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+    res.setHeader('Access-Control-Max-Age', '86400')
   }
 }
 
@@ -143,7 +144,14 @@ export async function createGatewayServer(
     silentConsole: config.nodeEnv === 'test' && !onSecurityEvent
   })
 
-  const activeWebSocketsByUserId = new Map<string, WebSocket>()
+  interface ActiveUserSocketEntry {
+    ws: WebSocket
+    sessionId?: string
+    release: () => void
+  }
+
+  const activeWebSocketsByUserId = new Map<string, ActiveUserSocketEntry>()
+  let isClosing = false
 
   authVerifier.setOnSessionSuperseded((userId) => {
     securityLogger.log({
@@ -154,11 +162,11 @@ export async function createGatewayServer(
       actorId: userId,
       reason: 'User session claimed on newer device; superseded previous session'
     })
-    const existingWs = activeWebSocketsByUserId.get(userId)
-    if (existingWs) {
+    const existing = activeWebSocketsByUserId.get(userId)
+    if (existing) {
       try {
-        if (existingWs.readyState === WebSocket.OPEN) {
-          existingWs.send(
+        if (existing.ws.readyState === WebSocket.OPEN) {
+          existing.ws.send(
             JSON.stringify({
               type: 'dualai_error',
               code: 'SESSION_SUPERSEDED',
@@ -166,7 +174,7 @@ export async function createGatewayServer(
             })
           )
         }
-        existingWs.close(4009, 'SESSION_SUPERSEDED')
+        existing.ws.close(4009, 'SESSION_SUPERSEDED')
       } catch {
         // ignore close error
       }
@@ -175,7 +183,37 @@ export async function createGatewayServer(
     rateLimiter.releaseAllUserSessions(userId)
   })
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer((req, res) => {
+    void handleHttpRequest(req, res).catch((err) => {
+      if (config.nodeEnv !== 'test') {
+        console.error(
+          '[DUALAI-GATEWAY] Unhandled HTTP route error:',
+          err instanceof Error ? err.message : err
+        )
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 500, {
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'An unexpected server error occurred. Please retry.'
+        })
+      }
+    })
+  })
+
+  // Prevent Node 5s keepAliveTimeout vs Fly Proxy ~60s race (eliminates random 502 Bad Gateway)
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 66_000
+  server.requestTimeout = 30_000
+
+  server.on('clientError', (_err, socket) => {
+    if (socket.writable && !socket.destroyed) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
+    } else {
+      socket.destroy()
+    }
+  })
+
+  async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     applySecurityHeaders(req, res, config)
 
     const parsedUrl = new URL(req.url || '/', 'http://localhost')
@@ -235,8 +273,16 @@ export async function createGatewayServer(
       return
     }
 
-    // Global IP rate-limit guard
-    const ipLimit = rateLimiter.consume(`ip:${clientIp}`, 1)
+    // Global IP rate-limit guard:
+    // - Production uses NAT-safe office ceilings (300 burst / 60 rps) and dedicated webhook ceiling (120 burst / 20 rps)
+    // - Test mode retains default rateLimiter bucket for deterministic flood assertions
+    const isWebhookPath = pathname === '/v1/billing/webhook' || pathname === '/api/webhook'
+    const ipLimit =
+      !customRateLimiter && config.nodeEnv !== 'test'
+        ? isWebhookPath
+          ? rateLimiter.consumeWithLimits(`webhook:${clientIp}`, 1, 120, 20)
+          : rateLimiter.consumeWithLimits(`ip:${clientIp}`, 1, 300, 60)
+        : rateLimiter.consume(`ip:${clientIp}`, 1)
     if (!ipLimit.allowed) {
       securityLogger.log({
         level: 'warn',
@@ -256,9 +302,29 @@ export async function createGatewayServer(
 
     // 1. Public Health & Plan Catalog (ZERO secrets ever exposed)
     if (req.method === 'GET' && pathname === '/v1/health') {
+      if (isClosing) {
+        sendJson(res, 503, { status: 'draining' })
+        return
+      }
       const activeStt = resolveActiveSttProvider(config)
       const activeTranslator = resolveActiveTranslationProvider(config)
       const isSonioxUnified = activeStt === 'soniox' && config.sonioxTranslationMode === 'unified'
+      const sttConfigured =
+        activeStt === 'soniox' ? Boolean(config.sonioxApiKey) : Boolean(config.deepgramApiKey)
+      const translationConfigured = isSonioxUnified
+        ? Boolean(config.sonioxApiKey)
+        : Boolean(config.openRouterApiKey || config.geminiApiKey)
+
+      if (config.nodeEnv === 'production') {
+        sendJson(res, 200, {
+          status: 'ok',
+          mode: 'production',
+          sttConfigured,
+          translationConfigured
+        })
+        return
+      }
+
       const activeEngine =
         activeStt === 'soniox'
           ? isSonioxUnified
@@ -281,11 +347,8 @@ export async function createGatewayServer(
         openRouterModel: config.openRouterModel,
         geminiConfigured: Boolean(config.geminiApiKey),
         geminiModel: config.geminiModel,
-        sttConfigured:
-          activeStt === 'soniox' ? Boolean(config.sonioxApiKey) : Boolean(config.deepgramApiKey),
-        translationConfigured: isSonioxUnified
-          ? Boolean(config.sonioxApiKey)
-          : Boolean(config.openRouterApiKey || config.geminiApiKey),
+        sttConfigured,
+        translationConfigured,
         supabaseAuthConfigured: Boolean(config.supabaseUrl && config.supabaseServiceRoleKey),
         msStoreConfigured: Boolean(
           config.msStoreTenantId && config.msStoreClientId && config.msStoreClientSecret
@@ -536,7 +599,19 @@ export async function createGatewayServer(
       ? parsedUrl.searchParams.get('token') || parsedUrl.searchParams.get('access_token')
       : null
     const token = authVerifier.extractBearerToken(req.headers.authorization) || queryToken || ''
-    const user = await authVerifier.verifyToken(token)
+    let user: Awaited<ReturnType<AuthVerifier['verifyToken']>>
+    try {
+      user = await authVerifier.verifyToken(token)
+    } catch (authErr) {
+      if (authErr instanceof AuthServiceUnavailableError) {
+        sendJson(res, 503, {
+          code: 'AUTH_SERVICE_UNAVAILABLE',
+          message: 'Authentication service is temporarily unavailable. Please retry shortly.'
+        })
+        return
+      }
+      throw authErr
+    }
     if (!user) {
       if (token && authVerifier.isTokenSuperseded(token)) {
         securityLogger.log({
@@ -568,7 +643,10 @@ export async function createGatewayServer(
       return
     }
 
-    const userLimit = rateLimiter.consume(`user:${user.userId}`, 1)
+    const userLimit =
+      !customRateLimiter && config.nodeEnv !== 'test'
+        ? rateLimiter.consumeWithLimits(`user:${user.userId}`, 1, 60, 8)
+        : rateLimiter.consume(`user:${user.userId}`, 1)
     if (!userLimit.allowed) {
       securityLogger.log({
         level: 'warn',
@@ -697,6 +775,13 @@ export async function createGatewayServer(
                 email: user.email
               })
         ])
+        if (config.nodeEnv === 'production' && isDisposableEmailDomain(user.email) && quota.planId === 'free_tier') {
+          sendJson(res, 403, {
+            code: 'DISPOSABLE_EMAIL_BLOCKED',
+            message: 'Disposable email addresses are not eligible for free trial access.'
+          })
+          return
+        }
         sendJson(res, 200, {
           user: {
             userId: user.userId,
@@ -729,6 +814,17 @@ export async function createGatewayServer(
           message: 'Please verify your email address before activating live interpretation.'
         })
         return
+      }
+
+      if (config.nodeEnv === 'production' && isDisposableEmailDomain(user.email)) {
+        const userQuota = await quotaStore.getOrCreateUserQuota(user.userId)
+        if (userQuota.planId === 'free_tier') {
+          sendJson(res, 403, {
+            code: 'DISPOSABLE_EMAIL_BLOCKED',
+            message: 'Disposable email addresses are not eligible for free trial access.'
+          })
+          return
+        }
       }
 
       try {
@@ -788,6 +884,14 @@ export async function createGatewayServer(
             sendJson(res, 400, { ok: false, error: paddleTx.error })
             return
           }
+        }
+
+        if (provider === 'paddle' && !paddleFulfillment.getPaddleClient() && config.nodeEnv === 'production') {
+          sendJson(res, 503, {
+            ok: false,
+            error: 'Billing checkout is temporarily unavailable. Please try again shortly.'
+          })
+          return
         }
 
         const sessionRes = billingVerifier.createCheckoutSession({
@@ -904,7 +1008,7 @@ export async function createGatewayServer(
     }
 
     sendJson(res, 404, { code: 'NOT_FOUND', message: 'Route not found.' })
-  })
+  }
 
   // Zero-Trust WebSocket Upgrade Handler (/v1/stt)
   const wss = new WebSocketServer({
@@ -916,7 +1020,64 @@ export async function createGatewayServer(
     }
   })
 
-  server.on('upgrade', async (req, socket, head) => {
+  // Server-side WebSocket heartbeat (ping/pong every 20s): terminates half-open ghost sockets
+  // after Wi-Fi drops, sleep, or client crashes so users are never stuck behind 4003 locks.
+  const wsAliveSet = new WeakSet<WebSocket>()
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const client of wss.clients) {
+      if (!wsAliveSet.has(client)) {
+        client.terminate()
+        continue
+      }
+      wsAliveSet.delete(client)
+      try {
+        client.ping()
+      } catch {
+        client.terminate()
+      }
+    }
+  }, 20_000)
+  wsHeartbeatTimer.unref?.()
+
+  server.on('upgrade', (req, socket, head) => {
+    // Attach error handler immediately before any async await so ECONNRESET never crashes Node
+    socket.on('error', () => {
+      try {
+        socket.destroy()
+      } catch {
+        // ignore
+      }
+    })
+
+    void handleWsUpgrade(req, socket, head).catch((err) => {
+      if (config.nodeEnv !== 'test') {
+        console.error(
+          '[DUALAI-GATEWAY] Unhandled WS upgrade error:',
+          err instanceof Error ? err.message : err
+        )
+      }
+      if (!socket.destroyed) {
+        try {
+          socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n')
+        } catch {
+          // ignore
+        }
+        socket.destroy()
+      }
+    })
+  })
+
+  async function handleWsUpgrade(
+    req: IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer
+  ): Promise<void> {
+    if (isClosing) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+      socket.destroy()
+      return
+    }
+
     const parsedUrl = new URL(req.url || '/', 'http://localhost')
     if (parsedUrl.pathname !== '/v1/stt') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
@@ -950,6 +1111,26 @@ export async function createGatewayServer(
       return
     }
 
+    // Rate-limit WebSocket upgrade handshakes per IP in production (prevents auth DoS)
+    if (config.nodeEnv === 'production') {
+      const wsIpLimit = rateLimiter.consumeWithLimits(`ws-ip:${clientIp}`, 1, 30, 5)
+      if (!wsIpLimit.allowed) {
+        securityLogger.log({
+          level: 'warn',
+          event: 'rate_limit_triggered',
+          route: '/v1/stt',
+          status: 429,
+          actorId: clientIp,
+          reason: 'WebSocket upgrade IP rate limit exceeded'
+        })
+        socket.write(
+          `HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${wsIpLimit.retryAfterSec}\r\n\r\n`
+        )
+        socket.destroy()
+        return
+      }
+    }
+
     // Accept Bearer JWT via Authorization header OR Sec-WebSocket-Protocol ['dualai-auth', <jwt>]
     // Never accept tokens in URL query strings so access logs never capture credentials
     let token = authVerifier.extractBearerToken(req.headers.authorization)
@@ -964,7 +1145,17 @@ export async function createGatewayServer(
       }
     }
 
-    const user = await authVerifier.verifyToken(token)
+    let user: Awaited<ReturnType<AuthVerifier['verifyToken']>>
+    try {
+      user = await authVerifier.verifyToken(token)
+    } catch (authErr) {
+      if (authErr instanceof AuthServiceUnavailableError) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      throw authErr
+    }
     if (!user) {
       const isSuperseded = token ? authVerifier.isTokenSuperseded(token) : false
       securityLogger.log({
@@ -1001,13 +1192,65 @@ export async function createGatewayServer(
       return
     }
 
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      activeWebSocketsByUserId.set(user.userId, ws)
-      ws.once('close', () => {
-        if (activeWebSocketsByUserId.get(user.userId) === ws) {
-          activeWebSocketsByUserId.delete(user.userId)
+    // Block disposable email free-trial farming in production
+    if (config.nodeEnv === 'production' && isDisposableEmailDomain(user.email)) {
+      try {
+        const userQuota = await quotaStore.getOrCreateUserQuota(user.userId)
+        if (userQuota.planId === 'free_tier') {
+          socket.write('HTTP/1.1 403 Forbidden\r\nX-DualAI-Error: DISPOSABLE_EMAIL_BLOCKED\r\n\r\n')
+          socket.destroy()
+          return
         }
+      } catch {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+        socket.destroy()
+        return
+      }
+    }
+
+    if (socket.destroyed) return
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wsAliveSet.add(ws)
+      ws.on('pong', () => {
+        wsAliveSet.add(ws)
       })
+      ws.on('error', () => {
+        // Prevent uncaught 'error' events on individual client sockets
+      })
+
+      const wantsSessionReplace = parsedUrl.searchParams.get('replace') === '1'
+      const replaceSameSessionSocket = (): boolean => {
+        if (!wantsSessionReplace) return false
+        const prev = activeWebSocketsByUserId.get(user.userId)
+        if (!prev || prev.ws === ws) return false
+        // Only auto-replace when client explicitly requests replacement from the SAME authenticated
+        // device session (e.g. mid-live Translate <-> Two-Way Conversation switch or Wi-Fi recovery).
+        if (!user.sessionId || !prev.sessionId || prev.sessionId !== user.sessionId) {
+          return false
+        }
+        activeWebSocketsByUserId.delete(user.userId)
+        try {
+          prev.release()
+        } catch {
+          // ignore release error
+        }
+        return true
+      }
+
+      const onSessionAcquired = (releaseCallback: () => void): void => {
+        activeWebSocketsByUserId.set(user.userId, {
+          ws,
+          sessionId: user.sessionId,
+          release: releaseCallback
+        })
+        ws.once('close', () => {
+          const current = activeWebSocketsByUserId.get(user.userId)
+          if (current && current.ws === ws) {
+            activeWebSocketsByUserId.delete(user.userId)
+          }
+        })
+      }
 
       const activeStt = resolveActiveSttProvider(config)
       if (activeStt === 'soniox') {
@@ -1017,7 +1260,21 @@ export async function createGatewayServer(
           user,
           config,
           quotaStore,
-          rateLimiter
+          rateLimiter,
+          replaceSameSessionSocket,
+          onSessionAcquired
+        }).catch((err) => {
+          if (config.nodeEnv !== 'test') {
+            console.error(
+              '[DUALAI-GATEWAY] Soniox proxy error:',
+              err instanceof Error ? err.message : err
+            )
+          }
+          try {
+            ws.close(1011, 'Proxy error')
+          } catch {
+            ws.terminate()
+          }
         })
       } else {
         void handleSttWebSocketProxy({
@@ -1026,11 +1283,25 @@ export async function createGatewayServer(
           user,
           config,
           quotaStore,
-          rateLimiter
+          rateLimiter,
+          replaceSameSessionSocket,
+          onSessionAcquired
+        }).catch((err) => {
+          if (config.nodeEnv !== 'test') {
+            console.error(
+              '[DUALAI-GATEWAY] Deepgram proxy error:',
+              err instanceof Error ? err.message : err
+            )
+          }
+          try {
+            ws.close(1011, 'Proxy error')
+          } catch {
+            ws.terminate()
+          }
         })
       }
     })
-  })
+  }
 
   await new Promise<void>((resolve) => {
     server.listen(config.port, config.host, () => resolve())
@@ -1039,11 +1310,10 @@ export async function createGatewayServer(
   const address = server.address()
   const actualPort = typeof address === 'object' && address ? address.port : config.port
 
-  let isClosing = false
-
   const closeGracefully = async (): Promise<void> => {
     if (isClosing) return
     isClosing = true
+    clearInterval(wsHeartbeatTimer)
 
     // Notify active WebSocket clients with clean 1001 Going Away so desktops auto-reconnect cleanly
     const closingNotice = JSON.stringify({
@@ -1085,7 +1355,18 @@ export async function createGatewayServer(
     }
 
     await new Promise<void>((resolve) => wss.close(() => resolve()))
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await new Promise<void>((resolve) => {
+      const hardTimeout = setTimeout(() => {
+        server.closeAllConnections?.()
+        resolve()
+      }, 10_000)
+      hardTimeout.unref?.()
+      server.closeIdleConnections?.()
+      server.close(() => {
+        clearTimeout(hardTimeout)
+        resolve()
+      })
+    })
   }
 
   return {
@@ -1106,12 +1387,21 @@ const isDirectRun =
   process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
 
 if (isDirectRun) {
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      '[DUALAI-GATEWAY] Caught unhandledRejection (process kept alive):',
+      reason instanceof Error ? reason.message : reason
+    )
+  })
+
   createGatewayServer()
     .then((gw) => {
       console.log(`[DUALAI-GATEWAY] Zero-Trust Cloud Gateway active at ${gw.baseUrl}`)
 
       const handleShutdownSignal = (signal: string) => {
         console.log(`[DUALAI-GATEWAY] Received ${signal}. Draining active WebSockets cleanly...`)
+        const forceExit = setTimeout(() => process.exit(0), 11_000)
+        forceExit.unref?.()
         void gw
           .close()
           .then(() => process.exit(0))

@@ -151,8 +151,19 @@ export async function handleSonioxWebSocketProxy(params: {
   config: GatewayConfig
   quotaStore: QuotaStore
   rateLimiter: GatewayRateLimiter
+  replaceSameSessionSocket?: () => boolean
+  onSessionAcquired?: (releaseCallback: () => void) => void
 }): Promise<void> {
-  const { clientSocket, req, user, config, quotaStore, rateLimiter } = params
+  const {
+    clientSocket,
+    req,
+    user,
+    config,
+    quotaStore,
+    rateLimiter,
+    replaceSameSessionSocket,
+    onSessionAcquired
+  } = params
   const sessionId = `soniox-${crypto.randomUUID()}`
 
   // Guard against client disconnect while async quota lookup is in flight (prevents permanent 4003 lockout & timer leak)
@@ -163,7 +174,34 @@ export async function handleSonioxWebSocketProxy(params: {
   clientSocket.once('close', onEarlyClose)
   clientSocket.once('error', onEarlyClose)
 
-  const quota = await quotaStore.getOrCreateUserQuota(user.userId)
+  let quota: Awaited<ReturnType<QuotaStore['getOrCreateUserQuota']>>
+  try {
+    quota = await quotaStore.getOrCreateUserQuota(user.userId)
+  } catch (err) {
+    clientSocket.removeListener('close', onEarlyClose)
+    clientSocket.removeListener('error', onEarlyClose)
+    if (config.nodeEnv !== 'production') {
+      console.warn(
+        '[DUALAI-GATEWAY] Soniox WS quota lookup failed:',
+        err instanceof Error ? err.message : err
+      )
+    }
+    if (clientSocket.readyState === WebSocket.OPEN) {
+      try {
+        clientSocket.send(
+          JSON.stringify({
+            type: 'dualai_error',
+            code: 'QUOTA_SYNC_ERROR',
+            message: 'Unable to verify account quota right now. Please try again.'
+          })
+        )
+        clientSocket.close(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_LOOKUP_FAILED')
+      } catch {
+        // ignore close error
+      }
+    }
+    return
+  }
   clientSocket.removeListener('close', onEarlyClose)
   clientSocket.removeListener('error', onEarlyClose)
 
@@ -194,10 +232,15 @@ export async function handleSonioxWebSocketProxy(params: {
     return
   }
 
-  // Enforce strict single-stream concurrent session cap (1 Soniox stream per user session;
-  // listen-only system audio architecture never requires dual bilateral streams)
+  // Enforce strict single-stream concurrent session cap (1 Soniox stream per user session).
+  // If the same authenticated device session is reconnecting (e.g. mid-live mode/language switch
+  // or Wi-Fi recovery), cleanly evict its stale socket before rejecting with 4003.
   const maxSockets = quota.maxConcurrentSessions
-  if (!rateLimiter.acquireSession(user.userId, sessionId, maxSockets)) {
+  let acquired = rateLimiter.acquireSession(user.userId, sessionId, maxSockets)
+  if (!acquired && replaceSameSessionSocket?.()) {
+    acquired = rateLimiter.acquireSession(user.userId, sessionId, maxSockets)
+  }
+  if (!acquired) {
     clientSocket.send(
       JSON.stringify({
         type: 'dualai_error',
@@ -433,16 +476,16 @@ export async function handleSonioxWebSocketProxy(params: {
               `[DUALAI-GATEWAY] Upstream Soniox error (code=${parsed.error_code ?? 'unknown'})`
             )
           }
+          // Mark upstream unhealthy immediately so we never bill quota for failed upstream frames
+          upstreamReady = false
           clientSocket.send(
             JSON.stringify({
               type: 'dualai_error',
               code: 'UPSTREAM_SONIOX_ERROR',
               message:
-                parsed.error_code === 401 || parsed.error_code === 403
-                  ? 'Soniox API key rejected on Gateway. Verify SONIOX_API_KEY in server/.env.'
-                  : parsed.error_code === 402
-                    ? 'Soniox account credits exhausted on Gateway.'
-                    : 'Unified speech translation stream interrupted.'
+                parsed.error_code === 401 || parsed.error_code === 403 || parsed.error_code === 402
+                  ? 'Real-time transcription service is temporarily unavailable. Please try again shortly.'
+                  : 'Unified speech translation stream interrupted.'
             })
           )
           return
@@ -487,12 +530,18 @@ export async function handleSonioxWebSocketProxy(params: {
     })
 
     sock.on('close', (code) => {
-      // Only propagate close to client if this was an unexpected drop of the active upstream socket
+      // Only handle unexpected drops of the active upstream socket
       if (cleanedUp || upstreamSocket !== sock) return
       upstreamSocket = null
       upstreamReady = false
       clearHibernateTimers()
-      cleanup(code === 1000 ? 1000 : WS_CLOSE_UPSTREAM_UNAVAILABLE, 'Upstream closed')
+      // P0-5: If upstream Soniox closed with clean 1000 (e.g. session max duration recycle),
+      // keep clientSocket open so lazy-dial transparently re-establishes Soniox on the next audio frame
+      // instead of sending 1000 to client (which mimics manual Stop and kills transcription silently).
+      if (code === 1000) {
+        return
+      }
+      cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'Upstream closed')
     })
   }
 
@@ -516,6 +565,8 @@ export async function handleSonioxWebSocketProxy(params: {
     }
   }
 
+  onSessionAcquired?.(() => cleanup(1000, 'Replaced by newer connection from same session'))
+
   // Send authoritative initial quota & engine handshake to client immediately (before lazy upstream dial)
   if (clientSocket.readyState === WebSocket.OPEN) {
     clientSocket.send(
@@ -530,24 +581,36 @@ export async function handleSonioxWebSocketProxy(params: {
   }
 
   // Authoritative server-side quota metering loop (bills active speech windows only)
+  // Tolerates up to 3 consecutive transient Supabase hiccups by accumulating pending seconds
   const intervalMs = Math.max(1000, config.quotaMeterIntervalMs)
+  let isMetering = false
+  let pendingMeteredSeconds = 0
+  let consecutiveQuotaSyncErrors = 0
   meterTimer = setInterval(async () => {
     if (cleanedUp) return
     const now = Date.now()
     const elapsedSec = Math.max(1, Math.round((now - lastMeterTimestamp) / 1000))
     lastMeterTimestamp = now
 
-    if (!receivedAudioInWindow) return
-    receivedAudioInWindow = false
+    if (receivedAudioInWindow) {
+      receivedAudioInWindow = false
+      pendingMeteredSeconds += elapsedSec
+    }
+
+    if (isMetering || pendingMeteredSeconds <= 0) return
+    isMetering = true
+    const secondsToDeduct = pendingMeteredSeconds
+    pendingMeteredSeconds = 0
 
     try {
       const updated = await quotaStore.deductSeconds(
         user.userId,
         sessionId,
-        elapsedSec,
+        secondsToDeduct,
         ['system', 'mic', 'bilateral', 'app'].includes(channelMode) ? channelMode : 'system'
       )
-      telemetry.recordQuotaDeducted(elapsedSec)
+      consecutiveQuotaSyncErrors = 0
+      telemetry.recordQuotaDeducted(secondsToDeduct)
 
       if (clientSocket.readyState === WebSocket.OPEN) {
         clientSocket.send(
@@ -574,7 +637,13 @@ export async function handleSonioxWebSocketProxy(params: {
         cleanup(WS_CLOSE_QUOTA_EXHAUSTED, 'QUOTA_EXHAUSTED')
       }
     } catch {
-      cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_SYNC_ERROR')
+      pendingMeteredSeconds += secondsToDeduct
+      consecutiveQuotaSyncErrors += 1
+      if (consecutiveQuotaSyncErrors >= 3) {
+        cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_SYNC_ERROR')
+      }
+    } finally {
+      isMetering = false
     }
   }, intervalMs)
 
@@ -582,7 +651,6 @@ export async function handleSonioxWebSocketProxy(params: {
     if (cleanedUp) return
 
     if (isBinary) {
-      receivedAudioInWindow = true
       sentFinalizeSinceLastAudio = false
 
       if (!loggedFirstAudio && config.nodeEnv !== 'production') {
@@ -604,6 +672,7 @@ export async function handleSonioxWebSocketProxy(params: {
             ? data
             : Buffer.from(data as ArrayBuffer)
         if (upstreamSocket && upstreamReady && upstreamSocket.readyState === WebSocket.OPEN) {
+          receivedAudioInWindow = true
           upstreamSocket.send(buf, { binary: true })
           telemetry.recordAudioBytesSent(buf.length)
         } else if (upstreamSocket) {
@@ -612,6 +681,9 @@ export async function handleSonioxWebSocketProxy(params: {
           }
           pendingAudioQueue.push(buf)
         }
+      } else {
+        // Test / mock mode without upstream key still exercises quota metering
+        receivedAudioInWindow = true
       }
       return
     }

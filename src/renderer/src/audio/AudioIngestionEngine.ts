@@ -8,7 +8,7 @@
 import { ChannelId, AudioLevelMetric, VADEvent, LoopbackSourceStatus } from '../../../types/audio'
 import { CircularAudioBuffer } from './CircularAudioBuffer'
 import { PCM_PROCESSOR_CODE } from './PcmProcessorCode'
-import { downsampleInt16Pcm, TARGET_STREAM_SAMPLE_RATE } from './pcmDownsampler'
+import { StatefulPcmDownsampler, TARGET_STREAM_SAMPLE_RATE } from './pcmDownsampler'
 import { SileroVadEngine } from './vad/SileroVadEngine'
 import { isWindows } from '../utils/platform'
 
@@ -52,6 +52,7 @@ export class AudioIngestionEngine {
   private bufferChannelB: CircularAudioBuffer = new CircularAudioBuffer(16000)
   private vadAccumulatorB: Int16Array = new Int16Array(512)
   private vadAccumulatorIndexB: number = 0
+  private vadDownsamplerB: StatefulPcmDownsampler = new StatefulPcmDownsampler()
   private loopbackStatus: LoopbackSourceStatus = 'inactive'
 
   // VAD Engine
@@ -291,7 +292,21 @@ export class AudioIngestionEngine {
           }
         })
       }
-      await this.vadEngine.start()
+      this.vadDownsamplerB.reset()
+      try {
+        await this.vadEngine.start()
+      } catch (vadErr) {
+        // P0-1 resilience: never abort live audio ingestion if Silero VAD Worker/WASM fails
+        console.warn(
+          '[DUALAI-AUDIO] Silero VAD failed to initialize; continuing with RMS speech gate:',
+          vadErr instanceof Error ? vadErr.message : vadErr
+        )
+        this.callbacks.onVadStatusChange?.(
+          'error',
+          vadErr instanceof Error ? vadErr.message : 'VAD initialization fallback active'
+        )
+        this.vadEngine = null
+      }
 
       // Channel B: Native System Audio Loopback / Virtual Loopback Device (listen-only)
       if (captureB) {
@@ -343,10 +358,10 @@ export class AudioIngestionEngine {
             return
           }
 
-          // Feed true 16kHz 512-sample (32ms) frames natively into Silero VAD v5
+          // Feed true 16kHz 512-sample (32ms) frames natively into Silero VAD v5 (stateful resampler prevents 1.56% drop)
           const vadPcmB =
             ctx.sampleRate > TARGET_STREAM_SAMPLE_RATE
-              ? downsampleInt16Pcm(samples, ctx.sampleRate, TARGET_STREAM_SAMPLE_RATE)
+              ? this.vadDownsamplerB.process(samples, ctx.sampleRate, TARGET_STREAM_SAMPLE_RATE)
               : samples
           for (let i = 0; i < vadPcmB.length; i++) {
             this.vadAccumulatorB[this.vadAccumulatorIndexB++] = vadPcmB[i]

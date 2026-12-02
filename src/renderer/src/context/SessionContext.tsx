@@ -52,7 +52,7 @@ import {
 } from '../audio/paragraphAccumulator'
 import {
   TARGET_STREAM_SAMPLE_RATE,
-  downsampleInt16Pcm
+  StatefulPcmDownsampler
 } from '../audio/pcmDownsampler'
 import { SmartSpeechGate } from '../audio/smartSpeechGate'
 import { StreamingSttManager } from '../audio/stt/StreamingSttManager'
@@ -627,6 +627,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isAudioActiveRef = useRef(isAudioActive)
   const isCoughMutedRef = useRef(isCoughMuted)
   const handleSessionSupersededRef = useRef<(reason?: string) => Promise<void>>(async () => {})
+  const stopAudioEngineRef = useRef<() => void>(() => {})
+  const authSessionRef = useRef<AuthenticatedSession | null>(authSession)
+  authSessionRef.current = authSession
+  const refreshTokenInFlightRef = useRef<Promise<string | null> | null>(null)
+  const streamDownsamplerBRef = useRef<StatefulPcmDownsampler>(new StatefulPcmDownsampler())
+  const silentLoopbackSinceMsRef = useRef<number | null>(null)
   const speechGatesRef = useRef<Record<ChannelId, SmartSpeechGate>>({
     channel_a: new SmartSpeechGate(),
     channel_b: new SmartSpeechGate()
@@ -1092,11 +1098,36 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setPipelineErrorMessage(err.message)
         },
         onQuotaExhausted: (message) => {
+          stopAudioEngineRef.current()
           setAccountQuota((prev) =>
             prev ? { ...prev, remainingSeconds: 0, subscriptionStatus: 'exhausted' } : prev
           )
           setPipelineErrorMessage(message)
           setIsAccountModalOpen(true)
+        },
+        onAuthExpired: async () => {
+          const current = authSessionRef.current
+          if (!current) return null
+          if (refreshTokenInFlightRef.current) {
+            return refreshTokenInFlightRef.current
+          }
+          const task = refreshSessionToken(current)
+            .then((refreshed) => {
+              if (!refreshed) return null
+              authSessionRef.current = refreshed
+              setAuthSession(refreshed)
+              sttManagerRef.current?.setAccessToken(refreshed.accessToken, { silentRefresh: true })
+              translationManagerRef.current?.setAccessToken(refreshed.accessToken)
+              return refreshed.accessToken
+            })
+            .catch(() => null)
+            .finally(() => {
+              if (refreshTokenInFlightRef.current === task) {
+                refreshTokenInFlightRef.current = null
+              }
+            })
+          refreshTokenInFlightRef.current = task
+          return task
         }
       },
       {
@@ -2020,7 +2051,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         onSessionSuperseded: (message) => {
           void handleSessionSupersededRef.current(
             message ||
-              'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+              'Your session was signed out because you logged in from another device. Only one active session is allowed per account.'
           )
         },
         onConcurrencyLimit: (_msg) => {
@@ -2108,6 +2139,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     paragraphAccumulatorRef.current?.flushAll()
     translationManagerRef.current?.cancelDraftPreview()
     if (routingOrModeChanged) {
+      sonioxLiveTranslatorRef.current?.reset()
       interimTranscriptARef.current = null
       interimTranscriptBRef.current = null
       draftTranslationARef.current = null
@@ -2146,6 +2178,26 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setLevelMetricA(metric)
         } else {
           setLevelMetricB(metric)
+          // P1-4: Detect >5s sustained silence on active unmuted loopback (common with Bluetooth HFP headsets)
+          if (isAudioActiveRef.current && !engineRef.current?.getIsSystemAudioMuted()) {
+            if (metric.rmsDb <= -58) {
+              const now = Date.now()
+              if (silentLoopbackSinceMsRef.current === null) {
+                silentLoopbackSinceMsRef.current = now
+              } else if (now - silentLoopbackSinceMsRef.current >= 6000) {
+                setLoopbackStatusMessage(
+                  'No call audio detected. If using a Bluetooth headset, check that your call output matches your default playback device.'
+                )
+              }
+            } else {
+              if (silentLoopbackSinceMsRef.current !== null) {
+                silentLoopbackSinceMsRef.current = null
+                setLoopbackStatusMessage((prev) =>
+                  prev && prev.includes('Bluetooth headset') ? null : prev
+                )
+              }
+            }
+          }
         }
       },
       onPcmChunk: (channelId, pcmData) => {
@@ -2169,7 +2221,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             return
           }
           const actualRate = engineRef.current?.getActualSampleRate() || TARGET_STREAM_SAMPLE_RATE
-          const streamPcm = downsampleInt16Pcm(pcmData, actualRate, TARGET_STREAM_SAMPLE_RATE)
+          const streamPcm = streamDownsamplerBRef.current.process(
+            pcmData,
+            actualRate,
+            TARGET_STREAM_SAMPLE_RATE
+          )
           if (streamPcm.length > 0) {
             const nowMs = Date.now()
             const suppressAsSelfEcho = engineRef.current?.getIsLocalUserSpeaking(nowMs) ?? false
@@ -2439,6 +2495,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setIsSpeechActiveB(false)
     }
     flushAndStopClientTelemetry()
+    streamDownsamplerBRef.current.reset()
+    silentLoopbackSinceMsRef.current = null
     speechGatesRef.current.channel_a.reset()
     speechGatesRef.current.channel_b.reset()
     sttManagerRef.current?.stop()
@@ -2460,10 +2518,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setDraftTranslationB(null)
     setStreamingTranslations({})
   }, [clearDraftTimers, emitHudDiscard])
+  stopAudioEngineRef.current = stopAudioEngine
 
   const handleSessionSuperseded = useCallback(
     async (
-      reason: string = 'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+      reason: string = 'Your session was signed out because you logged in from another device. Only one active session is allowed per account.'
     ) => {
       console.warn('[DUALAI] Session superseded on another device. Shutting down gracefully.')
       stopAudioEngine()
@@ -2480,22 +2539,40 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   )
   handleSessionSupersededRef.current = handleSessionSuperseded
 
-  // Proactive Multi-Device Session Heartbeat & Window Focus Sync
+  // Proactive Multi-Device Session Heartbeat & Window Focus Sync (P0-6: self-heals expired 401 tokens)
   useEffect(() => {
     if (!authSession?.accessToken) return
 
     let cancelled = false
 
     const checkActiveDeviceSession = async (): Promise<void> => {
-      if (cancelled || !authSession?.accessToken) return
+      if (cancelled || document.hidden) return
+      const current = authSessionRef.current
+      if (!current?.accessToken) return
       try {
-        const status = await checkSessionStatus(authSession.accessToken)
+        const status = await checkSessionStatus(current.accessToken)
         if (cancelled) return
         if (status.superseded) {
           void handleSessionSuperseded(
             status.message ||
-              'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+              'Your session was signed out because you logged in from another device. Only one active session is allowed per account.'
           )
+          return
+        }
+        // Prevent infinite 401 polling loop: attempt one silent JWT refresh before signing out cleanly
+        if (!status.valid && status.code === 'UNAUTHORIZED') {
+          const refreshed = await refreshSessionToken(current).catch(() => null)
+          if (cancelled) return
+          if (refreshed) {
+            authSessionRef.current = refreshed
+            setAuthSession(refreshed)
+            sttManagerRef.current?.setAccessToken(refreshed.accessToken, { silentRefresh: true })
+            translationManagerRef.current?.setAccessToken(refreshed.accessToken)
+          } else {
+            void handleSessionSuperseded(
+              'Your session has expired. Please sign in again under Account.'
+            )
+          }
         }
       } catch {
         // Network offline; retain offline state
@@ -2504,7 +2581,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const intervalTimer = setInterval(() => {
       void checkActiveDeviceSession()
-    }, 12_000)
+    }, 15_000)
 
     const onWindowFocus = (): void => {
       void checkActiveDeviceSession()
@@ -2530,25 +2607,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [audioRoute, stopAudioEngine, startAudioEngine])
 
-  // Sync initial OS-wide call microphone mute state on boot
-  useEffect(() => {
-    let active = true
-    if (window.electronAPI?.getSystemMicMute) {
-      void window.electronAPI
-        .getSystemMicMute()
-        .then((res) => {
-          if (active && typeof res?.muted === 'boolean') {
-            setIsCoughMuted(res.muted)
-          }
-        })
-        .catch(() => {
-          // Ignore non-Electron browser preview
-        })
-    }
-    return () => {
-      active = false
-    }
-  }, [])
+  // P1-3: OS-wide mic mute is strictly on-demand (never spawns PowerShell on app boot to avoid EDR alerts)
 
   // OS-Wide System Call Microphone Mute (mutes your mic across Zoom/Teams/Meet/calls during hold/silence;
   // does NOT capture mic audio or affect Soniox listening to System Audio)
@@ -2946,25 +3005,56 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [authSession?.user?.userId, accountQuota, accountSubscription])
 
-  // Automatic Silent JWT Refresh loop preventing mid-session disconnects during 2-hour+ live calls
+  // Automatic Silent JWT Refresh loop with retry backoff & focus/online wake recovery (P0-6)
   useEffect(() => {
     if (!authSession) return
     let cancelled = false
-    const delayMs = computeSilentRefreshDelayMs(authSession.expiresAtMs)
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    const backoffDelays = [5_000, 15_000, 45_000]
 
-    const timer = setTimeout(() => {
-      void (async () => {
-        const refreshed = await refreshSessionToken(authSession)
-        if (cancelled || !refreshed) return
+    const attemptRefresh = async (attemptIdx: number = 0): Promise<void> => {
+      if (cancelled) return
+      const current = authSessionRef.current
+      if (!current) return
+      const refreshed = await refreshSessionToken(current).catch(() => null)
+      if (cancelled) return
+      if (refreshed) {
+        authSessionRef.current = refreshed
         setAuthSession(refreshed)
         sttManagerRef.current?.setAccessToken(refreshed.accessToken, { silentRefresh: true })
         translationManagerRef.current?.setAccessToken(refreshed.accessToken)
-      })()
+        return
+      }
+      if (attemptIdx < backoffDelays.length) {
+        retryTimer = setTimeout(() => {
+          void attemptRefresh(attemptIdx + 1)
+        }, backoffDelays[attemptIdx])
+      }
+    }
+
+    const delayMs = computeSilentRefreshDelayMs(authSession.expiresAtMs)
+    const timer = setTimeout(() => {
+      void attemptRefresh(0)
     }, delayMs)
+
+    const checkRefreshOnWake = (): void => {
+      const current = authSessionRef.current
+      if (!current?.expiresAtMs) return
+      // If token expires within 10 minutes (e.g. after laptop sleep), refresh immediately
+      if (current.expiresAtMs - Date.now() <= 10 * 60 * 1000) {
+        void attemptRefresh(0)
+      }
+    }
+
+    window.addEventListener('focus', checkRefreshOnWake)
+    window.addEventListener('online', checkRefreshOnWake)
 
     return () => {
       cancelled = true
       clearTimeout(timer)
+      if (retryTimer) clearTimeout(retryTimer)
+      window.removeEventListener('focus', checkRefreshOnWake)
+      window.removeEventListener('online', checkRefreshOnWake)
     }
   }, [authSession])
 
@@ -3168,10 +3258,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [])
 
-  // 5-second live Zero-Trust Gateway roundtrip telemetry ping (falls back cleanly when offline)
+  // 15-second live Zero-Trust Gateway roundtrip telemetry ping (pauses when hidden to protect office NATs)
   useEffect(() => {
     let active = true
     const measurePing = async () => {
+      if (document.hidden) return
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 3000)
       const t0 = performance.now()
@@ -3196,7 +3287,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     void measurePing()
     const pollInterval = setInterval(() => {
       void measurePing()
-    }, 5000)
+    }, 15_000)
 
     return () => {
       active = false

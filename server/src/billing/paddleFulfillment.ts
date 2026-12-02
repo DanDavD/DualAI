@@ -126,9 +126,19 @@ export class PaddleFulfillmentService {
   private quotaStore: QuotaStore
   private paddleClient: Paddle | null = null
 
-  // Fast resilient in-memory mirror cache
+  // Fast resilient in-memory mirror cache (bounded for 512MB VM safety)
   private memoryCustomers: Map<string, MirroredCustomer> = new Map()
   private memorySubscriptions: Map<string, MirroredSubscription> = new Map()
+  private readonly maxMemoryMirrorEntries = 2000
+
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V): void {
+    map.set(key, value)
+    while (map.size > this.maxMemoryMirrorEntries) {
+      const oldest = map.keys().next().value
+      if (!oldest) break
+      map.delete(oldest)
+    }
+  }
 
   constructor(config: GatewayConfig, quotaStore: QuotaStore) {
     this.config = config
@@ -436,14 +446,66 @@ export class PaddleFulfillmentService {
       })
     }
 
-    const firstItem = Array.isArray(data.items) ? data.items[0] : undefined
-    const priceObj = firstItem?.price as any
-    const priceId = priceObj?.id || ''
+    // Resolve the purchased/upgraded line item safely:
+    // On prorated upgrades, data.items[0] can be the negative prorated credit for the OLD plan.
+    // Prefer the positive-total line item (or item matching customData.planId) when available.
+    const rawItems = Array.isArray(data.items) ? (data.items as any[]) : []
+    const detailLineItems = Array.isArray(data?.details?.lineItems)
+      ? (data.details.lineItems as any[])
+      : Array.isArray(data?.details?.line_items)
+        ? (data.details.line_items as any[])
+        : []
+    const requestedPlanId = String(customData.planId || customData.plan_id || '')
+
+    let selectedItem = rawItems[0]
+    if (rawItems.length > 1) {
+      const positiveDetailPriceIds = new Set<string>()
+      for (const li of detailLineItems) {
+        const liTotal = Number(li?.totals?.total ?? li?.totals?.subtotal ?? 0)
+        const liPriceId = String(li?.priceId || li?.price_id || '')
+        if (liPriceId && Number.isFinite(liTotal) && liTotal > 0) {
+          positiveDetailPriceIds.add(liPriceId)
+        }
+      }
+
+      const positiveMatch = rawItems.find((item) => {
+        const pid = String(item?.price?.id || item?.priceId || item?.price_id || '')
+        return pid && positiveDetailPriceIds.has(pid)
+      })
+      const customPlanMatch = requestedPlanId
+        ? rawItems.find((item) => {
+            const pid = String(item?.price?.id || item?.priceId || item?.price_id || '')
+            const prodId = String(item?.price?.productId || item?.price?.product_id || '')
+            const candidate =
+              (pid ? findPlanByPaddlePriceId(pid) : null) ||
+              (prodId ? findPlanByPaddleProductId(prodId) : null)
+            return candidate?.id === requestedPlanId
+          })
+        : undefined
+      // Prefer explicit positive-amount line item, then customData plan match, then last item (Paddle appends new plan)
+      selectedItem = positiveMatch || customPlanMatch || rawItems[rawItems.length - 1]
+    }
+
+    const priceObj = selectedItem?.price as any
+    const priceId = priceObj?.id || selectedItem?.priceId || selectedItem?.price_id || ''
     const productId = priceObj?.productId || priceObj?.product_id || ''
 
     const matchedPlan =
       (priceId ? findPlanByPaddlePriceId(priceId) : null) ||
       (productId ? findPlanByPaddleProductId(productId) : null)
+
+    // Guard against $0 downgrades / net-credit adjustments granting free hours:
+    // If Paddle reports explicit transaction totals and the charged grand total is <= 0, skip crediting.
+    const rawGrandTotal =
+      data?.details?.totals?.grandTotal ??
+      data?.details?.totals?.grand_total ??
+      data?.details?.totals?.total
+    const hasExplicitNonPositiveCharge =
+      rawGrandTotal !== undefined &&
+      rawGrandTotal !== null &&
+      String(rawGrandTotal).trim() !== '' &&
+      Number.isFinite(Number(rawGrandTotal)) &&
+      Number(rawGrandTotal) <= 0
 
     // Backfill subscription mirror if transaction belongs to a subscription not yet mirrored
     if (subscriptionId && customerId) {
@@ -465,10 +527,16 @@ export class PaddleFulfillmentService {
     }
 
     // SINGLE SOURCE OF TRUTH FOR CREDITING HOURS:
-    // Only transaction.completed (keyed strictly by txn_*) credits hours atomically.
+    // Only positive-charge transaction.completed (keyed strictly by txn_*) credits hours atomically.
     // Fires once on initial checkout and once on each monthly renewal — never double-credited.
     let credited = false
-    if (txId.startsWith('txn_') && userId && matchedPlan && matchedPlan.id !== 'free_tier') {
+    if (
+      !hasExplicitNonPositiveCharge &&
+      txId.startsWith('txn_') &&
+      userId &&
+      matchedPlan &&
+      matchedPlan.id !== 'free_tier'
+    ) {
       const creditRes = await this.quotaStore.creditPurchase({
         provider: 'paddle',
         externalTransactionId: txId,
@@ -667,7 +735,7 @@ export class PaddleFulfillmentService {
       new Date(customer.lastEventAt).getTime() >= new Date(existing.lastEventAt).getTime()
 
     if (isNewer || (!existing?.userId && customer.userId)) {
-      this.memoryCustomers.set(customer.customerId, {
+      this.setBoundedMap(this.memoryCustomers, customer.customerId, {
         ...existing,
         ...customer,
         email: customer.email || existing?.email || '',
@@ -732,7 +800,7 @@ export class PaddleFulfillmentService {
       !sub.lastEventAt ||
       new Date(sub.lastEventAt).getTime() >= new Date(existing.lastEventAt).getTime()
     ) {
-      this.memorySubscriptions.set(sub.subscriptionId, {
+      this.setBoundedMap(this.memorySubscriptions, sub.subscriptionId, {
         ...existing,
         ...sub,
         userId: sub.userId || existing?.userId || null,
@@ -833,7 +901,7 @@ export class PaddleFulfillmentService {
               userId: row.user_id || null,
               lastEventAt: row.last_event_at || null
             }
-            this.memoryCustomers.set(cust.customerId, cust)
+            this.setBoundedMap(this.memoryCustomers, cust.customerId, cust)
             return cust
           }
         }
@@ -1681,6 +1749,28 @@ export class PaddleFulfillmentService {
       return {
         ok: false,
         error: `You already have an active ${plan.name} subscription.`
+      }
+    }
+
+    // P0-7: If user re-selects their SAME active plan that has a scheduled cancellation,
+    // undo the scheduled cancellation in-place instead of creating a duplicate 2nd subscription (double billing).
+    if (
+      existingSub &&
+      hasPaidAccess(existingSub.status) &&
+      existingSub.planId === plan.id &&
+      existingSub.scheduledChangeAction === 'cancel'
+    ) {
+      const undoRes = await this.undoCancelSubscriptionForUser(user)
+      if (undoRes.ok) {
+        return {
+          ok: true,
+          upgradedInPlace: true,
+          message: `Your scheduled cancellation was removed. Your ${plan.name} subscription remains active.`
+        }
+      }
+      return {
+        ok: false,
+        error: undoRes.error || `Unable to resume your ${plan.name} subscription right now.`
       }
     }
 

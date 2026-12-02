@@ -43,15 +43,18 @@ export class GatewayTranslationEngine {
     new Map()
   private customGlossary?: Record<string, string>
   private onQuotaExhausted?: (message: string) => void
+  private onAuthExpired?: () => Promise<string | null>
 
   constructor(
     accessToken: string,
     customGlossary?: Record<string, string>,
-    onQuotaExhausted?: (message: string) => void
+    onQuotaExhausted?: (message: string) => void,
+    onAuthExpired?: () => Promise<string | null>
   ) {
     this.accessToken = accessToken
     this.customGlossary = customGlossary
     this.onQuotaExhausted = onQuotaExhausted
+    this.onAuthExpired = onAuthExpired
   }
 
   public setAccessToken(token: string): void {
@@ -128,33 +131,48 @@ export class GatewayTranslationEngine {
     }
 
     try {
-      armTimeout(FETCH_TIMEOUT_MS)
-      const response = await fetch(`${getGatewayHttpUrl()}/v1/translate`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.accessToken}`
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          sourceText: utterance.text,
-          sourceLang: effectiveSourceLang,
-          targetLang,
-          operatingMode: options?.operatingMode || 'translate',
-          domainId,
-          speakerLabel: utterance.speakerLabel,
-          ...(options?.trustSourceLang ? { trustSourceLang: true } : {}),
-          ...(options?.compactPrompt ? { compactPrompt: true } : {}),
-          dialogueHistory: dialogueHistory.slice(options?.compactPrompt ? -2 : -4).map((turn) => ({
-            speakerLabel: turn.speakerLabel,
-            sourceLang: turn.sourceLang,
-            targetLang: turn.targetLang,
-            sourceText: turn.sourceText,
-            translatedText: turn.translatedText
-          })),
-          customGlossary: this.customGlossary
-        })
+      const requestBody = JSON.stringify({
+        sourceText: utterance.text,
+        sourceLang: effectiveSourceLang,
+        targetLang,
+        operatingMode: options?.operatingMode || 'translate',
+        domainId,
+        speakerLabel: utterance.speakerLabel,
+        ...(options?.trustSourceLang ? { trustSourceLang: true } : {}),
+        ...(options?.compactPrompt ? { compactPrompt: true } : {}),
+        dialogueHistory: dialogueHistory.slice(options?.compactPrompt ? -2 : -4).map((turn) => ({
+          speakerLabel: turn.speakerLabel,
+          sourceLang: turn.sourceLang,
+          targetLang: turn.targetLang,
+          sourceText: turn.sourceText,
+          translatedText: turn.translatedText
+        })),
+        customGlossary: this.customGlossary
       })
+
+      const executeTranslateFetch = (token: string): Promise<Response> =>
+        fetch(`${getGatewayHttpUrl()}/v1/translate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          signal: controller.signal,
+          body: requestBody
+        })
+
+      armTimeout(FETCH_TIMEOUT_MS)
+      let response = await executeTranslateFetch(this.accessToken)
+
+      // P0-6: If access token expired (e.g. after laptop sleep), refresh silently once and retry seamlessly
+      if (response.status === 401 && this.onAuthExpired && !controller.signal.aborted) {
+        const refreshedToken = await this.onAuthExpired().catch(() => null)
+        if (refreshedToken && !controller.signal.aborted) {
+          this.accessToken = refreshedToken
+          armTimeout(FETCH_TIMEOUT_MS)
+          response = await executeTranslateFetch(refreshedToken)
+        }
+      }
 
       if (timedOut) {
         throw new Error('Translation request timed out.')

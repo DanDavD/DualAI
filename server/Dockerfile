@@ -1,22 +1,19 @@
 # ============================================================================
 # DUALAI ZERO-TRUST CLOUD GATEWAY - Production Multi-Stage Dockerfile (CARD-18)
-# Minimal Node.js 22 Alpine runtime, non-root execution, /v1/health probe,
-# and clean SIGTERM forwarding for graceful WebSocket shutdown.
+# Minimal Node.js 22 Alpine runtime, explicit ESM manifest, pinned dependencies,
+# non-root execution, /v1/health probe, and clean SIGTERM WebSocket drain.
 # ============================================================================
 
 FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-# Install only production + TypeScript build dependencies for the Gateway
-COPY package.json ./
+COPY server/package.json ./package.json
 RUN npm install --no-audit --no-fund --ignore-scripts \
-    typescript \
-    ws \
-    @types/node \
-    @types/ws \
-    @google/genai \
-    @paddle/paddle-node-sdk
+    && npm install --no-save --no-audit --no-fund --ignore-scripts \
+    typescript@7.0.2 \
+    @types/node@26.6.6 \
+    @types/ws@8.18.2
 
 COPY server/tsconfig.json ./server/tsconfig.json
 COPY server/src ./server/src
@@ -34,12 +31,13 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV GATEWAY_HOST=0.0.0.0
 ENV PORT=8787
+ENV NODE_OPTIONS="--max-old-space-size=384"
 
 RUN addgroup -S dualai && adduser -S dualai -G dualai
 
-# Install strictly runtime dependencies (ws, @google/genai, @paddle/paddle-node-sdk)
-RUN npm init -y >/dev/null 2>&1 && \
-    npm install --omit=dev --no-audit --no-fund ws @google/genai @paddle/paddle-node-sdk && \
+# Install strictly pinned runtime dependencies with explicit ESM "type": "module"
+COPY server/package.json ./package.json
+RUN npm install --omit=dev --no-audit --no-fund --ignore-scripts && \
     chown -R dualai:dualai /app
 
 COPY --from=builder --chown=dualai:dualai /app/server/dist ./server/dist

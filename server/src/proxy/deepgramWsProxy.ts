@@ -109,8 +109,19 @@ export async function handleSttWebSocketProxy(params: {
   config: GatewayConfig
   quotaStore: QuotaStore
   rateLimiter: GatewayRateLimiter
+  replaceSameSessionSocket?: () => boolean
+  onSessionAcquired?: (releaseCallback: () => void) => void
 }): Promise<void> {
-  const { clientSocket, req, user, config, quotaStore, rateLimiter } = params
+  const {
+    clientSocket,
+    req,
+    user,
+    config,
+    quotaStore,
+    rateLimiter,
+    replaceSameSessionSocket,
+    onSessionAcquired
+  } = params
   const sessionId = `stt-${crypto.randomUUID()}`
 
   // Guard against client disconnect or transient quota store errors while async quota lookup is in flight
@@ -171,7 +182,11 @@ export async function handleSttWebSocketProxy(params: {
 
   // Enforce strict single-stream concurrent session cap (listen-only system audio architecture)
   const maxSockets = quota.maxConcurrentSessions
-  if (!rateLimiter.acquireSession(user.userId, sessionId, maxSockets)) {
+  let acquired = rateLimiter.acquireSession(user.userId, sessionId, maxSockets)
+  if (!acquired && replaceSameSessionSocket?.()) {
+    acquired = rateLimiter.acquireSession(user.userId, sessionId, maxSockets)
+  }
+  if (!acquired) {
     clientSocket.send(
       JSON.stringify({
         type: 'dualai_error',
@@ -419,7 +434,10 @@ export async function handleSttWebSocketProxy(params: {
       upstreamSocket = null
       upstreamReady = false
       clearHibernateTimers()
-      cleanup(code === 1000 ? 1000 : WS_CLOSE_UPSTREAM_UNAVAILABLE, 'Upstream closed')
+      if (code === 1000) {
+        return
+      }
+      cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'Upstream closed')
     })
   }
 
@@ -442,6 +460,8 @@ export async function handleSttWebSocketProxy(params: {
     }
   }
 
+  onSessionAcquired?.(() => cleanup(1000, 'Replaced by newer connection from same session'))
+
   // Send authoritative initial quota & engine handshake immediately (before lazy upstream dial)
   if (clientSocket.readyState === WebSocket.OPEN) {
     clientSocket.send(
@@ -457,22 +477,33 @@ export async function handleSttWebSocketProxy(params: {
 
   // Authoritative server-side quota metering loop (bills active speech windows only)
   const intervalMs = Math.max(1000, config.quotaMeterIntervalMs)
+  let isMetering = false
+  let pendingMeteredSeconds = 0
+  let consecutiveQuotaSyncErrors = 0
   meterTimer = setInterval(async () => {
     if (cleanedUp) return
     const now = Date.now()
     const elapsedSec = Math.max(1, Math.round((now - lastMeterTimestamp) / 1000))
     lastMeterTimestamp = now
 
-    if (!receivedAudioInWindow) return
-    receivedAudioInWindow = false
+    if (receivedAudioInWindow) {
+      receivedAudioInWindow = false
+      pendingMeteredSeconds += elapsedSec
+    }
+
+    if (isMetering || pendingMeteredSeconds <= 0) return
+    isMetering = true
+    const secondsToDeduct = pendingMeteredSeconds
+    pendingMeteredSeconds = 0
 
     try {
       const updated = await quotaStore.deductSeconds(
         user.userId,
         sessionId,
-        elapsedSec,
+        secondsToDeduct,
         ['system', 'mic', 'bilateral', 'app'].includes(channelMode) ? channelMode : 'system'
       )
+      consecutiveQuotaSyncErrors = 0
 
       if (clientSocket.readyState === WebSocket.OPEN) {
         clientSocket.send(
@@ -499,7 +530,13 @@ export async function handleSttWebSocketProxy(params: {
         cleanup(WS_CLOSE_QUOTA_EXHAUSTED, 'QUOTA_EXHAUSTED')
       }
     } catch {
-      cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_SYNC_ERROR')
+      pendingMeteredSeconds += secondsToDeduct
+      consecutiveQuotaSyncErrors += 1
+      if (consecutiveQuotaSyncErrors >= 3) {
+        cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_SYNC_ERROR')
+      }
+    } finally {
+      isMetering = false
     }
   }, intervalMs)
 

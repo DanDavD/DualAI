@@ -114,7 +114,6 @@ function payloadToHudLine(payload: TranscriptPayload, prevItem?: HudLine): HudLi
 export const TeleprompterHud: React.FC = () => {
   const [settings, setSettings] = useState<HudSettings>(loadHudSettings)
   const [showControls, setShowControls] = useState<boolean>(false)
-  const [isHovered, setIsHovered] = useState<boolean>(false)
   const [lines, setLines] = useState<HudLine[]>([])
   const [isAutoScrollActive, setIsAutoScrollActive] = useState<boolean>(true)
   const [unreadCount, setUnreadCount] = useState<number>(0)
@@ -431,15 +430,13 @@ export const TeleprompterHud: React.FC = () => {
   }, [setAutoScrollState])
 
   const handleControlStripEnter = () => {
-    setIsHovered(true)
     if (settingsRef.current.isClickThrough) {
       void window.electronAPI?.setHudClickThrough?.(false)
     }
   }
 
   const handleControlStripLeave = () => {
-    setIsHovered(false)
-    if (settingsRef.current.isClickThrough) {
+    if (settingsRef.current.isClickThrough && !showControls) {
       void window.electronAPI?.setHudClickThrough?.(true)
     }
   }
@@ -454,13 +451,10 @@ export const TeleprompterHud: React.FC = () => {
   const defaultOriginalColor = settings.languageAColor || '#ffffff'
   const defaultTranslationColor = settings.languageBColor || settings.textColor || '#ffaa00'
   const activeTextColor = defaultTranslationColor
-  const showChrome = isHovered || showControls || lines.length === 0 || !isAutoScrollActive
   const recentFocusStartIdx = Math.max(0, lines.length - settings.lineLimit)
 
   return (
     <div
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
       className="relative flex h-screen w-screen flex-col overflow-hidden rounded-[22px] select-none font-sans"
       style={{
         backgroundColor:
@@ -477,19 +471,15 @@ export const TeleprompterHud: React.FC = () => {
             : 'none'
       }}
     >
-      {/* Floating Minimalist Auto-Hiding Top Capsules (outer bar is pointer-events-none so middle gap never blocks scroll) */}
+      {/* Permanent Compact Top Control Bar (always visible & interactive; never hides or misses hover) */}
       <div
-        className={`pointer-events-none absolute top-2.5 left-3 right-3 z-30 flex items-center justify-between gap-2 transition-opacity duration-200 ${
-          showChrome ? 'opacity-100' : 'opacity-0'
-        }`}
+        onMouseEnter={handleControlStripEnter}
+        onMouseLeave={handleControlStripLeave}
+        className="relative z-30 flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-1.5"
       >
-        {/* Left Drag Pill (Apply WebkitAppRegion drag strictly to the pill so Windows hover events fire cleanly) */}
+        {/* Left Drag Pill (Apply WebkitAppRegion drag strictly to the pill so clicks on actions always respond) */}
         <div
-          onMouseEnter={handleControlStripEnter}
-          onMouseLeave={handleControlStripLeave}
-          className={`glass-capsule flex h-7 items-center space-x-1.5 rounded-full px-2.5 text-[11px] text-white/80 ${
-            showChrome ? 'pointer-events-auto' : 'pointer-events-none'
-          }`}
+          className="glass-capsule pointer-events-auto flex h-7 items-center space-x-1.5 rounded-full px-2.5 text-[11px] text-white/85"
           style={{
             // @ts-expect-error Electron WebKit draggable window region
             WebkitAppRegion: 'drag'
@@ -515,13 +505,9 @@ export const TeleprompterHud: React.FC = () => {
           )}
         </div>
 
-        {/* Right Floating Action Capsule */}
+        {/* Right Permanent Action Capsule */}
         <div
-          onMouseEnter={handleControlStripEnter}
-          onMouseLeave={handleControlStripLeave}
-          className={`glass-capsule flex h-7 items-center space-x-0.5 rounded-full p-0.5 ${
-            showChrome ? 'pointer-events-auto' : 'pointer-events-none'
-          }`}
+          className="glass-capsule pointer-events-auto flex h-7 items-center space-x-0.5 rounded-full p-0.5"
           style={{
             // @ts-expect-error Disable drag on interactive controls
             WebkitAppRegion: 'no-drag'
@@ -798,7 +784,7 @@ export const TeleprompterHud: React.FC = () => {
         aria-live="polite"
         onWheel={handleWheel}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto [overflow-anchor:none] px-4 sm:px-6 pt-11 pb-5"
+        className="flex-1 overflow-y-auto [overflow-anchor:none] px-4 sm:px-6 pt-1.5 pb-5"
         style={{
           // @ts-expect-error Keep scroll canvas interactive for wheel, trackpad, and scrollbar dragging
           WebkitAppRegion: 'no-drag',

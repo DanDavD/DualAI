@@ -10,12 +10,20 @@
 import crypto from 'node:crypto'
 import { GatewayConfig } from '../config.js'
 
+export class AuthServiceUnavailableError extends Error {
+  constructor(message: string = 'Authentication service temporarily unavailable.') {
+    super(message)
+    this.name = 'AuthServiceUnavailableError'
+  }
+}
+
 export interface AuthenticatedUser {
   userId: string
   email: string
   emailVerified: boolean
   authMode: 'supabase' | 'local_dev'
   expiresAtMs?: number
+  sessionId?: string
 }
 
 export interface ActiveDeviceSession {
@@ -59,15 +67,34 @@ function base64UrlDecode(input: string): string {
 export class AuthVerifier {
   private config: GatewayConfig
   private cache: Map<string, CachedAuthEntry> = new Map()
+  private inFlightVerifications: Map<string, Promise<AuthenticatedUser | null>> = new Map()
   private revokedTokens: Map<string, number> = new Map()
-  private supersededTokenDigests: Set<string> = new Set()
+  private supersededTokenDigests: Map<string, number> = new Map()
+  private supersededSessionIds: Map<string, number> = new Map()
   private activeUserSessions: Map<string, ActiveDeviceSession> = new Map()
   private onSessionSupersededCallback?: (userId: string, prevSession: ActiveDeviceSession) => void
   private readonly cacheTtlMs = 45_000
   private readonly defaultRevocationTtlMs = 12 * 60 * 60 * 1000
+  private readonly maxMapEntries = 5000
 
   constructor(config: GatewayConfig) {
     this.config = config
+  }
+
+  private pruneBoundedMap<V>(map: Map<string, V>, isExpired?: (val: V, now: number) => boolean): void {
+    const now = Date.now()
+    if (isExpired) {
+      for (const [k, v] of map.entries()) {
+        if (isExpired(v, now)) {
+          map.delete(k)
+        }
+      }
+    }
+    while (map.size > this.maxMapEntries) {
+      const oldest = map.keys().next().value
+      if (!oldest) break
+      map.delete(oldest)
+    }
   }
 
   public extractBearerToken(authHeader?: string | string[]): string | null {
@@ -84,12 +111,11 @@ export class AuthVerifier {
   }
 
   private pruneRevokedTokens(): void {
-    const now = Date.now()
-    for (const [digest, expMs] of this.revokedTokens.entries()) {
-      if (expMs <= now) {
-        this.revokedTokens.delete(digest)
-      }
-    }
+    this.pruneBoundedMap(this.revokedTokens, (expMs, now) => expMs <= now)
+    this.pruneBoundedMap(this.supersededTokenDigests, (expMs, now) => expMs <= now)
+    this.pruneBoundedMap(this.supersededSessionIds, (expMs, now) => expMs <= now)
+    this.pruneBoundedMap(this.cache, (entry, now) => entry.expiresAtMs <= now)
+    this.pruneBoundedMap(this.activeUserSessions)
   }
 
   /**
@@ -121,7 +147,8 @@ export class AuthVerifier {
           headers: {
             Authorization: `Bearer ${token}`,
             apikey: this.config.supabaseServiceRoleKey
-          }
+          },
+          signal: AbortSignal.timeout(5000)
         })
       } catch {
         // Local denylist already blocks replay immediately even if upstream logout is unreachable
@@ -171,9 +198,11 @@ export class AuthVerifier {
       if (existing.sessionId !== sessionId && existing.tokenDigest !== tokenDigest) {
         supersededPrevious = true
         const oldDigest = existing.tokenDigest
+        const retainUntil = Date.now() + this.defaultRevocationTtlMs
         this.cache.delete(oldDigest)
-        this.revokedTokens.set(oldDigest, Date.now() + this.defaultRevocationTtlMs)
-        this.supersededTokenDigests.add(oldDigest)
+        this.revokedTokens.set(oldDigest, retainUntil)
+        this.supersededTokenDigests.set(oldDigest, retainUntil)
+        this.supersededSessionIds.set(existing.sessionId, retainUntil)
         try {
           this.onSessionSupersededCallback?.(userId, existing)
         } catch (cbErr) {
@@ -189,6 +218,7 @@ export class AuthVerifier {
       deviceLabel: options?.deviceLabel,
       claimedAtMs: Date.now()
     })
+    this.pruneRevokedTokens()
 
     return { supersededPrevious, sessionId }
   }
@@ -217,8 +247,15 @@ export class AuthVerifier {
   }
 
   public isTokenSuperseded(token: string): boolean {
+    const now = Date.now()
     const digest = this.hashToken(token)
-    return this.supersededTokenDigests.has(digest)
+    const digestExp = this.supersededTokenDigests.get(digest)
+    if (digestExp && digestExp > now) {
+      return true
+    }
+    const sessionId = this.extractSessionIdFromJwt(token)
+    const sessionExp = this.supersededSessionIds.get(sessionId)
+    return Boolean(sessionExp && sessionExp > now)
   }
 
   /**
@@ -303,9 +340,30 @@ export class AuthVerifier {
       return cached.user
     }
 
+    // Coalesce concurrent verifications for the same token to avoid Supabase stampedes
+    const existingInFlight = this.inFlightVerifications.get(tokenDigest)
+    if (existingInFlight) {
+      return existingInFlight
+    }
+
+    const verificationPromise = this.verifyTokenUncached(token, tokenDigest).finally(() => {
+      if (this.inFlightVerifications.get(tokenDigest) === verificationPromise) {
+        this.inFlightVerifications.delete(tokenDigest)
+      }
+    })
+    this.inFlightVerifications.set(tokenDigest, verificationPromise)
+    return verificationPromise
+  }
+
+  private async verifyTokenUncached(
+    token: string,
+    tokenDigest: string
+  ): Promise<AuthenticatedUser | null> {
+    const sessionId = this.extractSessionIdFromJwt(token)
+
     // 1. Authoritative Supabase Auth verification when configured
     if (this.config.supabaseUrl && this.config.supabaseServiceRoleKey) {
-      const supabaseUser = await this.verifySupabaseToken(token)
+      const supabaseUser = await this.verifySupabaseToken(token, sessionId)
       if (supabaseUser) {
         if (this.isSessionSuperseded(supabaseUser.userId, token)) {
           return null
@@ -317,6 +375,9 @@ export class AuthVerifier {
           user: supabaseUser,
           expiresAtMs: Date.now() + this.cacheTtlMs
         })
+        if (this.cache.size > this.maxMapEntries) {
+          this.pruneRevokedTokens()
+        }
         return supabaseUser
       }
       if (this.config.nodeEnv === 'production') {
@@ -328,6 +389,7 @@ export class AuthVerifier {
     if (this.config.nodeEnv !== 'production') {
       const devUser = this.verifyDevToken(token)
       if (devUser) {
+        devUser.sessionId = sessionId
         if (this.isSessionSuperseded(devUser.userId, token)) {
           return null
         }
@@ -338,6 +400,9 @@ export class AuthVerifier {
           user: devUser,
           expiresAtMs: Date.now() + this.cacheTtlMs
         })
+        if (this.cache.size > this.maxMapEntries) {
+          this.pruneRevokedTokens()
+        }
         return devUser
       }
     }
@@ -345,7 +410,10 @@ export class AuthVerifier {
     return null
   }
 
-  private async verifySupabaseToken(token: string): Promise<AuthenticatedUser | null> {
+  private async verifySupabaseToken(
+    token: string,
+    sessionId: string
+  ): Promise<AuthenticatedUser | null> {
     if (!this.config.supabaseUrl || !this.config.supabaseServiceRoleKey) return null
 
     try {
@@ -355,9 +423,15 @@ export class AuthVerifier {
         headers: {
           Authorization: `Bearer ${token}`,
           apikey: this.config.supabaseServiceRoleKey
-        }
+        },
+        signal: AbortSignal.timeout(5000)
       })
 
+      if (response.status >= 500 || response.status === 429) {
+        throw new AuthServiceUnavailableError(
+          `Supabase Auth temporarily unavailable (HTTP ${response.status})`
+        )
+      }
       if (!response.ok) return null
       const data = (await response.json()) as {
         id?: string
@@ -373,10 +447,17 @@ export class AuthVerifier {
         userId: data.id,
         email: data.email,
         emailVerified,
-        authMode: 'supabase'
+        authMode: 'supabase',
+        sessionId
       }
-    } catch {
-      return null
+    } catch (err) {
+      if (err instanceof AuthServiceUnavailableError) {
+        throw err
+      }
+      // Network timeout or transient DNS/TLS failure -> distinguish from invalid JWT (401)
+      throw new AuthServiceUnavailableError(
+        err instanceof Error ? err.message : 'Supabase Auth network timeout'
+      )
     }
   }
 

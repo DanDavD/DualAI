@@ -451,6 +451,9 @@ export class GatewaySttClient {
         channel: this.channelId,
         route: this.channelId === 'channel_a' ? 'mic' : 'system'
       })
+      if (this.allowConcurrencyRetryOnce || this.reconnectAttempts > 0) {
+        queryParams.set('replace', '1')
+      }
       if (this.config.glossaryTerms && this.config.glossaryTerms.length > 0) {
         queryParams.set('terms', this.config.glossaryTerms.slice(0, 40).join(','))
       }
@@ -651,6 +654,13 @@ export class GatewaySttClient {
           return
         }
         if (data.code === 'CONCURRENCY_LIMIT') {
+          // P0-4: During intentional mid-session reconnects (Translate <-> Two-Way Conversation,
+          // language, or domain switch), the server sends this text frame just before closing
+          // with 4003. Suppress the false error so onclose(4003) runs its seamless 350ms retry.
+          if (this.allowConcurrencyRetryOnce) {
+            this.updateState('reconnecting', 'Switching session...')
+            return
+          }
           this.updateState('error', 'Concurrent session limit reached')
           this.callbacks.onConcurrencyLimit?.(
             data.message || 'Maximum concurrent sessions active on your account.'

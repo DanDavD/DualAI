@@ -339,9 +339,16 @@ export class SupabaseQuotaStore implements QuotaStore {
     }
   }
 
+  private fetchWithTimeout(url: string, init?: RequestInit, timeoutMs: number = 8000): Promise<Response> {
+    return fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+  }
+
   public async getOrCreateUserQuota(userId: string): Promise<UserQuotaRecord> {
     const queryUrl = `${this.baseUrl}/rest/v1/user_quotas?user_id=eq.${encodeURIComponent(userId)}&select=*`
-    const res = await fetch(queryUrl, { headers: this.headers() })
+    const res = await this.fetchWithTimeout(queryUrl, { headers: this.headers() })
     if (!res.ok) {
       throw new Error(`Supabase quota query failed (${res.status})`)
     }
@@ -370,7 +377,7 @@ export class SupabaseQuotaStore implements QuotaStore {
     }
 
     // Safety provision if user existed before trigger installation
-    const insertRes = await fetch(`${this.baseUrl}/rest/v1/user_quotas`, {
+    const insertRes = await this.fetchWithTimeout(`${this.baseUrl}/rest/v1/user_quotas`, {
       method: 'POST',
       headers: { ...this.headers(), Prefer: 'return=representation' },
       body: JSON.stringify({
@@ -385,7 +392,7 @@ export class SupabaseQuotaStore implements QuotaStore {
 
     if (!insertRes.ok) {
       if (insertRes.status === 409) {
-        const retryRes = await fetch(
+        const retryRes = await this.fetchWithTimeout(
           `${this.baseUrl}/rest/v1/user_quotas?user_id=eq.${encodeURIComponent(userId)}&select=*`,
           { headers: this.headers() }
         )
@@ -434,7 +441,7 @@ export class SupabaseQuotaStore implements QuotaStore {
     seconds: number,
     channelMode: string
   ): Promise<DeductionResult> {
-    const res = await fetch(`${this.baseUrl}/rest/v1/rpc/deduct_usage_seconds`, {
+    const res = await this.fetchWithTimeout(`${this.baseUrl}/rest/v1/rpc/deduct_usage_seconds`, {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify({
@@ -471,7 +478,7 @@ export class SupabaseQuotaStore implements QuotaStore {
     planId: PlanId
     seconds: number
   }): Promise<CreditPurchaseResult> {
-    const res = await fetch(`${this.baseUrl}/rest/v1/rpc/credit_billing_purchase`, {
+    const res = await this.fetchWithTimeout(`${this.baseUrl}/rest/v1/rpc/credit_billing_purchase`, {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify({
@@ -509,18 +516,21 @@ export class SupabaseQuotaStore implements QuotaStore {
     eventKind: 'refund_clawback' | 'chargeback_clawback'
   }): Promise<RevokeAdjustmentResult> {
     // 1. Prefer atomic PostgreSQL RPC from migration 003
-    const rpcRes = await fetch(`${this.baseUrl}/rest/v1/rpc/revoke_billing_adjustment`, {
-      method: 'POST',
-      headers: this.headers(),
-      body: JSON.stringify({
-        p_provider: params.provider,
-        p_adjustment_id: params.adjustmentId,
-        p_user_id: params.userId,
-        p_plan_id: params.planId,
-        p_seconds: Math.max(1, Math.floor(params.seconds)),
-        p_event_kind: params.eventKind
-      })
-    })
+    const rpcRes = await this.fetchWithTimeout(
+      `${this.baseUrl}/rest/v1/rpc/revoke_billing_adjustment`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({
+          p_provider: params.provider,
+          p_adjustment_id: params.adjustmentId,
+          p_user_id: params.userId,
+          p_plan_id: params.planId,
+          p_seconds: Math.max(1, Math.floor(params.seconds)),
+          p_event_kind: params.eventKind
+        })
+      }
+    )
 
     if (rpcRes.ok) {
       const data = (await rpcRes.json()) as Array<{
@@ -538,7 +548,7 @@ export class SupabaseQuotaStore implements QuotaStore {
 
     // 2. Resilient idempotent fallback if migration 003 RPC is not yet installed in DB
     const txKey = `adj:${params.adjustmentId}`
-    const insertEv = await fetch(`${this.baseUrl}/rest/v1/billing_events`, {
+    const insertEv = await this.fetchWithTimeout(`${this.baseUrl}/rest/v1/billing_events`, {
       method: 'POST',
       headers: { ...this.headers(), Prefer: 'return=minimal' },
       body: JSON.stringify({
@@ -573,7 +583,7 @@ export class SupabaseQuotaStore implements QuotaStore {
           ? 'exhausted'
           : current.subscriptionStatus
 
-    const patchRes = await fetch(
+    const patchRes = await this.fetchWithTimeout(
       `${this.baseUrl}/rest/v1/user_quotas?user_id=eq.${encodeURIComponent(params.userId)}`,
       {
         method: 'PATCH',
@@ -614,7 +624,7 @@ export class SupabaseQuotaStore implements QuotaStore {
     if (params.resetRemainingToZero) {
       patch.remaining_seconds = 0
     }
-    const res = await fetch(
+    const res = await this.fetchWithTimeout(
       `${this.baseUrl}/rest/v1/user_quotas?user_id=eq.${encodeURIComponent(params.userId)}`,
       {
         method: 'PATCH',

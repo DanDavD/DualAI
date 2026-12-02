@@ -428,7 +428,7 @@ async function runPenetrationSuite(): Promise<void> {
       'Production Gateway must send Strict-Transport-Security HSTS header'
     )
     assert.equal(allowedHealth.headers.get('x-frame-options'), 'DENY')
-    assert.equal(allowedHealth.headers.get('cross-origin-resource-policy'), 'same-site')
+    assert.equal(allowedHealth.headers.get('cross-origin-resource-policy'), 'cross-origin')
 
     // 8c. Plaintext HTTP proxy downgrade MUST be rejected with 426 TLS_REQUIRED
     const httpDowngrade = await fetch(`${prodGw.baseUrl}/v1/health`, {

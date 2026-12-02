@@ -28,6 +28,7 @@ export interface TranslationManagerCallbacks {
   onTelemetry: (telemetry: TranslationTelemetry) => void
   onError: (error: Error, utteranceId?: string) => void
   onQuotaExhausted?: (message: string) => void
+  onAuthExpired?: () => Promise<string | null>
 }
 
 function isLikelySameLanguagePoisoning(
@@ -84,7 +85,8 @@ export class TranslationManager {
       this.gatewayEngine = new GatewayTranslationEngine(
         options.accessToken.trim(),
         this.customGlossary,
-        callbacks.onQuotaExhausted
+        callbacks.onQuotaExhausted,
+        callbacks.onAuthExpired
       )
     }
   }
@@ -108,7 +110,8 @@ export class TranslationManager {
         this.gatewayEngine = new GatewayTranslationEngine(
           cleaned,
           this.customGlossary,
-          this.callbacks.onQuotaExhausted
+          this.callbacks.onQuotaExhausted,
+          this.callbacks.onAuthExpired
         )
       }
     } else {

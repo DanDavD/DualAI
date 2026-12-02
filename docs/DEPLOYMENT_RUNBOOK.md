@@ -28,9 +28,16 @@ Configure these environment variables inside Railway Variables or Fly.io Secrets
 ## 2. Supabase Production Database & Force RLS Setup
 
 1. Open your production Supabase project -> **SQL Editor**.
-2. Execute [001_zero_trust_quota_billing.sql](../supabase/migrations/001_zero_trust_quota_billing.sql).
+2. Execute all four SQL migrations in strict numerical order:
+   - [001_zero_trust_quota_billing.sql](../supabase/migrations/001_zero_trust_quota_billing.sql)
+   - [002_paddle_customers_and_subscriptions.sql](../supabase/migrations/002_paddle_customers_and_subscriptions.sql)
+   - [003_billing_security_hardening.sql](../supabase/migrations/003_billing_security_hardening.sql)
+   - [004_fix_refund_clawback_rpc.sql](../supabase/migrations/004_fix_refund_clawback_rpc.sql)
 3. In **Authentication -> Providers -> Email**, enable **Confirm email** so unverified signups cannot activate the 1-hour free tier.
-4. Verify Force RLS against unauthorized client mutations:
+4. In **Authentication -> URL Configuration**:
+   - Set **Site URL** to `https://dualai.universalaisync.com` (never `http://localhost:3000`).
+   - Add `http://127.0.0.1:*/auth/callback` to **Redirect URLs** so native desktop Google/Apple OAuth loopback completes cleanly.
+5. Verify Force RLS against unauthorized client mutations:
    ```bash
    SUPABASE_URL=https://<ref>.supabase.co SUPABASE_ANON_KEY=<anon_key> pnpm run verify:rls
    ```

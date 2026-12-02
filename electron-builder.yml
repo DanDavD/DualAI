@@ -1,7 +1,7 @@
 # ============================================================================
 # DUALAI - Production Cross-Platform Desktop Packaging Configuration
-# Produces native macOS (.dmg) and Windows (.exe NSIS) installers.
-# Strictly excludes server/, scripts/, docs/, supabase/, and any .env files.
+# Produces native macOS (.dmg arm64 + x64) and Windows (.exe NSIS x64) installers.
+# Strictly excludes server/, scripts/, docs/, supabase/, .env files, and server/WASM bloat.
 # ============================================================================
 
 appId: com.universalaisync.dualai
@@ -20,8 +20,21 @@ files:
   - "!supabase/**"
   - "!**/*.env*"
   - "!**/*.map"
+  - "!node_modules/onnxruntime-web/**"
+  - "!node_modules/@google/**"
+  - "!node_modules/@paddle/**"
+  - "!node_modules/ws/**"
+  - "!node_modules/lucide-react/**"
+  - "!node_modules/react/**"
+  - "!node_modules/react-dom/**"
+  - "!node_modules/@supabase/**"
 
 asar: true
+
+publish:
+  provider: github
+  owner: DanDavD
+  repo: DualAI
 
 mac:
   category: public.app-category.productivity
@@ -31,10 +44,12 @@ mac:
   extendInfo:
     NSMicrophoneUsageDescription: DualAI requires microphone access to capture spoken audio for real-time simultaneous translation.
     NSScreenCaptureUsageDescription: DualAI requires system audio capture permission to translate live video calls and meetings natively without virtual audio drivers.
+    NSAudioCaptureUsageDescription: DualAI requires macOS system audio capture permission to interpret live video calls and meetings natively.
   target:
     - target: dmg
       arch:
         - arm64
+        - x64
 
 dmg:
   title: DualAI ${version}

@@ -5,7 +5,7 @@
  * of verified-email auth, password reset, quota sync, and hosted checkout.
  */
 
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { initializePaddle, type Paddle } from '@paddle/paddle-js'
 import {
   X,
@@ -166,6 +166,31 @@ export const AccountPlanModal: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [isAccountModalOpen, selectedCheckoutPlanId, isCheckoutLoading])
 
+  const postCheckoutPollTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([])
+
+  const schedulePostCheckoutPolling = useCallback(() => {
+    for (const t of postCheckoutPollTimersRef.current) {
+      clearTimeout(t)
+    }
+    postCheckoutPollTimersRef.current = []
+    // Poll authoritative quota at 1s, 3s, 6s, and 10s so Paddle webhook fulfillment updates UI automatically
+    for (const delayMs of [1000, 3000, 6000, 10000]) {
+      const timer = setTimeout(() => {
+        void refreshAccountQuota({ syncBilling: delayMs >= 6000 })
+      }, delayMs)
+      postCheckoutPollTimersRef.current.push(timer)
+    }
+  }, [refreshAccountQuota])
+
+  useEffect(() => {
+    return () => {
+      for (const t of postCheckoutPollTimersRef.current) {
+        clearTimeout(t)
+      }
+      postCheckoutPollTimersRef.current = []
+    }
+  }, [])
+
   useEffect(() => {
     const clientToken = import.meta.env.VITE_PADDLE_CLIENT_TOKEN
     const paddleEnv = (import.meta.env.VITE_PADDLE_ENV || 'production') as 'sandbox' | 'production'
@@ -177,7 +202,8 @@ export const AccountPlanModal: React.FC = () => {
       eventCallback: (event) => {
         if (event.name === 'checkout.completed') {
           void refreshAccountQuota()
-          setCheckoutNotice('Payment completed. Your hours have been activated.')
+          schedulePostCheckoutPolling()
+          setCheckoutNotice('Payment completed. Your hours are being activated...')
         }
       }
     })
@@ -187,26 +213,32 @@ export const AccountPlanModal: React.FC = () => {
       .catch((err) => {
         console.warn('Paddle overlay initialization error:', err)
       })
-  }, [refreshAccountQuota])
+  }, [refreshAccountQuota, schedulePostCheckoutPolling])
 
   useEffect(() => {
     if (!window.electronAPI?.onCheckoutClosed) return
     return window.electronAPI.onCheckoutClosed((completed) => {
       void refreshAccountQuota()
+      if (completed) {
+        schedulePostCheckoutPolling()
+      }
       setCheckoutNotice(
         completed
-          ? 'Payment completed. Your hours are being activated.'
+          ? 'Payment completed. Your hours are being activated...'
           : 'Payment window closed.'
       )
     })
-  }, [refreshAccountQuota])
+  }, [refreshAccountQuota, schedulePostCheckoutPolling])
 
   if (!isAccountModalOpen) return null
 
   const supabaseEnabled = isSupabaseAuthEnabled()
   const isHydratingQuota = Boolean(authSession && !accountQuota)
   const remainingSec = accountQuota?.remainingSeconds ?? 0
-  const allocatedSec = Math.max(1, accountQuota?.totalAllocatedSeconds ?? 1)
+  const activePlanMeta = availablePlans.find((p) => p.id === accountQuota?.planId)
+  const cycleBaselineSec = activePlanMeta?.includedSeconds ?? accountQuota?.totalAllocatedSeconds ?? 3600
+  // P2-4: Compare remaining seconds against current billing cycle allowance (not lifetime cumulative total)
+  const allocatedSec = Math.max(1, cycleBaselineSec, remainingSec)
   const remainingMinutes = Math.floor(remainingSec / 60)
   const remainingHours = Math.floor(remainingMinutes / 60)
   const modMinutes = remainingMinutes % 60

@@ -37,16 +37,25 @@ export class GatewayRateLimiter {
   }
 
   public consume(key: string, cost: number = 1): { allowed: boolean; retryAfterSec: number } {
+    return this.consumeWithLimits(key, cost, this.maxTokens, this.refillPerSecond)
+  }
+
+  public consumeWithLimits(
+    key: string,
+    cost: number,
+    maxTokens: number,
+    refillPerSecond: number
+  ): { allowed: boolean; retryAfterSec: number } {
     const now = Date.now()
     let bucket = this.buckets.get(key)
 
     if (!bucket) {
       this.pruneStaleBuckets(now)
-      bucket = { tokens: this.maxTokens, lastRefillMs: now }
+      bucket = { tokens: maxTokens, lastRefillMs: now }
       this.buckets.set(key, bucket)
     } else {
       const elapsedSec = (now - bucket.lastRefillMs) / 1000
-      bucket.tokens = Math.min(this.maxTokens, bucket.tokens + elapsedSec * this.refillPerSecond)
+      bucket.tokens = Math.min(maxTokens, bucket.tokens + elapsedSec * refillPerSecond)
       bucket.lastRefillMs = now
     }
 
@@ -58,7 +67,7 @@ export class GatewayRateLimiter {
     const deficit = cost - bucket.tokens
     return {
       allowed: false,
-      retryAfterSec: Math.max(1, Math.ceil(deficit / this.refillPerSecond))
+      retryAfterSec: Math.max(1, Math.ceil(deficit / refillPerSecond))
     }
   }
 

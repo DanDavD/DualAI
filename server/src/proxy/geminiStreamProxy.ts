@@ -677,6 +677,15 @@ async function callOpenRouterChatOnce(params: {
   }
 }
 
+// Short-lived circuit breaker when OpenRouter upstream returns 429/timeout in production
+// so subsequent real-time sentences route immediately to Gemini without paying wasted RTT.
+let openRouterCooldownUntilMs = 0
+const OPENROUTER_COOLDOWN_MS = 30_000
+
+export function resetOpenRouterCooldown(): void {
+  openRouterCooldownUntilMs = 0
+}
+
 export async function handleGeminiTranslateStream(params: {
   payload: TranslateProxyPayload
   res: ServerResponse
@@ -866,7 +875,13 @@ export async function handleGeminiTranslateStream(params: {
     let emittedAnyPriorTokens = false
 
     // Primary Path A: OpenRouter (default meta-llama/llama-4-scout sorted by lowest latency, ~$0.012/hr)
-    if (activeTranslator === 'openrouter' && config.openRouterApiKey) {
+    // Skip OpenRouter temporarily during a 30s upstream 429 cooldown when Gemini fallback is configured.
+    const openRouterInCooldown =
+      config.nodeEnv === 'production' &&
+      Boolean(config.geminiApiKey) &&
+      Date.now() < openRouterCooldownUntilMs
+
+    if (activeTranslator === 'openrouter' && config.openRouterApiKey && !openRouterInCooldown) {
       let openRouterEmitted = false
       try {
         const attemptOutput = await streamOpenRouterChat({
@@ -907,6 +922,13 @@ export async function handleGeminiTranslateStream(params: {
         lastError = openRouterErr
         const errMsg =
           openRouterErr instanceof Error ? openRouterErr.message : String(openRouterErr)
+        if (
+          config.nodeEnv === 'production' &&
+          config.geminiApiKey &&
+          (errMsg.includes('429') || errMsg.toLowerCase().includes('aborted'))
+        ) {
+          openRouterCooldownUntilMs = Date.now() + OPENROUTER_COOLDOWN_MS
+        }
         console.warn(
           `[DUALAI-GATEWAY] OpenRouter error (model=${config.openRouterModel}), ${config.geminiApiKey ? 'falling back to Gemini' : 'no fallback key'}: ${sanitizeErrorSecrets(errMsg)}`
         )
@@ -1077,10 +1099,10 @@ export async function handleGeminiTranslateStream(params: {
     const isRateLimit = rawMsg.includes('429') || rawMsg.toLowerCase().includes('resource_exhausted')
 
     const safeMessage = isQuotaOrBilling
-      ? 'Translation provider credits depleted (HTTP 402). Please add billing credits on your provider dashboard.'
+      ? 'Real-time translation service is temporarily unavailable. Please try again shortly.'
       : isRateLimit
-        ? 'Translation API rate limit reached (HTTP 429). Please retry in a few seconds.'
-        : 'Real-time translation service encountered an upstream error.'
+        ? 'Translation service is temporarily busy. Please retry in a few seconds.'
+        : 'Real-time translation service encountered a temporary error.'
 
     sendSseEvent(res, 'error', {
       code: isQuotaOrBilling ? 'UPSTREAM_BILLING_REQUIRED' : 'UPSTREAM_TRANSLATION_ERROR',

@@ -8,12 +8,16 @@ import {
   screen,
   session,
   safeStorage,
-  Menu
+  Menu,
+  protocol,
+  net,
+  dialog
 } from 'electron'
 import fs from 'node:fs'
 import http from 'node:http'
 import crypto from 'node:crypto'
-import { join } from 'path'
+import { pathToFileURL } from 'node:url'
+import { join, resolve, sep } from 'path'
 import {
   IPC_CHANNELS,
   ScreenSourceInfo,
@@ -35,6 +39,22 @@ import {
   getOsMicrophoneMute,
   restoreOsMicrophoneOnQuit
 } from './systemMicMute'
+
+// Register privileged custom protocol app://dualai BEFORE app.whenReady() so packaged
+// Windows/macOS builds run on a true secure origin (app://dualai) instead of opaque file://.
+// Fixes Origin: null 403s, Silero VAD Worker SecurityError, .onnx/.wasm fetch blocks, and CSP.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'app',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true
+    }
+  }
+])
 
 // Enable native macOS CoreAudio Process Tap & ScreenCaptureKit system audio loopback
 // in Electron 45+ before Chromium initializes audio/media subsystems.
@@ -69,7 +89,9 @@ function hardenBrowserWindow(win: BrowserWindow): void {
   win.webContents.on('will-navigate', (event, targetUrl) => {
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     const isAllowed =
-      targetUrl.startsWith('file://') || (devUrl ? targetUrl.startsWith(devUrl) : false)
+      targetUrl.startsWith('app://dualai/') ||
+      targetUrl.startsWith('file://') ||
+      (devUrl ? targetUrl.startsWith(devUrl) : false)
     if (!isAllowed) {
       event.preventDefault()
     }
@@ -156,7 +178,7 @@ function createMainWindow(): void {
   if (process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    mainWindow.loadURL('app://dualai/index.html')
   }
 }
 
@@ -246,7 +268,7 @@ function createHudWindow(initialBounds?: HudBounds): BrowserWindow {
   if (process.env['ELECTRON_RENDERER_URL']) {
     hudWindow.loadURL(`${process.env['ELECTRON_RENDERER_URL']}?view=hud`)
   } else {
-    hudWindow.loadFile(join(__dirname, '../renderer/index.html'), { hash: 'hud' })
+    hudWindow.loadURL('app://dualai/index.html?view=hud#hud')
   }
 
   sendToMain(IPC_CHANNELS.HUD_STATUS_CHANGED, true)
@@ -497,11 +519,16 @@ function registerIpcHandlers(): void {
       }
       win.setMenuBarVisibility(false)
       win.once('ready-to-show', () => win.show())
-      win.webContents.on('did-fail-load', () => {
-        if (!win.isDestroyed()) {
-          win.destroy()
+      win.webContents.on(
+        'did-fail-load',
+        (_event, errorCode, _errorDescription, _validatedUrl, isMainFrame) => {
+          // Ignore subframe/3DS/iframe cancellations and benign ERR_ABORTED (-3) redirects
+          if (!isMainFrame || errorCode === -3) return
+          if (!win.isDestroyed()) {
+            win.destroy()
+          }
         }
-      })
+      )
       const CHECKOUT_POPUP_HOSTS = new Set([
         'paypal.com',
         'www.paypal.com',
@@ -918,8 +945,7 @@ function registerIpcHandlers(): void {
  * Upstream provider APIs (Deepgram, Google Gemini) are intentionally excluded so the
  * desktop renderer can ONLY communicate with the Zero-Trust DualAI Gateway and Supabase Auth.
  */
-function registerSecurityHeaders(): void {
-  const isDev = Boolean(process.env['ELECTRON_RENDERER_URL'])
+function buildCspHeader(isDev: boolean): string {
   const connectSources = isDev
     ? "'self' http://127.0.0.1:8787 ws://127.0.0.1:8787 http://localhost:8787 ws://localhost:8787 ws://localhost:5173 https://*.fly.dev wss://*.fly.dev https://*.supabase.co https://*.paddle.com https://api.paddle.com https://buy.paddle.com blob: data:"
     : "'self' https://*.universalaisync.com wss://*.universalaisync.com https://*.dualai.app wss://*.dualai.app https://*.fly.dev wss://*.fly.dev https://*.supabase.co https://*.paddle.com https://api.paddle.com https://buy.paddle.com blob: data:"
@@ -928,7 +954,7 @@ function registerSecurityHeaders(): void {
     ? "'self' 'unsafe-inline' 'wasm-unsafe-eval' https://*.paddle.com https://cdn.paddle.com blob:"
     : "'self' 'wasm-unsafe-eval' https://*.paddle.com https://cdn.paddle.com blob:"
 
-  const cspHeader = [
+  return [
     "default-src 'self'",
     `script-src ${scriptSources}`,
     "style-src 'self' 'unsafe-inline'",
@@ -940,6 +966,54 @@ function registerSecurityHeaders(): void {
     "object-src 'none'",
     "frame-ancestors 'none'"
   ].join('; ')
+}
+
+function registerAppProtocol(): void {
+  const rendererRoot = resolve(__dirname, '../renderer')
+  const prodCsp = buildCspHeader(false)
+
+  protocol.handle('app', async (request) => {
+    try {
+      const reqUrl = new URL(request.url)
+      if (reqUrl.hostname !== 'dualai') {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const decodedPath = decodeURIComponent(reqUrl.pathname || '/')
+      const relativePath =
+        decodedPath === '/' || decodedPath === '' ? 'index.html' : decodedPath.replace(/^\/+/, '')
+      const resolvedPath = resolve(rendererRoot, relativePath)
+      if (resolvedPath !== rendererRoot && !resolvedPath.startsWith(`${rendererRoot}${sep}`)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const targetPath =
+        fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()
+          ? resolvedPath
+          : join(rendererRoot, 'index.html')
+
+      const upstream = await net.fetch(pathToFileURL(targetPath).toString())
+      const headers = new Headers(upstream.headers)
+      if (targetPath.endsWith('.wasm')) {
+        headers.set('Content-Type', 'application/wasm')
+      } else if (targetPath.endsWith('.js') || targetPath.endsWith('.mjs')) {
+        headers.set('Content-Type', 'application/javascript; charset=utf-8')
+      } else if (targetPath.endsWith('.html')) {
+        headers.set('Content-Type', 'text/html; charset=utf-8')
+        headers.set('Content-Security-Policy', prodCsp)
+      }
+      return new Response(upstream.body, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers
+      })
+    } catch {
+      return new Response('Not Found', { status: 404 })
+    }
+  })
+}
+
+function registerSecurityHeaders(): void {
+  const isDev = Boolean(process.env['ELECTRON_RENDERER_URL'])
+  const cspHeader = buildCspHeader(isDev)
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({
@@ -1014,15 +1088,82 @@ if (!gotSingleInstanceLock) {
     }
   })
 
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string): [number, number, number] => {
+    const clean = v.replace(/^v/i, '').split('-')[0]
+    const parts = clean.split('.').map((n) => Number.parseInt(n, 10) || 0)
+    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0]
+  }
+  const [aMaj, aMin, aPat] = parse(a)
+  const [bMaj, bMin, bPat] = parse(b)
+  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1
+  if (aMin !== bMin) return aMin > bMin ? 1 : -1
+  if (aPat !== bPat) return aPat > bPat ? 1 : -1
+  return 0
+}
+
+function schedulePackagedUpdateCheck(): void {
+  if (!app.isPackaged) return
+  const timer = setTimeout(() => {
+    void (async () => {
+      try {
+        const res = await net.fetch(
+          'https://api.github.com/repos/DanDavD/DualAI/releases/latest',
+          {
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': `DualAI/${app.getVersion()}`
+            },
+            signal: AbortSignal.timeout(5000)
+          }
+        )
+        if (!res.ok) return
+        const data = (await res.json()) as {
+          tag_name?: string
+          html_url?: string
+          draft?: boolean
+          prerelease?: boolean
+        }
+        if (data.draft || data.prerelease || !data.tag_name) return
+        const currentVersion = app.getVersion()
+        if (compareSemver(data.tag_name, currentVersion) <= 0) return
+        const downloadUrl =
+          typeof data.html_url === 'string' &&
+          data.html_url.startsWith('https://github.com/DanDavD/DualAI/releases/')
+            ? data.html_url
+            : 'https://github.com/DanDavD/DualAI/releases/latest'
+        if (!mainWindow || mainWindow.isDestroyed()) return
+        const choice = await dialog.showMessageBox(mainWindow, {
+          type: 'info',
+          buttons: ['Download Update', 'Later'],
+          defaultId: 0,
+          cancelId: 1,
+          title: 'DualAI Update Available',
+          message: `DualAI ${data.tag_name} is available`,
+          detail: `You are running version v${currentVersion}. Download the latest release for improved reliability and performance.`
+        })
+        if (choice.response === 0) {
+          void shell.openExternal(downloadUrl)
+        }
+      } catch {
+        // Offline or GitHub API unreachable; fail silently without disturbing active work
+      }
+    })()
+  }, 15_000)
+  timer.unref?.()
+}
+
   app.whenReady().then(() => {
     if (process.platform !== 'darwin') {
       Menu.setApplicationMenu(null)
     }
+    registerAppProtocol()
     registerSecurityHeaders()
     registerMediaAndLoopbackHandlers()
     registerIpcHandlers()
     registerGlobalShortcuts(DEFAULT_SHORTCUT_BINDINGS)
     createMainWindow()
+    schedulePackagedUpdateCheck()
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createMainWindow()

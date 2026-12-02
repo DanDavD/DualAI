@@ -39,14 +39,41 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Validate Production Release Environment and Version
+        shell: bash
+        env:
+          VITE_GATEWAY_URL: ${{ vars.VITE_GATEWAY_URL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          if [ -z "$VITE_GATEWAY_URL" ]; then
+            echo "ERROR: Repository variable VITE_GATEWAY_URL is empty." >&2
+            exit 1
+          fi
+          if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_ANON_KEY" ]; then
+            echo "ERROR: Repository variables VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set." >&2
+            exit 1
+          fi
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+              echo "ERROR: package.json version ($PKG_VERSION) does not match git tag ($TAG_VERSION)." >&2
+              exit 1
+            fi
+          fi
+          echo "Release preflight OK: version=$PKG_VERSION gateway=$VITE_GATEWAY_URL"
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck and Production Bundle
         env:
-          VITE_GATEWAY_URL: ${{ vars.VITE_GATEWAY_URL || 'https://api.universalaisync.com' }}
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || '' }}
-          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || '' }}
+          VITE_GATEWAY_URL: ${{ vars.VITE_GATEWAY_URL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
         run: |
           pnpm run typecheck
           pnpm run build
@@ -54,10 +81,15 @@ jobs:
 
       - name: Package Native Desktop Installer
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: false
-          VITE_GATEWAY_URL: ${{ vars.VITE_GATEWAY_URL || 'https://api.universalaisync.com' }}
-          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || '' }}
-          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || '' }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' && 'true' || 'false' }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          VITE_GATEWAY_URL: ${{ vars.VITE_GATEWAY_URL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
         run: ${{ matrix.build_cmd }}
 
       - name: Upload Build Artifact

@@ -9,6 +9,7 @@ const ROUTE_OPTIONS: Array<{
   shortLabel: string
   label: string
   detail: string
+  disabled?: boolean
   icon: React.ComponentType<{ className?: string; strokeWidth?: number }>
 }> = [
   {
@@ -22,7 +23,8 @@ const ROUTE_OPTIONS: Array<{
     id: 'app',
     shortLabel: 'App',
     label: 'Single App',
-    detail: 'Zoom, Teams, browser',
+    detail: 'Coming soon (uses System)',
+    disabled: true,
     icon: AppWindow
   }
 ]
@@ -106,27 +108,32 @@ export const AudioSourcePopover: React.FC = () => {
           <div role="radiogroup" aria-label="Call Audio Source" className="grid grid-cols-2 gap-1.5">
             {ROUTE_OPTIONS.map((option, idx) => {
               const Icon = option.icon
-              const isSelected = audioRoute === option.id
+              const isSelected = !option.disabled && (audioRoute === option.id || (audioRoute === 'app' && option.id === 'system'))
               return (
                 <button
                   key={option.id}
                   type="button"
                   role="radio"
                   aria-checked={isSelected}
-                  onClick={() => setAudioRoute(option.id)}
+                  disabled={option.disabled}
+                  onClick={() => {
+                    if (!option.disabled) setAudioRoute(option.id)
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
                       e.preventDefault()
-                      const nextIdx = (idx + 1) % ROUTE_OPTIONS.length
-                      setAudioRoute(ROUTE_OPTIONS[nextIdx].id)
-                      const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
-                      siblings?.[nextIdx]?.focus()
+                      const enabled = ROUTE_OPTIONS.filter((r) => !r.disabled)
+                      if (enabled.length <= 1) return
+                      const nextIdx = (idx + 1) % enabled.length
+                      setAudioRoute(enabled[nextIdx].id)
                     }
                   }}
-                  className={`glass-control-hover flex items-start space-x-2.5 rounded-2xl p-2.5 text-left border focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
-                    isSelected
-                      ? 'bg-accent-steel/18 border-accent-steel/50 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]'
-                      : 'bg-white/[0.04] border-white/[0.06] text-white/75 hover:bg-white/[0.08]'
+                  className={`flex items-start space-x-2.5 rounded-2xl p-2.5 text-left border focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
+                    option.disabled
+                      ? 'bg-white/[0.02] border-white/[0.04] text-white/35 cursor-not-allowed opacity-65'
+                      : isSelected
+                        ? 'glass-control-hover bg-accent-steel/18 border-accent-steel/50 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]'
+                        : 'glass-control-hover bg-white/[0.04] border-white/[0.06] text-white/75 hover:bg-white/[0.08]'
                   }`}
                 >
                   <div

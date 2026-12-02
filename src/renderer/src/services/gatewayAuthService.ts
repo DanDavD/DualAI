@@ -155,9 +155,16 @@ export async function signInWithEmailPassword(
   const sb = getSupabaseClient()
 
   if (sb) {
+    const emailRedirectUrl =
+      (import.meta.env.VITE_AUTH_REDIRECT_URL as string | undefined)?.trim() ||
+      'https://dualai.universalaisync.com'
     const authRes =
       mode === 'signup'
-        ? await sb.auth.signUp({ email, password })
+        ? await sb.auth.signUp({
+            email,
+            password,
+            options: { emailRedirectTo: emailRedirectUrl }
+          })
         : await sb.auth.signInWithPassword({ email, password })
 
     if (authRes.error) {
@@ -396,7 +403,10 @@ export async function requestPasswordReset(email: string): Promise<string> {
 
   const sb = getSupabaseClient()
   if (sb) {
-    const { error } = await sb.auth.resetPasswordForEmail(cleanEmail)
+    const redirectTo =
+      (import.meta.env.VITE_AUTH_REDIRECT_URL as string | undefined)?.trim() ||
+      'https://dualai.universalaisync.com'
+    const { error } = await sb.auth.resetPasswordForEmail(cleanEmail, { redirectTo })
     if (error) {
       throw new Error(error.message || 'Unable to send password reset email right now.')
     }
@@ -416,9 +426,13 @@ export async function resendVerificationEmail(email: string): Promise<string> {
 
   const sb = getSupabaseClient()
   if (sb) {
+    const emailRedirectTo =
+      (import.meta.env.VITE_AUTH_REDIRECT_URL as string | undefined)?.trim() ||
+      'https://dualai.universalaisync.com'
     const { error } = await sb.auth.resend({
       type: 'signup',
-      email: cleanEmail
+      email: cleanEmail,
+      options: { emailRedirectTo }
     })
     if (error) {
       throw new Error(error.message || 'Unable to resend verification email right now.')
@@ -533,7 +547,13 @@ export async function claimGatewaySession(
  */
 export async function checkSessionStatus(
   accessToken: string
-): Promise<{ valid: boolean; superseded?: boolean; code?: string; message?: string }> {
+): Promise<{
+  valid: boolean
+  superseded?: boolean
+  transientError?: boolean
+  code?: string
+  message?: string
+}> {
   try {
     const response = await fetch(`${GATEWAY_BASE_URL}/v1/auth/session-status`, {
       method: 'GET',
@@ -541,6 +561,9 @@ export async function checkSessionStatus(
         Authorization: `Bearer ${accessToken}`
       }
     })
+    if (response.status >= 500 || response.status === 429) {
+      return { valid: true, transientError: true }
+    }
     if (response.status === 401) {
       const data = (await response.json().catch(() => ({}))) as {
         code?: string
@@ -554,7 +577,7 @@ export async function checkSessionStatus(
     return { valid: response.ok }
   } catch {
     // Network offline; do not invalidate local session
-    return { valid: true }
+    return { valid: true, transientError: true }
   }
 }
 
