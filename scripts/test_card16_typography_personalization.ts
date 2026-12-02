@@ -167,8 +167,8 @@ assert.equal(spanishColor1, '#00ff88')
 assert.equal(spanishColor2, '#00ff88')
 assert.equal(englishColor, '#00e5ff')
 
-// Independent Original (Left) vs Translation (Right) color invariance in BOTH directions:
-// Case A: Spanish spoken (Left = ES -> #00ff88) -> English translation (Right = EN -> #00e5ff)
+// Turn-level spoken-language color invariance in BOTH directions:
+// Case A: Spanish spoken (Left = ES -> #00ff88) -> English translation (Right -> #00ff88)
 const esToEnColors = resolveTurnPaneColors({
   spokenLang: 'es-MX',
   translatedLang: 'en-US',
@@ -178,9 +178,9 @@ const esToEnColors = resolveTurnPaneColors({
   settings: customSettings
 })
 assert.equal(esToEnColors.originalColor, '#00ff88', 'Spanish Original (left) must use Spanish palette')
-assert.equal(esToEnColors.translationColor, '#00e5ff', 'English Translation (right) must use English palette')
+assert.equal(esToEnColors.translationColor, '#00ff88', 'English Translation (right) must share spoken Spanish palette')
 
-// Case B: English spoken (Left = EN -> #00e5ff) -> Spanish translation (Right = ES -> #00ff88)
+// Case B: English spoken (Left = EN -> #00e5ff) -> Spanish translation (Right -> #00e5ff)
 const enToEsColors = resolveTurnPaneColors({
   spokenLang: 'en',
   translatedLang: undefined,
@@ -190,9 +190,9 @@ const enToEsColors = resolveTurnPaneColors({
   settings: customSettings
 })
 assert.equal(enToEsColors.originalColor, '#00e5ff', 'English Original (left) must use English palette')
-assert.equal(enToEsColors.translationColor, '#00ff88', 'Spanish Translation (right) must use Spanish palette')
+assert.equal(enToEsColors.translationColor, '#00e5ff', 'Spanish Translation (right) must share spoken English palette')
 
-// Case C: Translate mode (EN -> ES): Original = EN (#00e5ff), Translation = ES (#00ff88)
+// Case C: Translate mode (EN -> ES): Original = EN (#00e5ff), Translation = #00e5ff
 const oneWayColors = resolveTurnPaneColors({
   spokenLang: 'en',
   translatedLang: 'es',
@@ -202,7 +202,7 @@ const oneWayColors = resolveTurnPaneColors({
   settings: customSettings
 })
 assert.equal(oneWayColors.originalColor, '#00e5ff')
-assert.equal(oneWayColors.translationColor, '#00ff88')
+assert.equal(oneWayColors.translationColor, '#00e5ff')
 
 assert.ok(
   workspaceSrc.includes('resolveTurnPaneColors') &&

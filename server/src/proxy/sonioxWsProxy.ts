@@ -471,23 +471,29 @@ export async function handleSonioxWebSocketProxy(params: {
         telemetry.recordSonioxResponse(parsed)
 
         if (parsed.error_code || parsed.error_message) {
-          if (config.nodeEnv !== 'production') {
-            console.warn(
-              `[DUALAI-GATEWAY] Upstream Soniox error (code=${parsed.error_code ?? 'unknown'})`
-            )
-          }
+          const errCode = parsed.error_code ?? 'unknown'
+          const errMsg = String(parsed.error_message || '').slice(0, 180)
+          console.warn(
+            `[DUALAI-GATEWAY] Upstream Soniox error (code=${errCode}): ${errMsg || 'no message'}`
+          )
           // Mark upstream unhealthy immediately so we never bill quota for failed upstream frames
           upstreamReady = false
-          clientSocket.send(
-            JSON.stringify({
-              type: 'dualai_error',
-              code: 'UPSTREAM_SONIOX_ERROR',
-              message:
-                parsed.error_code === 401 || parsed.error_code === 403 || parsed.error_code === 402
-                  ? 'Real-time transcription service is temporarily unavailable. Please try again shortly.'
-                  : 'Unified speech translation stream interrupted.'
-            })
-          )
+          const isAuthOrBilling =
+            parsed.error_code === 401 || parsed.error_code === 403 || parsed.error_code === 402
+          if (isAuthOrBilling) {
+            clientSocket.send(
+              JSON.stringify({
+                type: 'dualai_error',
+                code: 'UPSTREAM_SONIOX_ERROR',
+                message:
+                  'Real-time transcription service is temporarily unavailable. Please try again shortly.'
+              })
+            )
+          } else {
+            // Transient upstream error (e.g. Soniox 408 timeout / stream recycle):
+            // silently reset upstream socket so lazy-dial transparently reconnects on next PCM frame.
+            detachAndCloseUpstream('Recovering transient Soniox stream error')
+          }
           return
         }
 

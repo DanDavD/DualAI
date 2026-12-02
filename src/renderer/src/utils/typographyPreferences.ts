@@ -140,9 +140,9 @@ export function resolveConversationLanguageColor(params: {
 }
 
 /**
- * Independently resolves Original (left) and Translation (right) colors from each pane's
- * OWN language so English ALWAYS renders in Language A's color and Spanish ALWAYS renders
- * in Language B's color—whether spoken as source on the left or translated on the right.
+ * Resolves Original (left) and Translation (right) colors from the spoken turn's
+ * language so each speaker/language keeps a single consistent color across both panes
+ * (e.g. English=white -> Spanish translation=white; Spanish=orange -> English translation=orange).
  */
 export function resolveTurnPaneColors(params: {
   spokenLang?: string
@@ -156,31 +156,16 @@ export function resolveTurnPaneColors(params: {
   const baseTarget = normalizeIsoBase(params.targetLang) || 'es'
   const baseSpoken = normalizeIsoBase(params.spokenLang) || baseSource
 
-  const rawTranslated = normalizeIsoBase(params.translatedLang)
-  let effectiveTranslated = rawTranslated
-
-  if (params.operatingMode === 'conversation' && baseSource !== baseTarget) {
-    // In two-way mode, translation is always the opposite language of the spoken turn
-    if (!effectiveTranslated || effectiveTranslated === baseSpoken) {
-      effectiveTranslated = baseSpoken === baseTarget ? baseSource : baseTarget
-    }
-  } else if (!effectiveTranslated) {
-    effectiveTranslated = baseTarget
-  }
+  const turnColor = resolveConversationLanguageColor({
+    spokenLang: baseSpoken,
+    sourceLang: baseSource,
+    targetLang: baseTarget,
+    settings: params.settings
+  })
 
   return {
-    originalColor: resolveConversationLanguageColor({
-      spokenLang: baseSpoken,
-      sourceLang: baseSource,
-      targetLang: baseTarget,
-      settings: params.settings
-    }),
-    translationColor: resolveConversationLanguageColor({
-      spokenLang: effectiveTranslated,
-      sourceLang: baseSource,
-      targetLang: baseTarget,
-      settings: params.settings
-    })
+    originalColor: turnColor,
+    translationColor: turnColor
   }
 }
 
