@@ -47,11 +47,16 @@ async function run(): Promise<void> {
   let capturedAuth = ''
   let capturedBody: {
     model?: string
+    models?: string[]
     stream?: boolean
     max_tokens?: number
     provider?: { sort?: string; allow_fallbacks?: boolean }
     messages?: Array<{ role: string; content: string }>
   } | null = null
+  let simulatePrimary429 = false
+  let simulateBurstMixed429 = false
+  let burstCounter = 0
+  let emergencyHitCount = 0
 
   const mockOpenRouter = http.createServer((req, res) => {
     if (req.method === 'POST' && req.url === '/chat/completions') {
@@ -59,16 +64,44 @@ async function run(): Promise<void> {
       const chunks: Buffer[] = []
       req.on('data', (c: Buffer) => chunks.push(c))
       req.on('end', () => {
-        capturedBody = JSON.parse(Buffer.concat(chunks).toString('utf-8'))
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as typeof capturedBody
+        capturedBody = parsed
+        const isPrimaryModel = parsed?.model === 'meta-llama/llama-4-scout'
+        const isEmergencyModel = parsed?.model === 'meta-llama/llama-3.1-8b-instruct'
+
+        if (isPrimaryModel && simulatePrimary429) {
+          res.writeHead(429, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 429,
+                message: 'Provider returned error',
+                metadata: { raw: 'meta-llama/llama-4-scout is temporarily rate-limited upstream.' }
+              }
+            })
+          )
+          return
+        }
+
+        if (isPrimaryModel && simulateBurstMixed429 && burstCounter++ % 2 === 0) {
+          res.writeHead(429, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { code: 429, message: 'Upstream 429 during peak burst' } }))
+          return
+        }
+
+        if (isEmergencyModel) {
+          emergencyHitCount++
+        }
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache'
         })
         res.write(
-          `data: ${JSON.stringify({ choices: [{ delta: { content: 'El paciente ' } }] })}\n\n`
+          `data: ${JSON.stringify({ model: parsed?.model, choices: [{ delta: { content: 'El paciente ' } }] })}\n\n`
         )
         res.write(
-          `data: ${JSON.stringify({ choices: [{ delta: { content: 'toma metformina 500 mg.' } }] })}\n\n`
+          `data: ${JSON.stringify({ model: parsed?.model, choices: [{ delta: { content: 'toma metformina 500 mg.' } }] })}\n\n`
         )
         res.write('data: [DONE]\n\n')
         res.end()
@@ -153,9 +186,14 @@ async function run(): Promise<void> {
     assert.equal(capturedAuth, 'Bearer sk-or-v1-test-openrouter-key-1234567890')
     assert.ok(capturedBody, 'OpenRouter must receive request body')
     assert.equal(capturedBody.model, 'meta-llama/llama-4-scout')
+    assert.deepEqual(capturedBody.models, [
+      'meta-llama/llama-4-scout',
+      'openai/gpt-4.1-nano',
+      'mistralai/mistral-small-3.2-24b-instruct'
+    ])
     assert.equal(capturedBody.stream, true)
     assert.equal(capturedBody.max_tokens, 256)
-    assert.equal(capturedBody.provider?.sort, 'latency')
+    assert.equal(capturedBody.provider?.sort, 'throughput')
     assert.equal(capturedBody.provider?.allow_fallbacks, true)
     const sysMsg = capturedBody.messages?.find((m) => m.role === 'system')?.content || ''
     const userMsg = capturedBody.messages?.find((m) => m.role === 'user')?.content || ''
@@ -176,11 +214,128 @@ async function run(): Promise<void> {
     assert.ok(rawSse.includes('toma metformina 500 mg.'))
     assert.ok(rawSse.includes('"provider":"openrouter"'))
     console.log(
-      'PASS [2]: Live /v1/translate -> OpenRouter SSE (meta-llama/llama-4-scout, latency sort, compact prompt & tail-trimmed history) verified.'
+      'PASS [2]: Live /v1/translate -> OpenRouter 3-model chain (throughput sort, compact prompt & tail-trimmed history) verified.'
+    )
+
+    // TEST 3: Primary HTTP 429 -> Automatic Emergency Retry to meta-llama/llama-3.1-8b-instruct (ZERO Gemini needed)
+    simulatePrimary429 = true
+    emergencyHitCount = 0
+    const failoverRes = await fetch(`${gw.baseUrl}/v1/translate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${signIn.accessToken}`
+      },
+      body: JSON.stringify({
+        sourceText: 'The patient takes metformin 500 mg daily.',
+        sourceLang: 'en',
+        targetLang: 'es',
+        operatingMode: 'translate',
+        domainId: 'medical',
+        compactPrompt: true
+      })
+    })
+    assert.equal(failoverRes.status, 200)
+    const failoverSse = await failoverRes.text()
+    assert.equal(emergencyHitCount, 1, 'Emergency OpenRouter model must serve when primary chain returns 429')
+    assert.ok(failoverSse.includes('"model":"meta-llama/llama-3.1-8b-instruct"'))
+    assert.ok(failoverSse.includes('toma metformina 500 mg.'))
+    simulatePrimary429 = false
+    console.log(
+      'PASS [3]: Primary HTTP 429 -> automatic emergency failover to meta-llama/llama-3.1-8b-instruct inside OpenRouter verified.'
     )
   } finally {
     await gw.close()
     await new Promise<void>((resolve) => mockOpenRouter.close(() => resolve()))
+  }
+
+  // TEST 4: 50-User Simultaneous Burst Stress Test (50 concurrent authenticated users, 50% primary 429s -> 50/50 HTTP 200)
+  const { GatewayRateLimiter } = await import('../server/src/security/rateLimiter.js')
+  const burstMock = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/chat/completions') {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as { model?: string }
+        if (parsed.model === 'meta-llama/llama-4-scout' && burstCounter++ % 2 === 0) {
+          res.writeHead(429, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { code: 429, message: 'Simulated peak 429' } }))
+          return
+        }
+        if (parsed.model === 'meta-llama/llama-3.1-8b-instruct') {
+          emergencyHitCount++
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+        res.write(`data: ${JSON.stringify({ model: parsed.model, choices: [{ delta: { content: 'Traduccion exitosa.' } }] })}\n\n`)
+        res.write('data: [DONE]\n\n')
+        res.end()
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((resolve) => burstMock.listen(0, '127.0.0.1', resolve))
+  const burstAddr = burstMock.address()
+  assert.ok(burstAddr && typeof burstAddr === 'object')
+  const burstGw2 = await createGatewayServer({
+    nodeEnv: 'test',
+    port: 0,
+    host: '127.0.0.1',
+    rateLimiter: new GatewayRateLimiter({ maxTokens: 300, refillPerSecond: 60 }),
+    sttProvider: 'soniox',
+    sonioxApiKey: 'sk_test_soniox_key_1234567890',
+    sonioxTranslationMode: 'none',
+    translationProvider: 'auto',
+    openRouterApiKey: 'sk-or-v1-test-openrouter-key-1234567890',
+    openRouterModel: 'meta-llama/llama-4-scout',
+    openRouterBaseUrl: `http://127.0.0.1:${burstAddr.port}`,
+    geminiApiKey: null
+  })
+  try {
+    const tokens: string[] = []
+    for (let i = 0; i < 50; i++) {
+      const r = await fetch(`${burstGw2.baseUrl}/v1/auth/dev-signin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: `interpreter-${i}@dualai.app` })
+      })
+      const d = (await r.json()) as { accessToken: string }
+      tokens.push(d.accessToken)
+    }
+
+    emergencyHitCount = 0
+    burstCounter = 0
+    const results = await Promise.all(
+      tokens.map(async (tok, idx) => {
+        const r = await fetch(`${burstGw2.baseUrl}/v1/translate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tok}`
+          },
+          body: JSON.stringify({
+            sourceText: `Patient number ${idx} needs assistance now.`,
+            sourceLang: 'en',
+            targetLang: 'es',
+            operatingMode: 'translate',
+            domainId: 'medical',
+            compactPrompt: true
+          })
+        })
+        const text = await r.text()
+        return { status: r.status, ok: text.includes('Traduccion exitosa.') && text.includes('event: done') }
+      })
+    )
+    const passedCount = results.filter((r) => r.status === 200 && r.ok).length
+    assert.equal(passedCount, 50, `All 50 concurrent users must succeed (got ${passedCount}/50)`)
+    assert.equal(emergencyHitCount, 25, `Exactly 25 rate-limited requests must fail over cleanly to emergency model (got ${emergencyHitCount})`)
+    console.log(
+      `PASS [4]: 50-user simultaneous burst stress test (50/50 HTTP 200, ${emergencyHitCount} seamless 429 failovers, 0 Gemini calls) verified.`
+    )
+  } finally {
+    await burstGw2.close()
+    await new Promise<void>((resolve) => burstMock.close(() => resolve()))
   }
 
   console.log('\nALL OPENROUTER TRANSLATION TESTS PASSED (100%)')

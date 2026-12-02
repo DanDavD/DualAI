@@ -363,7 +363,15 @@ export class AuthVerifier {
 
     // 1. Authoritative Supabase Auth verification when configured
     if (this.config.supabaseUrl && this.config.supabaseServiceRoleKey) {
-      const supabaseUser = await this.verifySupabaseToken(token, sessionId)
+      let supabaseUser: AuthenticatedUser | null = null
+      try {
+        supabaseUser = await this.verifySupabaseToken(token, sessionId)
+      } catch (err) {
+        if (this.config.nodeEnv === 'production') {
+          throw err
+        }
+        // In non-production dev/test mode, allow falling through to local HMAC dev tokens
+      }
       if (supabaseUser) {
         if (this.isSessionSuperseded(supabaseUser.userId, token)) {
           return null

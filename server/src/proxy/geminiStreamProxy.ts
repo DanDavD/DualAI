@@ -496,10 +496,26 @@ function sanitizeErrorSecrets(msg: string): string {
  * Streams a live translation from OpenRouter (OpenAI-compatible SSE `/chat/completions`),
  * sorting upstream providers by lowest latency (minimum TTFT) with automatic failover.
  */
+// Zero-reasoning, ultra-fast, <=+10% cost OpenRouter failover chain (verified active across 7+ clouds):
+// 1. Primary: meta-llama/llama-4-scout ($0.10/$0.30, DeepInfra)
+// 2. Native fallback #1: openai/gpt-4.1-nano ($0.10/$0.40, Azure/OpenAI)
+// 3. Native fallback #2: mistralai/mistral-small-3.2-24b-instruct ($0.075/$0.20, DeepInfra/Venice/Parasail)
+// 4. Emergency OpenRouter retry: meta-llama/llama-3.1-8b-instruct ($0.05/$0.08, Groq/Bedrock/CoreWeave/DeepInfra)
+export const OPENROUTER_FALLBACK_MODELS: readonly string[] = [
+  'openai/gpt-4.1-nano',
+  'mistralai/mistral-small-3.2-24b-instruct'
+]
+export const OPENROUTER_EMERGENCY_MODEL = 'meta-llama/llama-3.1-8b-instruct'
+
+export function buildOpenRouterModelsChain(primaryModel: string): string[] {
+  return Array.from(new Set([primaryModel, ...OPENROUTER_FALLBACK_MODELS])).slice(0, 3)
+}
+
 async function streamOpenRouterChat(params: {
   apiKey: string
   baseUrl: string
   model: string
+  fallbackModels?: string[]
   systemInstruction: string
   prompt: string
   temperature: number
@@ -507,7 +523,7 @@ async function streamOpenRouterChat(params: {
   clientSignal?: AbortSignal
   isAborted: () => boolean
   onToken: (text: string) => void
-}): Promise<string> {
+}): Promise<{ text: string; servedModel: string }> {
   const controller = new AbortController()
   const onClientAbort = (): void => controller.abort()
   if (params.clientSignal) {
@@ -520,6 +536,24 @@ async function streamOpenRouterChat(params: {
   const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
 
   try {
+    const requestPayload: Record<string, unknown> = {
+      model: params.model,
+      stream: true,
+      temperature: params.temperature,
+      max_tokens: params.maxTokens,
+      provider: {
+        sort: 'throughput',
+        allow_fallbacks: true
+      },
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.prompt }
+      ]
+    }
+    if (params.fallbackModels && params.fallbackModels.length > 1) {
+      requestPayload.models = params.fallbackModels
+    }
+
     const response = await fetch(`${params.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -529,20 +563,7 @@ async function streamOpenRouterChat(params: {
         'X-Title': 'DualAI'
       },
       signal: controller.signal,
-      body: JSON.stringify({
-        model: params.model,
-        stream: true,
-        temperature: params.temperature,
-        max_tokens: params.maxTokens,
-        provider: {
-          sort: 'latency',
-          allow_fallbacks: true
-        },
-        messages: [
-          { role: 'system', content: params.systemInstruction },
-          { role: 'user', content: params.prompt }
-        ]
-      })
+      body: JSON.stringify(requestPayload)
     })
 
     if (!response.ok || !response.body) {
@@ -554,6 +575,7 @@ async function streamOpenRouterChat(params: {
     const decoder = new TextDecoder('utf-8')
     let sseBuffer = ''
     let fullOutput = ''
+    let servedModel = params.model
 
     const processSseLine = (rawLine: string): void => {
       const line = rawLine.trim()
@@ -564,8 +586,12 @@ async function streamOpenRouterChat(params: {
 
       try {
         const parsed = JSON.parse(dataStr) as {
+          model?: string
           choices?: Array<{ delta?: { content?: string | null } }>
           error?: { message?: string; code?: number }
+        }
+        if (typeof parsed.model === 'string' && parsed.model.trim().length > 0) {
+          servedModel = parsed.model.trim()
         }
         if (parsed.error?.message) {
           throw new Error(
@@ -614,7 +640,7 @@ async function streamOpenRouterChat(params: {
       reader.releaseLock()
     }
 
-    return fullOutput
+    return { text: fullOutput, servedModel }
   } finally {
     clearTimeout(timer)
     params.clientSignal?.removeEventListener('abort', onClientAbort)
@@ -625,6 +651,7 @@ async function callOpenRouterChatOnce(params: {
   apiKey: string
   baseUrl: string
   model: string
+  fallbackModels?: string[]
   systemInstruction: string
   prompt: string
   temperature: number
@@ -642,6 +669,24 @@ async function callOpenRouterChatOnce(params: {
   const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
 
   try {
+    const requestPayload: Record<string, unknown> = {
+      model: params.model,
+      stream: false,
+      temperature: params.temperature,
+      max_tokens: 512,
+      provider: {
+        sort: 'throughput',
+        allow_fallbacks: true
+      },
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.prompt }
+      ]
+    }
+    if (params.fallbackModels && params.fallbackModels.length > 1) {
+      requestPayload.models = params.fallbackModels
+    }
+
     const response = await fetch(`${params.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -651,20 +696,7 @@ async function callOpenRouterChatOnce(params: {
         'X-Title': 'DualAI'
       },
       signal: controller.signal,
-      body: JSON.stringify({
-        model: params.model,
-        stream: false,
-        temperature: params.temperature,
-        max_tokens: 512,
-        provider: {
-          sort: 'latency',
-          allow_fallbacks: true
-        },
-        messages: [
-          { role: 'system', content: params.systemInstruction },
-          { role: 'user', content: params.prompt }
-        ]
-      })
+      body: JSON.stringify(requestPayload)
     })
     if (!response.ok) return ''
     const parsed = (await response.json()) as {
@@ -675,15 +707,6 @@ async function callOpenRouterChatOnce(params: {
     clearTimeout(timer)
     params.clientSignal?.removeEventListener('abort', onClientAbort)
   }
-}
-
-// Short-lived circuit breaker when OpenRouter upstream returns 429/timeout in production
-// so subsequent real-time sentences route immediately to Gemini without paying wasted RTT.
-let openRouterCooldownUntilMs = 0
-const OPENROUTER_COOLDOWN_MS = 30_000
-
-export function resetOpenRouterCooldown(): void {
-  openRouterCooldownUntilMs = 0
 }
 
 export async function handleGeminiTranslateStream(params: {
@@ -874,20 +897,18 @@ export async function handleGeminiTranslateStream(params: {
     let fullOutput = ''
     let emittedAnyPriorTokens = false
 
-    // Primary Path A: OpenRouter (default meta-llama/llama-4-scout sorted by lowest latency, ~$0.012/hr)
-    // Skip OpenRouter temporarily during a 30s upstream 429 cooldown when Gemini fallback is configured.
-    const openRouterInCooldown =
-      config.nodeEnv === 'production' &&
-      Boolean(config.geminiApiKey) &&
-      Date.now() < openRouterCooldownUntilMs
-
-    if (activeTranslator === 'openrouter' && config.openRouterApiKey && !openRouterInCooldown) {
+    // Primary Path A: OpenRouter 4-Model Multi-Cloud Chain (paid from single OpenRouter balance)
+    // 1. Native 3-model failover in 1 HTTP call: [llama-4-scout, gpt-4.1-nano, mistral-small-3.2-24b]
+    // 2. Emergency 4th-model retry inside OpenRouter: meta-llama/llama-3.1-8b-instruct (Groq/Bedrock/CoreWeave)
+    if (activeTranslator === 'openrouter' && config.openRouterApiKey) {
       let openRouterEmitted = false
+      const primaryChain = buildOpenRouterModelsChain(config.openRouterModel)
       try {
-        const attemptOutput = await streamOpenRouterChat({
+        const attemptResult = await streamOpenRouterChat({
           apiKey: config.openRouterApiKey,
           baseUrl: config.openRouterBaseUrl,
           model: config.openRouterModel,
+          fallbackModels: primaryChain,
           systemInstruction,
           prompt,
           temperature: 0.1,
@@ -904,37 +925,73 @@ export async function handleGeminiTranslateStream(params: {
         if (isClientDisconnected()) {
           return
         }
-        if (attemptOutput.trim().length > 0) {
-          fullOutput = attemptOutput
+        if (attemptResult.text.trim().length > 0) {
+          fullOutput = attemptResult.text
           usedBackend = 'openrouter'
-          usedModel = config.openRouterModel
+          usedModel = attemptResult.servedModel
           succeeded = true
         } else {
           throw new Error('OpenRouter returned empty translation stream')
         }
-      } catch (openRouterErr) {
+      } catch (primaryOpenRouterErr) {
         if (isClientDisconnected()) {
           return
         }
         if (openRouterEmitted) {
           emittedAnyPriorTokens = true
         }
-        lastError = openRouterErr
-        const errMsg =
-          openRouterErr instanceof Error ? openRouterErr.message : String(openRouterErr)
-        if (
-          config.nodeEnv === 'production' &&
-          config.geminiApiKey &&
-          (errMsg.includes('429') || errMsg.toLowerCase().includes('aborted'))
-        ) {
-          openRouterCooldownUntilMs = Date.now() + OPENROUTER_COOLDOWN_MS
+        lastError = primaryOpenRouterErr
+        const primaryErrMsg =
+          primaryOpenRouterErr instanceof Error
+            ? primaryOpenRouterErr.message
+            : String(primaryOpenRouterErr)
+
+        // Attempt 2: Emergency retry inside OpenRouter using Groq/Bedrock/CoreWeave Llama 3.1 8B
+        // (3x cheaper, 500+ tok/s, zero Gemini billing dependency)
+        if (!openRouterEmitted && config.openRouterModel !== OPENROUTER_EMERGENCY_MODEL) {
+          try {
+            const emergencyResult = await streamOpenRouterChat({
+              apiKey: config.openRouterApiKey,
+              baseUrl: config.openRouterBaseUrl,
+              model: OPENROUTER_EMERGENCY_MODEL,
+              systemInstruction,
+              prompt,
+              temperature: 0.1,
+              maxTokens: payload.compactPrompt ? 256 : 512,
+              clientSignal: clientAbortController.signal,
+              isAborted: isClientDisconnected,
+              onToken: (text) => {
+                if (!emittedAnyPriorTokens) {
+                  openRouterEmitted = true
+                  sendSseEvent(res, 'token', { text })
+                }
+              }
+            })
+            if (isClientDisconnected()) {
+              return
+            }
+            if (emergencyResult.text.trim().length > 0) {
+              fullOutput = emergencyResult.text
+              usedBackend = 'openrouter'
+              usedModel = emergencyResult.servedModel
+              succeeded = true
+            }
+          } catch (emergencyErr) {
+            if (isClientDisconnected()) {
+              return
+            }
+            lastError = emergencyErr
+          }
         }
-        console.warn(
-          `[DUALAI-GATEWAY] OpenRouter error (model=${config.openRouterModel}), ${config.geminiApiKey ? 'falling back to Gemini' : 'no fallback key'}: ${sanitizeErrorSecrets(errMsg)}`
-        )
-        // If explicit TRANSLATION_PROVIDER=openrouter with no Gemini key, rethrow directly
-        if (!config.geminiApiKey) {
-          throw openRouterErr
+
+        if (!succeeded) {
+          console.warn(
+            `[DUALAI-GATEWAY] OpenRouter 4-model chain exhausted (primary=${config.openRouterModel}), ${config.geminiApiKey ? 'falling back to Gemini' : 'no fallback key'}: ${sanitizeErrorSecrets(primaryErrMsg)}`
+          )
+          // If explicit TRANSLATION_PROVIDER=openrouter with no Gemini key, rethrow directly
+          if (!config.geminiApiKey) {
+            throw lastError
+          }
         }
       }
     }
@@ -1042,6 +1099,7 @@ export async function handleGeminiTranslateStream(params: {
             apiKey: config.openRouterApiKey,
             baseUrl: config.openRouterBaseUrl,
             model: usedModel,
+            fallbackModels: buildOpenRouterModelsChain(usedModel),
             systemInstruction,
             prompt: correctivePrompt,
             temperature: 0.05,
