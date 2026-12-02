@@ -1,6 +1,6 @@
 {
   "name": "dualai",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Cross-platform real-time voice, text, and screen translation tool tailored for interpreters and specialized professionals (Medical, Legal, Call Center).",
   "main": "./out/main/index.js",
   "author": "DanDavD",
@@ -44,6 +44,7 @@
     "@paddle/paddle-node-sdk": "^3.12.0",
     "@supabase/supabase-js": "^2.119.1",
     "clsx": "^2.1.1",
+    "electron-updater": "^6.8.11",
     "lucide-react": "^1.75.0",
     "onnxruntime-web": "^1.31.1",
     "react": "^19.3.1",

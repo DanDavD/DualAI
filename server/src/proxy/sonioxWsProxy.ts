@@ -311,6 +311,8 @@ export async function handleSonioxWebSocketProxy(params: {
   let isDrainingForHibernate = false
   let sentFinalizeSinceLastAudio = false
   let lastFinalizeSentAtMs = 0
+  let pendingFinalizeOnOpen = false
+  let pendingPauseOnOpen = false
   const pendingAudioQueue: Buffer[] = []
   let meterTimer: ReturnType<typeof setInterval> | null = null
   let idleHibernateTimer: ReturnType<typeof setTimeout> | null = null
@@ -342,9 +344,21 @@ export async function handleSonioxWebSocketProxy(params: {
     isDrainingForHibernate = false
   }
 
+  const notifyClientStreamReset = (): void => {
+    if (clientSocket.readyState === WebSocket.OPEN) {
+      try {
+        clientSocket.send(JSON.stringify({ type: 'soniox_stream_reset' }))
+      } catch {
+        // ignore send error
+      }
+    }
+  }
+
   const detachAndCloseUpstream = (reason: string): void => {
     clearHibernateTimers()
     pendingAudioQueue.length = 0
+    pendingFinalizeOnOpen = false
+    pendingPauseOnOpen = false
     if (!upstreamSocket) return
     telemetry.recordUpstreamClosed(reason === 'Idle hibernation' ? 'hibernate' : 'close')
     const sock = upstreamSocket
@@ -358,6 +372,7 @@ export async function handleSonioxWebSocketProxy(params: {
     } else if (sock.readyState === WebSocket.CONNECTING) {
       sock.terminate()
     }
+    notifyClientStreamReset()
   }
 
   const beginUpstreamHibernate = (): void => {
@@ -452,6 +467,20 @@ export async function handleSonioxWebSocketProxy(params: {
         }
       }
 
+      if ((pendingFinalizeOnOpen || pendingPauseOnOpen) && sock.readyState === WebSocket.OPEN) {
+        const shouldHibernateFast = pendingPauseOnOpen
+        pendingFinalizeOnOpen = false
+        pendingPauseOnOpen = false
+        sentFinalizeSinceLastAudio = true
+        lastFinalizeSentAtMs = Date.now()
+        sock.send(JSON.stringify({ type: 'finalize' }))
+        telemetry.recordFinalizeSent()
+        if (shouldHibernateFast) {
+          scheduleIdleHibernate(muteHibernateMs)
+          return
+        }
+      }
+
       scheduleIdleHibernate(idleHibernateMs)
     })
 
@@ -514,7 +543,11 @@ export async function handleSonioxWebSocketProxy(params: {
           )
         }
 
-        if (parsed.finished && isDrainingForHibernate) {
+        const sawFinToken =
+          Array.isArray(parsed.tokens) &&
+          (parsed.tokens as Array<{ text?: string }>).some((tok) => tok?.text === '<fin>')
+
+        if ((parsed.finished || sawFinToken) && isDrainingForHibernate) {
           detachAndCloseUpstream('Idle hibernation')
         }
       } catch {
@@ -545,6 +578,7 @@ export async function handleSonioxWebSocketProxy(params: {
       // keep clientSocket open so lazy-dial transparently re-establishes Soniox on the next audio frame
       // instead of sending 1000 to client (which mimics manual Stop and kills transcription silently).
       if (code === 1000) {
+        notifyClientStreamReset()
         return
       }
       cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'Upstream closed')
@@ -710,7 +744,8 @@ export async function handleSonioxWebSocketProxy(params: {
           }
           scheduleIdleHibernate(muteHibernateMs)
         } else if (upstreamSocket) {
-          detachAndCloseUpstream('Paused before upstream ready')
+          // Preserve pendingAudioQueue and finalize/hibernate as soon as upstream opens
+          pendingPauseOnOpen = true
         }
         return
       }
@@ -721,6 +756,9 @@ export async function handleSonioxWebSocketProxy(params: {
           lastFinalizeSentAtMs = Date.now()
           upstreamSocket.send(JSON.stringify({ type: 'finalize' }))
           telemetry.recordFinalizeSent()
+        } else if (upstreamSocket) {
+          // Queue finalize after buffered opening PCM frames so trailing words are never stuck unfinalized
+          pendingFinalizeOnOpen = true
         }
         return
       }

@@ -67,6 +67,7 @@ interface InternalTurnState {
   targetLanguage: string
   startedAtMs: number
   committedAtMs: number | null
+  firstTokenStartMs: number | null
   lastTokenEndMs: number
   awaitingClauseSpaceOrig: boolean
   awaitingClauseSpaceTrans: boolean
@@ -148,6 +149,7 @@ export class SonioxStreamAssembler {
   private callbacks: SonioxAssemblerCallbacks
   private activeTurn: InternalTurnState | null = null
   private recentCommitted: InternalTurnState[] = []
+  private displacedProvisionalTurns: InternalTurnState[] = []
   private settleTimer: ReturnType<typeof setTimeout> | null = null
   private turnSeq: number = 0
 
@@ -168,6 +170,25 @@ export class SonioxStreamAssembler {
       ...partial,
       sourceLang: normalizeBaseLang(partial.sourceLang ?? this.config.sourceLang) || 'en',
       targetLang: normalizeBaseLang(partial.targetLang ?? this.config.targetLang) || 'es'
+    }
+  }
+
+  /**
+   * Resets audio-timeline offsets (lastTokenEndMs) whenever the Gateway opens a fresh
+   * upstream Soniox WebSocket whose start_ms/end_ms restart at 0.
+   */
+  public resetStreamClock(): void {
+    if (this.activeTurn) {
+      this.activeTurn.firstTokenStartMs = null
+      this.activeTurn.lastTokenEndMs = 0
+    }
+    for (const turn of this.recentCommitted) {
+      turn.firstTokenStartMs = null
+      turn.lastTokenEndMs = 0
+    }
+    for (const turn of this.displacedProvisionalTurns) {
+      turn.firstTokenStartMs = null
+      turn.lastTokenEndMs = 0
     }
   }
 
@@ -264,10 +285,55 @@ export class SonioxStreamAssembler {
       }
 
       // Original spoken token
-      sawOriginalActivity = true
       const effectiveSpeaker = tokenSpeaker || this.activeTurn?.speakerId || '1'
       const effectiveLang =
         tokenLang || this.activeTurn?.sourceLanguage || this.config.sourceLang
+
+      // Late-finalized original token whose audio start_ms belongs BEFORE the active turn:
+      // reconcile directly into its earlier committed or displaced turn instead of disturbing activeTurn or spawning an out-of-order paragraph below.
+      if (
+        isFinal &&
+        this.activeTurn &&
+        typeof raw.start_ms === 'number' &&
+        this.activeTurn.firstTokenStartMs !== null &&
+        raw.start_ms < this.activeTurn.firstTokenStartMs
+      ) {
+        const priorMatch = [...this.recentCommitted]
+          .reverse()
+          .find(
+            (t) =>
+              (!tokenSpeaker || t.speakerId === tokenSpeaker) &&
+              (!tokenLang || t.sourceLanguage === tokenLang) &&
+              t.firstTokenStartMs !== null &&
+              raw.start_ms! >= t.firstTokenStartMs
+          )
+        if (priorMatch) {
+          this.appendFinalTokenToTurn(priorMatch, raw)
+          updatedCommittedTurns.add(priorMatch)
+          continue
+        }
+
+        const displacedMatchIdx = this.displacedProvisionalTurns.findIndex(
+          (t) =>
+            (!tokenSpeaker || t.speakerId === tokenSpeaker) &&
+            (!tokenLang || t.sourceLanguage === tokenLang)
+        )
+        if (displacedMatchIdx !== -1) {
+          const [displacedTurn] = this.displacedProvisionalTurns.splice(displacedMatchIdx, 1)
+          displacedTurn.interimOriginalText = ''
+          this.appendFinalTokenToTurn(displacedTurn, raw)
+          displacedTurn.committedAtMs = Date.now()
+          const snap = this.buildSnapshot(displacedTurn, true)
+          if (snap) {
+            this.recentCommitted.push(displacedTurn)
+            if (this.recentCommitted.length > MAX_RECENT_COMMITTED_TURNS) {
+              this.recentCommitted.shift()
+            }
+            this.callbacks.onUnifiedCommit(snap)
+          }
+          continue
+        }
+      }
 
       // SUPREME LAW: Split immediately (0ms wait) whenever:
       // 1. A DIFFERENT diarized speaker produces a finalized word (interruption), OR
@@ -294,10 +360,53 @@ export class SonioxStreamAssembler {
           isLongAcousticPause)
       ) {
         this.commitActiveTurn()
+        frameInterimOriginal = ''
+        frameInterimTranslation = ''
+        sawOriginalActivity = false
+        sawTranslationActivity = false
+        sawSoftEnd = false
+      }
+
+      // If activeTurn only has unfinalized provisional text from Speaker A, and Speaker B finalizes first,
+      // preserve Speaker A's turn (with original startedAtMs) instead of overwriting/erasing it.
+      if (
+        isFinal &&
+        this.activeTurn &&
+        !cleanJoinedText(this.activeTurn.finalOriginalText) &&
+        cleanJoinedText(this.activeTurn.interimOriginalText).length > 0 &&
+        HAS_WORD_CHAR_REGEX.test(raw.text) &&
+        ((tokenSpeaker && tokenSpeaker !== this.activeTurn.speakerId) ||
+          (tokenLang && tokenLang !== this.activeTurn.sourceLanguage))
+      ) {
+        this.clearSettleTimer()
+        this.displacedProvisionalTurns.push(this.activeTurn)
+        if (this.displacedProvisionalTurns.length > 6) {
+          this.displacedProvisionalTurns.shift()
+        }
+        this.activeTurn = null
+        frameInterimOriginal = ''
+        frameInterimTranslation = ''
+        sawOriginalActivity = false
+        sawTranslationActivity = false
+        sawSoftEnd = false
       }
 
       if (!this.activeTurn) {
-        this.activeTurn = this.createTurn(effectiveSpeaker, effectiveLang)
+        // Restore displaced earlier provisional turn if its speaker/language now finalizes
+        const displacedIdx = isFinal
+          ? this.displacedProvisionalTurns.findIndex(
+              (t) =>
+                (!tokenSpeaker || t.speakerId === tokenSpeaker) &&
+                (!tokenLang || t.sourceLanguage === tokenLang)
+            )
+          : -1
+        if (displacedIdx !== -1) {
+          const [restored] = this.displacedProvisionalTurns.splice(displacedIdx, 1)
+          restored.interimOriginalText = ''
+          this.activeTurn = restored
+        } else {
+          this.activeTurn = this.createTurn(effectiveSpeaker, effectiveLang)
+        }
       } else {
         // Before any finalized text is locked in on a fresh turn, adopt the first confirmed speaker & language
         if (!cleanJoinedText(this.activeTurn.finalOriginalText)) {
@@ -312,59 +421,12 @@ export class SonioxStreamAssembler {
       }
 
       if (isFinal) {
+        sawOriginalActivity = true
         // New finalized speech resets any pending silence settle timer so the paragraph coalesces smoothly
         this.clearSettleTimer()
 
-        if (typeof raw.end_ms === 'number' && raw.end_ms > this.activeTurn.lastTokenEndMs) {
-          this.activeTurn.lastTokenEndMs = raw.end_ms
-        }
-
-        const appended = appendFinalSegmentSafely(
-          this.activeTurn.finalOriginalText,
-          raw.text,
-          this.activeTurn.awaitingClauseSpaceOrig
-        )
-        this.activeTurn.finalOriginalText = appended.text
-        const insertedBoundarySpace = appended.insertedSpace || this.activeTurn.awaitingClauseSpaceOrig
-        this.activeTurn.awaitingClauseSpaceOrig = false
+        this.appendFinalTokenToTurn(this.activeTurn, raw)
         this.activeTurn.interimOriginalText = ''
-
-        if (!appended.suppressed) {
-          const conf = typeof raw.confidence === 'number' ? raw.confidence : 0.94
-          const roundedConf = Math.round(conf * 100) / 100
-          this.activeTurn.confidenceSum += roundedConf
-          this.activeTurn.confidenceCount += 1
-
-          // Merge Soniox BPE sub-word tokens cleanly into whole words
-          const startsNewWord =
-            insertedBoundarySpace ||
-            /^\s/.test(raw.text) ||
-            this.activeTurn.finalOriginalTokens.length === 0
-          const piece = raw.text.trim()
-          if (piece) {
-            if (startsNewWord) {
-              this.activeTurn.finalOriginalTokens.push({
-                id: `${this.activeTurn.id}-tok-${this.activeTurn.finalOriginalTokens.length}`,
-                text: piece,
-                confidence: roundedConf,
-                isLowConfidence: roundedConf < this.config.confidenceThreshold,
-                startTimeMs: raw.start_ms ?? 0,
-                endTimeMs: raw.end_ms ?? 0,
-                isPunctuated: true,
-                speakerId: this.activeTurn.speakerId
-              })
-            } else {
-              const prev =
-                this.activeTurn.finalOriginalTokens[this.activeTurn.finalOriginalTokens.length - 1]
-              prev.text += piece
-              prev.confidence = Math.min(prev.confidence, roundedConf)
-              prev.isLowConfidence = prev.confidence < this.config.confidenceThreshold
-              if (raw.end_ms) {
-                prev.endTimeMs = raw.end_ms
-              }
-            }
-          }
-        }
 
         // Prevent infinite walls of text during nonstop monologues: once >= maxMonologueWords (75),
         // split cleanly at sentence-ending punctuation (. ? !), or enforce a hard safety cap at
@@ -379,6 +441,11 @@ export class SonioxStreamAssembler {
             currentWordCount >= hardFallbackWords)
         ) {
           this.commitActiveTurn()
+          frameInterimOriginal = ''
+          frameInterimTranslation = ''
+          sawOriginalActivity = false
+          sawTranslationActivity = false
+          sawSoftEnd = false
         }
       } else {
         // Provisional speech: keep a different interrupting speaker's unfinalized words
@@ -396,6 +463,7 @@ export class SonioxStreamAssembler {
           cleanJoinedText(this.activeTurn.finalOriginalText).length > 0
 
         if (!isDifferentProvisionalSpeaker && !isDifferentProvisionalLanguage) {
+          sawOriginalActivity = true
           if (raw.text.trim().length > 0) {
             this.clearSettleTimer()
           }
@@ -444,6 +512,7 @@ export class SonioxStreamAssembler {
     this.clearSettleTimer()
     this.activeTurn = null
     this.recentCommitted = []
+    this.displacedProvisionalTurns = []
   }
 
   /**
@@ -575,6 +644,7 @@ export class SonioxStreamAssembler {
       targetLanguage: this.resolveTargetLanguage(sourceLanguage),
       startedAtMs: Date.now(),
       committedAtMs: null,
+      firstTokenStartMs: null,
       lastTokenEndMs: 0,
       awaitingClauseSpaceOrig: false,
       awaitingClauseSpaceTrans: false,
@@ -585,6 +655,57 @@ export class SonioxStreamAssembler {
       interimTranslatedText: '',
       confidenceSum: 0,
       confidenceCount: 0
+    }
+  }
+
+  private appendFinalTokenToTurn(turn: InternalTurnState, raw: SonioxRawToken): void {
+    if (turn.firstTokenStartMs === null && typeof raw.start_ms === 'number') {
+      turn.firstTokenStartMs = raw.start_ms
+    }
+    if (typeof raw.end_ms === 'number' && raw.end_ms > turn.lastTokenEndMs) {
+      turn.lastTokenEndMs = raw.end_ms
+    }
+
+    const appended = appendFinalSegmentSafely(
+      turn.finalOriginalText,
+      raw.text,
+      turn.awaitingClauseSpaceOrig
+    )
+    turn.finalOriginalText = appended.text
+    const insertedBoundarySpace = appended.insertedSpace || turn.awaitingClauseSpaceOrig
+    turn.awaitingClauseSpaceOrig = false
+
+    if (!appended.suppressed) {
+      const conf = typeof raw.confidence === 'number' ? raw.confidence : 0.94
+      const roundedConf = Math.round(conf * 100) / 100
+      turn.confidenceSum += roundedConf
+      turn.confidenceCount += 1
+
+      const startsNewWord =
+        insertedBoundarySpace || /^\s/.test(raw.text) || turn.finalOriginalTokens.length === 0
+      const piece = raw.text.trim()
+      if (piece) {
+        if (startsNewWord) {
+          turn.finalOriginalTokens.push({
+            id: `${turn.id}-tok-${turn.finalOriginalTokens.length}`,
+            text: piece,
+            confidence: roundedConf,
+            isLowConfidence: roundedConf < this.config.confidenceThreshold,
+            startTimeMs: raw.start_ms ?? 0,
+            endTimeMs: raw.end_ms ?? 0,
+            isPunctuated: true,
+            speakerId: turn.speakerId
+          })
+        } else {
+          const prev = turn.finalOriginalTokens[turn.finalOriginalTokens.length - 1]
+          prev.text += piece
+          prev.confidence = Math.min(prev.confidence, roundedConf)
+          prev.isLowConfidence = prev.confidence < this.config.confidenceThreshold
+          if (raw.end_ms) {
+            prev.endTimeMs = raw.end_ms
+          }
+        }
+      }
     }
   }
 

@@ -18,6 +18,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { join, resolve, sep } from 'path'
+import { autoUpdater } from 'electron-updater'
 import {
   IPC_CHANNELS,
   ScreenSourceInfo,
@@ -1088,69 +1089,55 @@ if (!gotSingleInstanceLock) {
     }
   })
 
-function compareSemver(a: string, b: string): number {
-  const parse = (v: string): [number, number, number] => {
-    const clean = v.replace(/^v/i, '').split('-')[0]
-    const parts = clean.split('.').map((n) => Number.parseInt(n, 10) || 0)
-    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0]
-  }
-  const [aMaj, aMin, aPat] = parse(a)
-  const [bMaj, bMin, bPat] = parse(b)
-  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1
-  if (aMin !== bMin) return aMin > bMin ? 1 : -1
-  if (aPat !== bPat) return aPat > bPat ? 1 : -1
-  return 0
-}
+let autoUpdaterInitialized = false
 
 function schedulePackagedUpdateCheck(): void {
-  if (!app.isPackaged) return
-  const timer = setTimeout(() => {
-    void (async () => {
-      try {
-        const res = await net.fetch(
-          'https://api.github.com/repos/DanDavD/DualAI/releases/latest',
-          {
-            headers: {
-              Accept: 'application/vnd.github+json',
-              'User-Agent': `DualAI/${app.getVersion()}`
-            },
-            signal: AbortSignal.timeout(5000)
-          }
-        )
-        if (!res.ok) return
-        const data = (await res.json()) as {
-          tag_name?: string
-          html_url?: string
-          draft?: boolean
-          prerelease?: boolean
-        }
-        if (data.draft || data.prerelease || !data.tag_name) return
-        const currentVersion = app.getVersion()
-        if (compareSemver(data.tag_name, currentVersion) <= 0) return
-        const downloadUrl =
-          typeof data.html_url === 'string' &&
-          data.html_url.startsWith('https://github.com/DanDavD/DualAI/releases/')
-            ? data.html_url
-            : 'https://github.com/DanDavD/DualAI/releases/latest'
-        if (!mainWindow || mainWindow.isDestroyed()) return
-        const choice = await dialog.showMessageBox(mainWindow, {
-          type: 'info',
-          buttons: ['Download Update', 'Later'],
-          defaultId: 0,
-          cancelId: 1,
-          title: 'DualAI Update Available',
-          message: `DualAI ${data.tag_name} is available`,
-          detail: `You are running version v${currentVersion}. Download the latest release for improved reliability and performance.`
-        })
+  if (!app.isPackaged || autoUpdaterInitialized) return
+  autoUpdaterInitialized = true
+
+  autoUpdater.autoDownload = true
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.allowPrerelease = false
+  autoUpdater.allowDowngrade = false
+
+  autoUpdater.on('update-downloaded', (info) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    void dialog
+      .showMessageBox(mainWindow, {
+        type: 'info',
+        buttons: ['Restart & Update', 'On Next Quit'],
+        defaultId: 0,
+        cancelId: 1,
+        title: 'DualAI Update Ready',
+        message: `DualAI v${info.version} has been downloaded`,
+        detail:
+          'Only the updated differential blocks were downloaded in the background. Restart now to apply the update, or it will install automatically when you quit DualAI.'
+      })
+      .then((choice) => {
         if (choice.response === 0) {
-          void shell.openExternal(downloadUrl)
+          autoUpdater.quitAndInstall(false, true)
         }
-      } catch {
-        // Offline or GitHub API unreachable; fail silently without disturbing active work
-      }
-    })()
-  }, 15_000)
-  timer.unref?.()
+      })
+      .catch(() => {
+        // Ignore dialog errors; autoInstallOnAppQuit will apply it on exit
+      })
+  })
+
+  autoUpdater.on('error', () => {
+    // Offline, GitHub API unreachable, or unsigned macOS; fail silently without disturbing active interpretation
+  })
+
+  const runCheck = (): void => {
+    void autoUpdater.checkForUpdates().catch(() => {
+      // Fail silently
+    })
+  }
+
+  const initialTimer = setTimeout(runCheck, 15_000)
+  initialTimer.unref?.()
+
+  const periodicTimer = setInterval(runCheck, 4 * 60 * 60 * 1000)
+  periodicTimer.unref?.()
 }
 
   app.whenReady().then(() => {

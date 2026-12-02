@@ -678,6 +678,11 @@ export class GatewaySttClient {
         return
       }
 
+      if (data.type === 'soniox_stream_reset') {
+        this.sonioxAssembler.resetStreamClock()
+        return
+      }
+
       // Isolated Soniox Real-Time Token Stream (STT-Only + Gemini Live OR Unified Translation)
       // Bypasses Deepgram's splitDeepgramWordsBySpeaker & ParagraphTurnAccumulator completely.
       if (data.type === 'soniox_tokens' && Array.isArray(data.tokens)) {

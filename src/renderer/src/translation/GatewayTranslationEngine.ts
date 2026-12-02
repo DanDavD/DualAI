@@ -28,8 +28,8 @@ export interface TranslateStreamOptions {
   compactPrompt?: boolean
 }
 
-const FETCH_TIMEOUT_MS = 12_000
-const SSE_INACTIVITY_TIMEOUT_MS = 10_000
+const FETCH_TIMEOUT_MS = 15_000
+const SSE_INACTIVITY_TIMEOUT_MS = 14_000
 
 function isAbortError(err: unknown): boolean {
   if (!(err instanceof Error)) return false
@@ -174,11 +174,18 @@ export class GatewayTranslationEngine {
         }
       }
 
-      // Transient 502/503/504 edge or auth hiccup: retry once after 250ms silently
+      // Transient 429/502/503/504 edge or auth hiccup: clear prior timer and retry once after 250ms silently
       if (
-        (response.status === 502 || response.status === 503 || response.status === 504) &&
+        (response.status === 429 ||
+          response.status === 502 ||
+          response.status === 503 ||
+          response.status === 504) &&
         !controller.signal.aborted
       ) {
+        if (timeoutId) {
+          clearTimeout(timeoutId)
+          timeoutId = null
+        }
         await new Promise((resolve) => setTimeout(resolve, 250))
         if (!controller.signal.aborted) {
           armTimeout(FETCH_TIMEOUT_MS)

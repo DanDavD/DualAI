@@ -113,6 +113,26 @@ const STORAGE_KEY_OUTPUT_DEVICE = 'dualai_output_device_id'
 const STORAGE_KEY_ACCOUNT_CACHE = 'dualai_account_display_cache'
 const STORAGE_KEY_TOUR_COMPLETED = 'dualai_onboarding_tour_completed_v1'
 
+export function upsertUtteranceChronological(
+  prev: TranscriptUtterance[],
+  item: TranscriptUtterance
+): TranscriptUtterance[] {
+  const filtered = prev.filter((u) => u.id !== item.id)
+  const next = [...filtered, item]
+  next.sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0))
+  return next.length > 1000 ? next.slice(-1000) : next
+}
+
+export function upsertTranslationChronological(
+  prev: TranslationResult[],
+  item: TranslationResult
+): TranslationResult[] {
+  const filtered = prev.filter((t) => t.utteranceId !== item.utteranceId)
+  const next = [...filtered, item]
+  next.sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0))
+  return next.length > 1000 ? next.slice(-1000) : next
+}
+
 interface AccountDisplayCache {
   userId: string
   quota: AccountQuota
@@ -1017,8 +1037,16 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
           // Option A atomic reveal: display the complete translated paragraph immediately (~0.9s)
           // without waiting for the 2.2s paragraph-grouping timer.
+          const activeInterim =
+            result.channelId === 'channel_a'
+              ? interimTranscriptARef.current
+              : interimTranscriptBRef.current
           const existing = draftResultRef.current[result.channelId]
-          if (!existing || existing.utteranceId === result.utteranceId) {
+          // Guard against stale async onDraftComplete resurrecting an already-committed draft
+          if (
+            activeInterim?.id === result.utteranceId &&
+            (!existing || existing.utteranceId === result.utteranceId)
+          ) {
             draftResultRef.current[result.channelId] = finalizedDraft
             if (result.channelId === 'channel_a') {
               setDraftTranslationA(finalizedDraft)
@@ -1518,7 +1546,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setDraftTranslationB(null)
           }
 
-          setUtterances((prev) => [...prev.slice(-999), committed])
+          setUtterances((prev) => upsertUtteranceChronological(prev, committed))
 
           const pair = resolveTranslationPairForUtterance({
             utteranceLang: committed.language,
@@ -1798,10 +1826,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         })
 
         if (snap.hasAnyTranslation) {
-          setTranslations((prev) => {
-            const filtered = prev.filter((t) => t.utteranceId !== snap.turnId)
-            return [...filtered.slice(-999), snap.result]
-          })
+          setTranslations((prev) => upsertTranslationChronological(prev, snap.result))
           // Never poison dialogue history if a middle clause errored and was omitted
           if (committedUtterance && !snap.hasFailedSlot) {
             translationManagerRef.current?.appendDialogueTurn({
@@ -1813,7 +1838,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               sourceText: committedUtterance.text,
               translatedText: snap.result.translatedText,
               domainId: snap.result.domainId,
-              timestampMs: Date.now()
+              timestampMs: committedUtterance.timestampMs || snap.result.timestampMs || Date.now()
             })
           }
           emitHudTurn({
@@ -1940,13 +1965,18 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setInterimTranscriptB(null)
             setDraftTranslationB(null)
           }
-          setUtterances((prev) => [...prev.slice(-999), utterance])
+          setUtterances((prev) => upsertUtteranceChronological(prev, utterance))
 
           if (isSonioxUnified) {
-            setTranslations((prev) => {
-              const filtered = prev.filter((t) => t.utteranceId !== utterance.id)
-              return [...filtered.slice(-999), translation]
-            })
+            if (translation.translatedText.trim().length > 0) {
+              setTranslations((prev) => upsertTranslationChronological(prev, translation))
+            } else {
+              // Hold empty streaming shell in streamingTranslations until trailing translation tokens arrive
+              setStreamingTranslations((prev) => ({
+                ...prev,
+                [utterance.id]: translation
+              }))
+            }
             setTranslationProvider('soniox-unified')
             emitHudTurn({
               id: utterance.id,
@@ -1972,15 +2002,27 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })
         },
         onUnifiedCommitUpdate: ({ utterance, translation }) => {
-          if (translation.provider !== 'soniox-unified') return
+          setUtterances((prev) => upsertUtteranceChronological(prev, utterance))
+          if (translation.provider !== 'soniox-unified') {
+            sonioxLiveTranslatorRef.current?.ingestCommit({
+              utterance,
+              sourceLang: utterance.language,
+              targetLang: translation.targetLang,
+              operatingMode: operatingModeRef.current,
+              domainId: domainIdRef.current
+            })
+            return
+          }
           // Seamlessly append trailing finalized translation tokens arriving ms after <end> or speaker switch
-          setTranslations((prev) => {
-            const idx = prev.findIndex((t) => t.utteranceId === utterance.id)
-            if (idx === -1) return [...prev.slice(-999), translation]
-            const next = [...prev]
-            next[idx] = translation
-            return next
-          })
+          if (translation.translatedText.trim().length > 0) {
+            setStreamingTranslations((prev) => {
+              if (!(utterance.id in prev)) return prev
+              const next = { ...prev }
+              delete next[utterance.id]
+              return next
+            })
+            setTranslations((prev) => upsertTranslationChronological(prev, translation))
+          }
           emitHudTurn({
             id: utterance.id,
             speakerId: utterance.speakerId || utterance.channelId,

@@ -183,7 +183,7 @@ export class TranslationManager {
           sourceText: utterance.text,
           translatedText: result.translatedText,
           domainId,
-          timestampMs: Date.now()
+          timestampMs: utterance.timestampMs || Date.now()
         })
         this.callbacks.onTranslationComplete(result)
       },
@@ -302,7 +302,13 @@ export class TranslationManager {
       // Prevent untranslated same-language echoes from poisoning future few-shot context
       return
     }
-    this.dialogueHistory.push(turn)
+    const existingIdx = this.dialogueHistory.findIndex((t) => t.id === turn.id)
+    if (existingIdx !== -1) {
+      this.dialogueHistory[existingIdx] = turn
+    } else {
+      this.dialogueHistory.push(turn)
+    }
+    this.dialogueHistory.sort((a, b) => a.timestampMs - b.timestampMs)
     if (this.dialogueHistory.length > this.maxHistoryTurns) {
       this.dialogueHistory.shift()
     }

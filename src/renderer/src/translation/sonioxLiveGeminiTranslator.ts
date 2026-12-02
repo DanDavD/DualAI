@@ -1009,7 +1009,7 @@ export class SonioxLiveGeminiTranslator {
       }
       if (
         entry.inFlightClauseIds.size > 0 ||
-        (entry.pauseRevealSlot && entry.pauseRevealSlot.status !== 'complete')
+        (entry.pauseRevealSlot && entry.pauseRevealSlot.status === 'streaming')
       ) {
         return
       }
@@ -1033,10 +1033,16 @@ export class SonioxLiveGeminiTranslator {
     }
 
     const isFullySettled = entry.isCommitted && entry.inFlightClauseIds.size === 0
+    const assembledSlots = this.assembleTranslatedText(entry)
+    // Preserve lastRevealedText while in-flight in atomic_on_commit, but if lastRevealedText is empty
+    // on commit, reveal already-translated clauses immediately instead of flashing "Translating...".
     const assembled =
       this.revealMode === 'atomic_on_commit' && !isFullySettled
-        ? entry.lastRevealedText
-        : this.assembleTranslatedText(entry)
+        ? entry.lastRevealedText || (entry.isCommitted ? assembledSlots : '')
+        : assembledSlots || entry.lastRevealedText
+    if (assembled && isFullySettled) {
+      entry.lastRevealedText = assembled
+    }
     const hasAnyTranslation = assembled.length > 0
     const hasFailedSlot = this.hasFailedSlot(entry)
     const erroredAll =

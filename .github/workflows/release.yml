@@ -19,10 +19,17 @@ jobs:
         include:
           - os: macos-latest
             build_cmd: pnpm exec electron-builder --mac --publish never
-            artifact_glob: dist/DualAI-*.dmg
+            artifact_glob: |
+              dist/DualAI-*.dmg
+              dist/DualAI-*.zip
+              dist/*.blockmap
+              dist/latest-mac.yml
           - os: windows-latest
             build_cmd: pnpm exec electron-builder --win --publish never
-            artifact_glob: dist/DualAI-*-setup.exe
+            artifact_glob: |
+              dist/DualAI-*-setup.exe
+              dist/DualAI-*-setup.exe.blockmap
+              dist/latest.yml
 
     steps:
       - name: Checkout repository

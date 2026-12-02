@@ -338,7 +338,7 @@ const COMPACT_DOMAIN_INSTRUCTIONS: Record<string, string> = {
     'Simultaneous interpreter. Accurate, natural translation preserving numbers, names, and spellings verbatim. Plain text only, no quotes or markdown.'
 }
 
-const OPENROUTER_TIMEOUT_MS = 10_000
+const OPENROUTER_TIMEOUT_MS = 5_500
 
 const MAX_SOURCE_TEXT_LENGTH = 4000
 const MAX_GLOSSARY_ENTRIES = 50

@@ -218,7 +218,11 @@ export const DualPaneWorkspace: React.FC = () => {
       translationMap.set(t.utteranceId, t)
     })
 
-    const items = utterances.map((u) => {
+    const orderedUtterances = [...utterances].sort(
+      (a, b) => (a.timestampMs || 0) - (b.timestampMs || 0)
+    )
+
+    const items = orderedUtterances.map((u) => {
       const effectiveUtterance = speakerOverrides[u.id]
         ? { ...u, speakerLabel: speakerOverrides[u.id] }
         : u
@@ -698,8 +702,9 @@ export const DualPaneWorkspace: React.FC = () => {
               {(interimTranscriptA || draftTranslationA) &&
                 (() => {
                   const matchedDraftA =
+                    interimTranscriptA &&
                     draftTranslationA &&
-                    (!interimTranscriptA || draftTranslationA.utteranceId === interimTranscriptA.id)
+                    draftTranslationA.utteranceId === interimTranscriptA.id
                       ? draftTranslationA
                       : null
                   const hasReadyTranslationA = Boolean(
@@ -720,7 +725,10 @@ export const DualPaneWorkspace: React.FC = () => {
 
                   if (isStackedView) {
                     return (
-                      <div className={`px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}>
+                      <div
+                        key={interimTranscriptA?.id || matchedDraftA?.utteranceId || 'draft-a'}
+                        className={`px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}
+                      >
                         {interimTranscriptA && (
                           <UtteranceCard
                             utterance={interimTranscriptA}
@@ -762,7 +770,10 @@ export const DualPaneWorkspace: React.FC = () => {
                   }
 
                   return (
-                    <div className="border-b border-white/[0.04]">
+                    <div
+                      key={interimTranscriptA?.id || matchedDraftA?.utteranceId || 'draft-a'}
+                      className="border-b border-white/[0.04]"
+                    >
                       <div className="flex">
                         <div
                           style={{ width: `${splitRatio}%` }}
@@ -823,8 +834,9 @@ export const DualPaneWorkspace: React.FC = () => {
               {(interimTranscriptB || draftTranslationB) &&
                 (() => {
                   const matchedDraftB =
+                    interimTranscriptB &&
                     draftTranslationB &&
-                    (!interimTranscriptB || draftTranslationB.utteranceId === interimTranscriptB.id)
+                    draftTranslationB.utteranceId === interimTranscriptB.id
                       ? draftTranslationB
                       : null
                   const {
@@ -863,7 +875,10 @@ export const DualPaneWorkspace: React.FC = () => {
 
                   if (isStackedView) {
                     return (
-                      <div className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}>
+                      <div
+                        key={interimTranscriptB?.id || matchedDraftB?.utteranceId || 'draft-b'}
+                        className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}
+                      >
                         <div
                           className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
                           style={{ color: draftTranslationColorB }}
@@ -911,7 +926,10 @@ export const DualPaneWorkspace: React.FC = () => {
                   }
 
                   return (
-                    <div className="border-b border-white/[0.04]">
+                    <div
+                      key={interimTranscriptB?.id || matchedDraftB?.utteranceId || 'draft-b'}
+                      className="border-b border-white/[0.04]"
+                    >
                       <div className="flex items-start">
                         <div
                           style={{ width: `${splitRatio}%` }}
