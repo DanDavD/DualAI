@@ -1058,7 +1058,17 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               timestampMs: pendingCommit.committed.timestampMs,
               isInterim: false
             })
+            // Only surface actionable user errors (quota exhausted, unverified email, auth/session issues);
+          // transient per-utterance Gateway/network hiccups are logged without flashing a red banner.
+          const isUserActionableError =
+            /quota|exhausted|verify your email|email address|session|unauthorized|sign in|401|402|403/i.test(
+              err.message
+            ) && !/Gateway translation failed \(5\d\d\)/i.test(err.message)
+          if (isUserActionableError) {
             setPipelineErrorMessage(err.message)
+          } else {
+            console.warn('[DUALAI] Transient translation error (suppressed from user banner):', err.message)
+          }
           }
           for (const ch of ['channel_a', 'channel_b'] as ChannelId[]) {
             if (draftResultRef.current[ch]?.utteranceId === utteranceId) {
@@ -1095,7 +1105,17 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               })
             }
           }
-          setPipelineErrorMessage(err.message)
+          // Only surface actionable user errors (quota exhausted, unverified email, auth/session issues);
+          // transient per-utterance Gateway/network hiccups are logged without flashing a red banner.
+          const isUserActionableError =
+            /quota|exhausted|verify your email|email address|session|unauthorized|sign in|401|402|403/i.test(
+              err.message
+            ) && !/Gateway translation failed \(5\d\d\)/i.test(err.message)
+          if (isUserActionableError) {
+            setPipelineErrorMessage(err.message)
+          } else {
+            console.warn('[DUALAI] Transient translation error (suppressed from user banner):', err.message)
+          }
         },
         onQuotaExhausted: (message) => {
           stopAudioEngineRef.current()
@@ -1367,7 +1387,17 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             applyDeltaOutcome(outcome)
           }
           if (outcome?.isCommitted && !outcome.hasAnyTranslation) {
+            // Only surface actionable user errors (quota exhausted, unverified email, auth/session issues);
+          // transient per-utterance Gateway/network hiccups are logged without flashing a red banner.
+          const isUserActionableError =
+            /quota|exhausted|verify your email|email address|session|unauthorized|sign in|401|402|403/i.test(
+              err.message
+            ) && !/Gateway translation failed \(5\d\d\)/i.test(err.message)
+          if (isUserActionableError) {
             setPipelineErrorMessage(err.message)
+          } else {
+            console.warn('[DUALAI] Transient translation error (suppressed from user banner):', err.message)
+          }
           }
         }
       })

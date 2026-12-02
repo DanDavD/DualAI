@@ -604,6 +604,7 @@ export async function createGatewayServer(
       user = await authVerifier.verifyToken(token)
     } catch (authErr) {
       if (authErr instanceof AuthServiceUnavailableError) {
+        console.warn(`[DUALAI-GATEWAY] Auth 503 on ${pathname}: ${authErr.message}`)
         sendJson(res, 503, {
           code: 'AUTH_SERVICE_UNAVAILABLE',
           message: 'Authentication service is temporarily unavailable. Please retry shortly.'

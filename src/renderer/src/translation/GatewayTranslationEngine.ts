@@ -174,6 +174,18 @@ export class GatewayTranslationEngine {
         }
       }
 
+      // Transient 502/503/504 edge or auth hiccup: retry once after 250ms silently
+      if (
+        (response.status === 502 || response.status === 503 || response.status === 504) &&
+        !controller.signal.aborted
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        if (!controller.signal.aborted) {
+          armTimeout(FETCH_TIMEOUT_MS)
+          response = await executeTranslateFetch(this.accessToken)
+        }
+      }
+
       if (timedOut) {
         throw new Error('Translation request timed out.')
       }
