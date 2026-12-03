@@ -471,6 +471,23 @@ export class SonioxLiveGeminiTranslator {
     this.pruneSettledTurns()
   }
 
+  public discardUncommittedDrafts(): void {
+    for (const [turnId, entry] of this.turns.entries()) {
+      if (entry.isCommitted) continue
+      this.clearBreathTimer(entry)
+      this.clearPauseRevealTimer(entry)
+      for (const slot of entry.slots) {
+        this.abortSlot(slot)
+      }
+      if (entry.pauseRevealSlot) {
+        this.abortSlot(entry.pauseRevealSlot)
+        entry.pauseRevealSlot = null
+      }
+      this.turns.delete(turnId)
+    }
+    this.activeDraftTurnByChannel.clear()
+  }
+
   public reset(): void {
     for (const entry of this.turns.values()) {
       this.clearBreathTimer(entry)

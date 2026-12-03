@@ -162,15 +162,15 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
       process.env.SONIOX_WS_URL?.trim() || 'wss://stt-rt.soniox.com/transcribe-websocket',
     sonioxIdleHibernateMs: Math.max(
       2000,
-      Number(process.env.SONIOX_IDLE_HIBERNATE_MS || 8000) || 8000
+      Number(process.env.SONIOX_IDLE_HIBERNATE_MS || 3500) || 3500
     ),
     sonioxMuteHibernateMs: Math.max(
       300,
-      Number(process.env.SONIOX_MUTE_HIBERNATE_MS || 1500) || 1500
+      Number(process.env.SONIOX_MUTE_HIBERNATE_MS || 1000) || 1000
     ),
     sonioxFinalizeDrainMs: Math.max(
       200,
-      Number(process.env.SONIOX_FINALIZE_DRAIN_MS || 900) || 900
+      Number(process.env.SONIOX_FINALIZE_DRAIN_MS || 4000) || 4000
     ),
     deepgramApiKey: normalizeSecret(process.env.DEEPGRAM_API_KEY),
     deepgramModel: process.env.DEEPGRAM_MODEL?.trim() || 'nova-3',

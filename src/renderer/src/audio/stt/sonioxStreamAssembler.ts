@@ -65,6 +65,7 @@ interface InternalTurnState {
   speakerId: string
   sourceLanguage: string
   targetLanguage: string
+  streamEpoch: number
   startedAtMs: number
   committedAtMs: number | null
   firstTokenStartMs: number | null
@@ -80,10 +81,19 @@ interface InternalTurnState {
   confidenceCount: number
 }
 
+interface OrphanTranslationSegment {
+  text: string
+  speakerId?: string
+  sourceLanguage?: string
+  createdAtMs: number
+}
+
 const DEFAULT_SAME_LANGUAGE_SETTLE_MS = 4500
 const DEFAULT_MAX_MONOLOGUE_WORDS = 75
-const RECENT_COMMIT_WINDOW_MS = 10000
-const MAX_RECENT_COMMITTED_TURNS = 12
+const RECENT_COMMIT_WINDOW_MS = 25000
+const MAX_RECENT_COMMITTED_TURNS = 16
+const MAX_ORPHAN_TRANSLATIONS = 12
+const ORPHAN_TRANSLATION_TTL_MS = 20000
 const HAS_WORD_CHAR_REGEX = /[A-Za-zÀ-ÖØ-öø-ÿ\p{L}\p{N}]/u
 const SENTENCE_END_REGEX = /[.!?。？！]["”'»)]*$/
 
@@ -109,12 +119,13 @@ function normalizeSpeaker(speaker?: string | number): string | undefined {
 /**
  * Appends finalized text cleanly while preventing boundary spacing glitches after <end>
  * or sentence punctuation, avoiding spaces before digits/closing quotes, and suppressing
- * exact repeated clause re-emissions (>= 12 chars).
+ * true multi-word clause replays without ever dropping repeated single words or timestamped new speech.
  */
 function appendFinalSegmentSafely(
   existing: string,
   incoming: string,
-  insertSpaceIfBoundary: boolean
+  insertSpaceIfBoundary: boolean,
+  hasMonotonicNewTimestamp: boolean = false
 ): { text: string; suppressed: boolean; insertedSpace: boolean } {
   if (!incoming) return { text: existing, suppressed: false, insertedSpace: false }
   if (!existing) return { text: incoming, suppressed: false, insertedSpace: false }
@@ -122,12 +133,16 @@ function appendFinalSegmentSafely(
   const cleanIncoming = incoming.trim()
   const cleanExisting = existing.trim()
 
-  // Suppress exact duplicate clause re-emission if Soniox replays an already-finalized phrase
-  if (cleanIncoming.length >= 12) {
-    const normExisting = cleanExisting.toLowerCase()
-    const normIncoming = cleanIncoming.toLowerCase()
-    if (normExisting.endsWith(normIncoming)) {
-      return { text: existing, suppressed: true, insertedSpace: false }
+  // Suppress exact duplicate multi-word clause re-emission ONLY when timestamps do not prove new speech
+  // and incoming is at least 3 words (>= 16 chars) on an exact word boundary.
+  if (!hasMonotonicNewTimestamp && cleanIncoming.length >= 16) {
+    const wordCount = cleanIncoming.split(/\s+/).filter(Boolean).length
+    if (wordCount >= 3) {
+      const normExisting = cleanExisting.toLowerCase()
+      const normIncoming = cleanIncoming.toLowerCase()
+      if (normExisting === normIncoming || normExisting.endsWith(` ${normIncoming}`)) {
+        return { text: existing, suppressed: true, insertedSpace: false }
+      }
     }
   }
 
@@ -150,8 +165,10 @@ export class SonioxStreamAssembler {
   private activeTurn: InternalTurnState | null = null
   private recentCommitted: InternalTurnState[] = []
   private displacedProvisionalTurns: InternalTurnState[] = []
+  private pendingOrphanTranslations: OrphanTranslationSegment[] = []
   private settleTimer: ReturnType<typeof setTimeout> | null = null
   private turnSeq: number = 0
+  private streamEpoch: number = 0
 
   constructor(config: SonioxAssemblerConfig, callbacks: SonioxAssemblerCallbacks) {
     this.config = {
@@ -174,11 +191,13 @@ export class SonioxStreamAssembler {
   }
 
   /**
-   * Resets audio-timeline offsets (lastTokenEndMs) whenever the Gateway opens a fresh
-   * upstream Soniox WebSocket whose start_ms/end_ms restart at 0.
+   * Resets audio-timeline offsets (lastTokenEndMs) and advances streamEpoch whenever the Gateway
+   * opens a fresh upstream Soniox WebSocket whose start_ms/end_ms restart at 0.
    */
   public resetStreamClock(): void {
+    this.streamEpoch += 1
     if (this.activeTurn) {
+      this.activeTurn.streamEpoch = this.streamEpoch
       this.activeTurn.firstTokenStartMs = null
       this.activeTurn.lastTokenEndMs = 0
     }
@@ -187,8 +206,60 @@ export class SonioxStreamAssembler {
       turn.lastTokenEndMs = 0
     }
     for (const turn of this.displacedProvisionalTurns) {
+      turn.streamEpoch = this.streamEpoch
       turn.firstTokenStartMs = null
       turn.lastTokenEndMs = 0
+    }
+  }
+
+  /**
+   * Called on upstream Soniox stream reset (e.g. transient 408 recycle or clean close):
+   * promotes any stranded unfinalized interim speech into finalized text so zero visible words
+   * are lost when the upstream socket resets before emitting <fin>, then resets stream clock.
+   */
+  public promoteActiveInterimOnStreamReset(): void {
+    if (this.activeTurn && cleanJoinedText(this.activeTurn.interimOriginalText).length > 0) {
+      this.promoteInterimIntoFinal(this.activeTurn)
+      const draftSnap = this.buildSnapshot(this.activeTurn, false)
+      if (draftSnap) {
+        this.emitDraftSafe(draftSnap)
+      }
+      if (!this.settleTimer) {
+        this.scheduleSameLanguageSettleCommit()
+      }
+    }
+    this.resetStreamClock()
+  }
+
+  private emitDraftSafe(snap: UnifiedTurnSnapshot): void {
+    try {
+      this.callbacks.onUnifiedDraft(snap)
+    } catch (err) {
+      console.error('[DUALAI-ASSEMBLER] Error in onUnifiedDraft callback:', err)
+    }
+  }
+
+  private emitCommitSafe(snap: UnifiedTurnSnapshot): void {
+    try {
+      this.callbacks.onUnifiedCommit(snap)
+    } catch (err) {
+      console.error('[DUALAI-ASSEMBLER] Error in onUnifiedCommit callback:', err)
+    }
+  }
+
+  private emitCommitUpdateSafe(snap: UnifiedTurnSnapshot): void {
+    try {
+      this.callbacks.onUnifiedCommitUpdate(snap)
+    } catch (err) {
+      console.error('[DUALAI-ASSEMBLER] Error in onUnifiedCommitUpdate callback:', err)
+    }
+  }
+
+  private emitDiscardSafe(turnId: string): void {
+    try {
+      this.callbacks.onUnifiedDraftDiscard?.(this.config.channelId, turnId)
+    } catch (err) {
+      console.error('[DUALAI-ASSEMBLER] Error in onUnifiedDraftDiscard callback:', err)
     }
   }
 
@@ -280,6 +351,13 @@ export class SonioxStreamAssembler {
             }
             updatedCommittedTurns.add(targetTurn)
           }
+        } else if (isFinal) {
+          this.enqueueOrphanTranslation({
+            text: raw.text,
+            speakerId: tokenSpeaker,
+            sourceLanguage: tokenSourceLang,
+            createdAtMs: Date.now()
+          })
         }
         continue
       }
@@ -302,6 +380,7 @@ export class SonioxStreamAssembler {
           .reverse()
           .find(
             (t) =>
+              t.streamEpoch === this.streamEpoch &&
               (!tokenSpeaker || t.speakerId === tokenSpeaker) &&
               (!tokenLang || t.sourceLanguage === tokenLang) &&
               t.firstTokenStartMs !== null &&
@@ -329,7 +408,7 @@ export class SonioxStreamAssembler {
             if (this.recentCommitted.length > MAX_RECENT_COMMITTED_TURNS) {
               this.recentCommitted.shift()
             }
-            this.callbacks.onUnifiedCommit(snap)
+            this.emitCommitSafe(snap)
           }
           continue
         }
@@ -381,7 +460,10 @@ export class SonioxStreamAssembler {
         this.clearSettleTimer()
         this.displacedProvisionalTurns.push(this.activeTurn)
         if (this.displacedProvisionalTurns.length > 6) {
-          this.displacedProvisionalTurns.shift()
+          const evicted = this.displacedProvisionalTurns.shift()
+          if (evicted) {
+            this.emitDiscardSafe(evicted.id)
+          }
         }
         this.activeTurn = null
         frameInterimOriginal = ''
@@ -422,6 +504,7 @@ export class SonioxStreamAssembler {
 
       if (isFinal) {
         sawOriginalActivity = true
+        this.drainMatchingOrphanTranslations(this.activeTurn)
         // New finalized speech resets any pending silence settle timer so the paragraph coalesces smoothly
         this.clearSettleTimer()
 
@@ -476,7 +559,7 @@ export class SonioxStreamAssembler {
     for (const committedTurn of updatedCommittedTurns) {
       const snap = this.buildSnapshot(committedTurn, true)
       if (snap) {
-        this.callbacks.onUnifiedCommitUpdate(snap)
+        this.emitCommitUpdateSafe(snap)
       }
     }
 
@@ -499,20 +582,27 @@ export class SonioxStreamAssembler {
 
       const draftSnap = this.buildSnapshot(this.activeTurn, false)
       if (draftSnap) {
-        this.callbacks.onUnifiedDraft(draftSnap)
+        this.emitDraftSafe(draftSnap)
       }
     }
   }
 
-  public flushActiveTurn(): void {
-    this.commitActiveTurn()
+  public flushActiveTurn(options?: { promoteInterim?: boolean }): void {
+    this.commitActiveTurn({ promoteInterim: options?.promoteInterim })
   }
 
   public reset(): void {
     this.clearSettleTimer()
+    if (this.activeTurn && this.activeTurn.committedAtMs === null) {
+      this.emitDiscardSafe(this.activeTurn.id)
+    }
+    for (const displaced of this.displacedProvisionalTurns) {
+      this.emitDiscardSafe(displaced.id)
+    }
     this.activeTurn = null
     this.recentCommitted = []
     this.displacedProvisionalTurns = []
+    this.pendingOrphanTranslations = []
   }
 
   /**
@@ -642,6 +732,7 @@ export class SonioxStreamAssembler {
       speakerId,
       sourceLanguage,
       targetLanguage: this.resolveTargetLanguage(sourceLanguage),
+      streamEpoch: this.streamEpoch,
       startedAtMs: Date.now(),
       committedAtMs: null,
       firstTokenStartMs: null,
@@ -658,7 +749,88 @@ export class SonioxStreamAssembler {
     }
   }
 
+  private enqueueOrphanTranslation(segment: OrphanTranslationSegment): void {
+    const now = Date.now()
+    this.pendingOrphanTranslations = this.pendingOrphanTranslations.filter(
+      (item) => now - item.createdAtMs <= ORPHAN_TRANSLATION_TTL_MS
+    )
+    if (this.pendingOrphanTranslations.length >= MAX_ORPHAN_TRANSLATIONS) {
+      this.pendingOrphanTranslations.shift()
+    }
+    this.pendingOrphanTranslations.push(segment)
+  }
+
+  private drainMatchingOrphanTranslations(turn: InternalTurnState): void {
+    if (this.pendingOrphanTranslations.length === 0) return
+    const now = Date.now()
+    const remaining: OrphanTranslationSegment[] = []
+    for (const item of this.pendingOrphanTranslations) {
+      if (now - item.createdAtMs > ORPHAN_TRANSLATION_TTL_MS) {
+        continue
+      }
+      const speakerMatches = !item.speakerId || item.speakerId === turn.speakerId
+      const langMatches = !item.sourceLanguage || item.sourceLanguage === turn.sourceLanguage
+      if (speakerMatches && langMatches) {
+        const appended = appendFinalSegmentSafely(
+          turn.finalTranslatedText,
+          item.text,
+          turn.awaitingClauseSpaceTrans
+        )
+        turn.finalTranslatedText = appended.text
+        turn.awaitingClauseSpaceTrans = false
+      } else {
+        remaining.push(item)
+      }
+    }
+    this.pendingOrphanTranslations = remaining
+  }
+
+  private promoteInterimIntoFinal(turn: InternalTurnState): void {
+    const rawInterim = turn.interimOriginalText
+    turn.interimOriginalText = ''
+    const cleanInterim = cleanJoinedText(rawInterim)
+    if (cleanInterim) {
+      // Rely on appendFinalSegmentSafely (hasMonotonicNewTimestamp = false) so exact >= 3-word
+      // word-bounded replays are suppressed while single words and subword suffixes are 100% kept.
+      const appended = appendFinalSegmentSafely(
+        turn.finalOriginalText,
+        rawInterim,
+        turn.awaitingClauseSpaceOrig,
+        false
+      )
+      turn.finalOriginalText = appended.text
+      turn.awaitingClauseSpaceOrig = false
+      if (!appended.suppressed) {
+        const conf = 0.85
+        turn.confidenceSum += conf
+        turn.confidenceCount += 1
+        for (const piece of cleanInterim.split(/\s+/).filter(Boolean)) {
+          turn.finalOriginalTokens.push({
+            id: `${turn.id}-tok-${turn.finalOriginalTokens.length}`,
+            text: piece,
+            confidence: conf,
+            isLowConfidence: conf < this.config.confidenceThreshold,
+            startTimeMs: turn.lastTokenEndMs,
+            endTimeMs: turn.lastTokenEndMs,
+            isPunctuated: true,
+            speakerId: turn.speakerId
+          })
+        }
+      }
+    }
+
+    const cleanInterimTrans = cleanJoinedText(turn.interimTranslatedText)
+    if (cleanInterimTrans && !cleanJoinedText(turn.finalTranslatedText)) {
+      turn.finalTranslatedText = turn.interimTranslatedText
+      turn.interimTranslatedText = ''
+    }
+  }
+
   private appendFinalTokenToTurn(turn: InternalTurnState, raw: SonioxRawToken): void {
+    const prevLastTokenEndMs = turn.lastTokenEndMs
+    const hasMonotonicNewTimestamp =
+      typeof raw.start_ms === 'number' && prevLastTokenEndMs > 0 && raw.start_ms >= prevLastTokenEndMs
+
     if (turn.firstTokenStartMs === null && typeof raw.start_ms === 'number') {
       turn.firstTokenStartMs = raw.start_ms
     }
@@ -669,7 +841,8 @@ export class SonioxStreamAssembler {
     const appended = appendFinalSegmentSafely(
       turn.finalOriginalText,
       raw.text,
-      turn.awaitingClauseSpaceOrig
+      turn.awaitingClauseSpaceOrig,
+      hasMonotonicNewTimestamp
     )
     turn.finalOriginalText = appended.text
     const insertedBoundarySpace = appended.insertedSpace || turn.awaitingClauseSpaceOrig
@@ -725,34 +898,58 @@ export class SonioxStreamAssembler {
     }
   }
 
-  private commitActiveTurn(): void {
+  private commitActiveTurn(options?: { promoteInterim?: boolean }): void {
     this.clearSettleTimer()
     if (!this.activeTurn) return
 
     const turn = this.activeTurn
     this.activeTurn = null
 
-    // NEVER promote unfinalized provisional text into a committed paragraph
-    turn.interimOriginalText = ''
+    if (options?.promoteInterim) {
+      this.promoteInterimIntoFinal(turn)
+    } else {
+      turn.interimOriginalText = ''
+    }
 
     const finalOrig = cleanJoinedText(turn.finalOriginalText)
     if (!finalOrig) {
-      this.callbacks.onUnifiedDraftDiscard?.(this.config.channelId, turn.id)
+      // Preserve finalized translation arrived ahead of its original token instead of losing it
+      if (cleanJoinedText(turn.finalTranslatedText).length > 0) {
+        this.enqueueOrphanTranslation({
+          text: turn.finalTranslatedText,
+          speakerId: turn.speakerId,
+          sourceLanguage: turn.sourceLanguage,
+          createdAtMs: Date.now()
+        })
+      }
+      this.emitDiscardSafe(turn.id)
       return
     }
 
-    // Suppress back-to-back exact duplicate committed paragraph (>= 12 chars, same speaker,
-    // within 6s window) without ever deleting valid short replies like "Sí.", "Bien.", or "OK.".
+    // Suppress back-to-back exact duplicate committed paragraph ONLY when timestamps or streamEpoch
+    // do not prove a distinct later utterance (i.e. true timestamp-less/overlapping replay within 6s).
     const lastCommitted = this.recentCommitted[this.recentCommitted.length - 1]
+    const hasDistinctLaterAudioTimestamp =
+      (turn.firstTokenStartMs !== null &&
+        lastCommitted !== undefined &&
+        turn.streamEpoch > lastCommitted.streamEpoch) ||
+      (turn.firstTokenStartMs !== null &&
+        lastCommitted !== undefined &&
+        lastCommitted.lastTokenEndMs > 0 &&
+        turn.firstTokenStartMs >= lastCommitted.lastTokenEndMs)
+    const wordCount = finalOrig.split(/\s+/).filter(Boolean).length
+
     if (
-      finalOrig.length >= 12 &&
+      !hasDistinctLaterAudioTimestamp &&
+      wordCount >= 4 &&
+      finalOrig.length >= 20 &&
       lastCommitted &&
       lastCommitted.speakerId === turn.speakerId &&
       lastCommitted.committedAtMs !== null &&
       Date.now() - lastCommitted.committedAtMs <= 6000 &&
       cleanJoinedText(lastCommitted.finalOriginalText).toLowerCase() === finalOrig.toLowerCase()
     ) {
-      this.callbacks.onUnifiedDraftDiscard?.(this.config.channelId, turn.id)
+      this.emitDiscardSafe(turn.id)
       return
     }
 
@@ -769,7 +966,7 @@ export class SonioxStreamAssembler {
       this.recentCommitted.shift()
     }
 
-    this.callbacks.onUnifiedCommit(snap)
+    this.emitCommitSafe(snap)
   }
 
   private buildSnapshot(turn: InternalTurnState, isFinal: boolean): UnifiedTurnSnapshot | null {

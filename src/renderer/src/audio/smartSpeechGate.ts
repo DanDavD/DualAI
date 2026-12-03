@@ -50,9 +50,10 @@ const DEFAULT_HANGOVER_MS = 1400
 const DEFAULT_BATCH_SAMPLES = 512 // 32ms at 16kHz (4 x 128-sample WebAudio quanta)
 const DEFAULT_VAD_OPEN_THRESHOLD = 0.35
 const DEFAULT_VAD_HOLD_THRESHOLD = 0.25
-const DEFAULT_FALLBACK_MIN_RMS = 0.0075 // ~ -42.5 dBFS
+const DEFAULT_VAD_SOFT_ASSIST_MIN = 0.18
+const DEFAULT_FALLBACK_MIN_RMS = 0.0055 // ~ -45.2 dBFS
 const DEFAULT_FALLBACK_SNR_RATIO = 3.2
-const DEFAULT_RMS_SAFETY_MIN = 0.024 // ~ -32.4 dBFS (loud speech safety net if VAD lags)
+const DEFAULT_RMS_SAFETY_MIN = 0.015 // ~ -36.5 dBFS (loud speech safety net if VAD lags)
 const DEFAULT_RMS_SAFETY_SNR_RATIO = 4.5
 const VAD_TELEMETRY_STALE_MS = 600
 const MIN_NOISE_FLOOR_RMS = 0.0005
@@ -196,12 +197,17 @@ export class SmartSpeechGate {
       const safetyFloor = Math.max(this.rmsSafetyMin, this.noiseFloorRms * this.rmsSafetySnrRatio)
       const loudEnergyHit = rms >= safetyFloor
 
+      // Soft-voice hybrid assist: rescues quiet/compressed call speech scored 0.18..0.34 by Silero
+      // when acoustic SNR clearly exceeds the adaptive noise floor, while still rejecting pure hum/clicks.
+      const softSnrFloor = Math.max(this.fallbackMinRms, this.noiseFloorRms * this.fallbackSnrRatio)
+      const softAssistHit = this.vadProbability >= DEFAULT_VAD_SOFT_ASSIST_MIN && rms >= softSnrFloor
+
       if (neuralHit) {
         speechDetected = true
         this.onsetStreak = 2
-      } else if (loudEnergyHit) {
+      } else if (loudEnergyHit || softAssistHit) {
         this.onsetStreak++
-        if (this.onsetStreak >= 2) {
+        if (this.isOpen || this.onsetStreak >= 2) {
           speechDetected = true
         }
       } else {

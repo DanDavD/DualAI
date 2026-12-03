@@ -1963,15 +1963,19 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         onUnifiedCommit: ({ utterance, translation }) => {
           const isSonioxUnified = translation.provider === 'soniox-unified'
           if (utterance.channelId === 'channel_a') {
-            interimTranscriptARef.current = null
-            draftTranslationARef.current = null
-            setInterimTranscriptA(null)
-            setDraftTranslationA(null)
+            if (!interimTranscriptARef.current || interimTranscriptARef.current.id === utterance.id) {
+              interimTranscriptARef.current = null
+              draftTranslationARef.current = null
+              setInterimTranscriptA(null)
+              setDraftTranslationA(null)
+            }
           } else {
-            interimTranscriptBRef.current = null
-            draftTranslationBRef.current = null
-            setInterimTranscriptB(null)
-            setDraftTranslationB(null)
+            if (!interimTranscriptBRef.current || interimTranscriptBRef.current.id === utterance.id) {
+              interimTranscriptBRef.current = null
+              draftTranslationBRef.current = null
+              setInterimTranscriptB(null)
+              setDraftTranslationB(null)
+            }
           }
           setUtterances((prev) => upsertUtteranceChronological(prev, utterance))
 
@@ -2142,10 +2146,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           speechGatesRef.current.channel_a.reset()
           speechGatesRef.current.channel_b.reset()
           sttManagerRef.current?.stop()
+          accumulator.flushAll()
           accumulator.reset()
           clearDraftTimers()
-          sonioxLiveTranslatorRef.current?.reset()
-          translationManagerRef.current?.cancelActive()
+          translationManagerRef.current?.cancelDraftPreview()
+          sonioxLiveTranslatorRef.current?.discardUncommittedDrafts()
           emitHudDiscard(interimTranscriptARef.current?.id)
           emitHudDiscard(interimTranscriptBRef.current?.id)
           interimTranscriptARef.current = null
@@ -2156,7 +2161,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setInterimTranscriptB(null)
           setDraftTranslationA(null)
           setDraftTranslationB(null)
-          setStreamingTranslations({})
+          setStreamingTranslations((prev) => {
+            const next: Record<string, TranslationResult> = {}
+            for (const [k, v] of Object.entries(prev)) {
+              if (v.provider !== 'soniox-unified') {
+                next[k] = v
+              }
+            }
+            return next
+          })
           setIsAudioActive(false)
           setPipelineErrorMessage(
             'Se detectó otra sesión activa interpretando al mismo tiempo. Solo puedes interpretar en un dispositivo a la vez.'
@@ -2220,17 +2233,6 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     clearDraftTimers('channel_b')
     paragraphAccumulatorRef.current?.flushAll()
     translationManagerRef.current?.cancelDraftPreview()
-    if (routingOrModeChanged) {
-      sonioxLiveTranslatorRef.current?.reset()
-      interimTranscriptARef.current = null
-      interimTranscriptBRef.current = null
-      draftTranslationARef.current = null
-      draftTranslationBRef.current = null
-      setInterimTranscriptA(null)
-      setInterimTranscriptB(null)
-      setDraftTranslationA(null)
-      setDraftTranslationB(null)
-    }
     sttManagerRef.current?.updateRouting({
       languageA: routingDecision.sttLangA,
       languageB: routingDecision.sttLangB,
@@ -2242,6 +2244,17 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       endpointingMs: resolveEndpointingMs(latencyMode),
       sampleRate: TARGET_STREAM_SAMPLE_RATE
     })
+    if (routingOrModeChanged) {
+      sonioxLiveTranslatorRef.current?.discardUncommittedDrafts()
+      interimTranscriptARef.current = null
+      interimTranscriptBRef.current = null
+      draftTranslationARef.current = null
+      draftTranslationBRef.current = null
+      setInterimTranscriptA(null)
+      setInterimTranscriptB(null)
+      setDraftTranslationA(null)
+      setDraftTranslationB(null)
+    }
   }, [routingDecision, operatingMode, latencyMode, clearDraftTimers])
 
   useEffect(() => {
@@ -2581,11 +2594,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     silentLoopbackSinceMsRef.current = null
     speechGatesRef.current.channel_a.reset()
     speechGatesRef.current.channel_b.reset()
+    // Flush any active turn before tearing down STT sockets so zero final or interim words are lost
     sttManagerRef.current?.stop()
+    paragraphAccumulatorRef.current?.flushAll()
     paragraphAccumulatorRef.current?.reset()
     clearDraftTimers()
-    sonioxLiveTranslatorRef.current?.reset()
-    translationManagerRef.current?.cancelActive()
+    translationManagerRef.current?.cancelDraftPreview()
+    // Discard only uncommitted drafts so already-committed turns finish their in-flight translations
+    sonioxLiveTranslatorRef.current?.discardUncommittedDrafts()
     emitHudDiscard(interimTranscriptARef.current?.id)
     emitHudDiscard(interimTranscriptBRef.current?.id)
     interimTranscriptARef.current = null
@@ -2598,7 +2614,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setInterimTranscriptB(null)
     setDraftTranslationA(null)
     setDraftTranslationB(null)
-    setStreamingTranslations({})
+    setStreamingTranslations((prev) => {
+      const next: Record<string, TranslationResult> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.provider !== 'soniox-unified') {
+          next[k] = v
+        }
+      }
+      return next
+    })
   }, [clearDraftTimers, emitHudDiscard])
   stopAudioEngineRef.current = stopAudioEngine
 

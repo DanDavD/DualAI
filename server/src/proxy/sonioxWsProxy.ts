@@ -31,7 +31,7 @@ export const WS_CLOSE_SESSION_SUPERSEDED = 4009
 const WS_CLOSE_UPSTREAM_UNAVAILABLE = 4011
 
 const DEFAULT_SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket'
-const MAX_PENDING_AUDIO_CHUNKS = 96
+const MAX_PENDING_AUDIO_CHUNKS = 300
 const MAX_GLOSSARY_TERMS = 50
 
 const ALLOWED_LANGUAGES = new Set([
@@ -297,8 +297,7 @@ export async function handleSonioxWebSocketProxy(params: {
       : 'soniox-unified'
     : 'gateway-dev-mock'
   const idleHibernateMs = Math.max(500, config.sonioxIdleHibernateMs || 3500)
-  const muteHibernateMs = Math.max(200, config.sonioxMuteHibernateMs || 1000)
-  const finalizeDrainMs = Math.max(150, config.sonioxFinalizeDrainMs || 900)
+  const finalizeDrainMs = Math.max(150, config.sonioxFinalizeDrainMs || 4000)
 
   if (config.nodeEnv !== 'production') {
     console.log(
@@ -310,6 +309,7 @@ export async function handleSonioxWebSocketProxy(params: {
   let upstreamReady = false
   let isDrainingForHibernate = false
   let sentFinalizeSinceLastAudio = false
+  let sawFinSinceLastFinalize = false
   let lastFinalizeSentAtMs = 0
   let pendingFinalizeOnOpen = false
   let pendingPauseOnOpen = false
@@ -359,6 +359,8 @@ export async function handleSonioxWebSocketProxy(params: {
     pendingAudioQueue.length = 0
     pendingFinalizeOnOpen = false
     pendingPauseOnOpen = false
+    sentFinalizeSinceLastAudio = false
+    sawFinSinceLastFinalize = false
     if (!upstreamSocket) return
     telemetry.recordUpstreamClosed(reason === 'Idle hibernation' ? 'hibernate' : 'close')
     const sock = upstreamSocket
@@ -376,21 +378,28 @@ export async function handleSonioxWebSocketProxy(params: {
   }
 
   const beginUpstreamHibernate = (): void => {
-    idleHibernateTimer = null
+    if (idleHibernateTimer) {
+      clearTimeout(idleHibernateTimer)
+      idleHibernateTimer = null
+    }
     if (cleanedUp || !upstreamSocket) return
 
     if (upstreamSocket.readyState === WebSocket.OPEN && upstreamReady) {
       const now = Date.now()
       if (!sentFinalizeSinceLastAudio) {
         sentFinalizeSinceLastAudio = true
+        sawFinSinceLastFinalize = false
         lastFinalizeSentAtMs = now
         upstreamSocket.send(JSON.stringify({ type: 'finalize' }))
         telemetry.recordFinalizeSent()
       }
-      const elapsedSinceFinalize = now - lastFinalizeSentAtMs
-      const remainingDrainMs = Math.max(0, finalizeDrainMs - elapsedSinceFinalize)
-      if (remainingDrainMs > 0) {
+      if (!sawFinSinceLastFinalize) {
+        const elapsedSinceFinalize = Math.max(0, now - lastFinalizeSentAtMs)
+        const remainingDrainMs = Math.max(150, finalizeDrainMs - elapsedSinceFinalize)
         isDrainingForHibernate = true
+        if (drainCloseTimer) {
+          clearTimeout(drainCloseTimer)
+        }
         drainCloseTimer = setTimeout(() => {
           drainCloseTimer = null
           if (!cleanedUp && isDrainingForHibernate) {
@@ -468,17 +477,15 @@ export async function handleSonioxWebSocketProxy(params: {
       }
 
       if ((pendingFinalizeOnOpen || pendingPauseOnOpen) && sock.readyState === WebSocket.OPEN) {
-        const shouldHibernateFast = pendingPauseOnOpen
         pendingFinalizeOnOpen = false
         pendingPauseOnOpen = false
         sentFinalizeSinceLastAudio = true
+        sawFinSinceLastFinalize = false
         lastFinalizeSentAtMs = Date.now()
         sock.send(JSON.stringify({ type: 'finalize' }))
         telemetry.recordFinalizeSent()
-        if (shouldHibernateFast) {
-          scheduleIdleHibernate(muteHibernateMs)
-          return
-        }
+        beginUpstreamHibernate()
+        return
       }
 
       scheduleIdleHibernate(idleHibernateMs)
@@ -518,6 +525,8 @@ export async function handleSonioxWebSocketProxy(params: {
                   'Real-time transcription service is temporarily unavailable. Please try again shortly.'
               })
             )
+            detachAndCloseUpstream('Upstream Soniox auth or billing error')
+            cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'UPSTREAM_SONIOX_ERROR')
           } else {
             // Transient upstream error (e.g. Soniox 408 timeout / stream recycle):
             // silently reset upstream socket so lazy-dial transparently reconnects on next PCM frame.
@@ -547,8 +556,11 @@ export async function handleSonioxWebSocketProxy(params: {
           Array.isArray(parsed.tokens) &&
           (parsed.tokens as Array<{ text?: string }>).some((tok) => tok?.text === '<fin>')
 
-        if ((parsed.finished || sawFinToken) && isDrainingForHibernate) {
-          detachAndCloseUpstream('Idle hibernation')
+        if (parsed.finished || sawFinToken) {
+          sawFinSinceLastFinalize = true
+          if (isDrainingForHibernate) {
+            detachAndCloseUpstream('Idle hibernation')
+          }
         }
       } catch {
         // Drop malformed upstream frames safely
@@ -692,6 +704,7 @@ export async function handleSonioxWebSocketProxy(params: {
 
     if (isBinary) {
       sentFinalizeSinceLastAudio = false
+      sawFinSinceLastFinalize = false
 
       if (!loggedFirstAudio && config.nodeEnv !== 'production') {
         loggedFirstAudio = true
@@ -717,10 +730,14 @@ export async function handleSonioxWebSocketProxy(params: {
           upstreamSocket.send(buf, { binary: true })
           telemetry.recordAudioBytesSent(buf.length)
         } else if (upstreamSocket) {
-          if (pendingAudioQueue.length >= MAX_PENDING_AUDIO_CHUNKS) {
-            pendingAudioQueue.shift()
+          // Preserve opening word onsets during slow handshakes; only drop overflow tail beyond ~9.6s
+          if (pendingAudioQueue.length < MAX_PENDING_AUDIO_CHUNKS) {
+            pendingAudioQueue.push(buf)
+          } else {
+            console.warn(
+              `[DUALAI-GATEWAY] Soniox pendingAudioQueue saturated (${MAX_PENDING_AUDIO_CHUNKS} chunks); dropping overflow frame to preserve word onsets`
+            )
           }
-          pendingAudioQueue.push(buf)
         }
       } else {
         // Test / mock mode without upstream key still exercises quota metering
@@ -735,15 +752,16 @@ export async function handleSonioxWebSocketProxy(params: {
       const ctrl = parsed.type?.toLowerCase()
 
       if (ctrl === 'pause') {
-        // Explicit mute/pause: finalize active speech and fast-hibernate upstream to save Soniox billing
+        // Explicit mute/pause: finalize active speech and drain until <fin> (capped at finalizeDrainMs)
         if (upstreamSocket && upstreamReady && upstreamSocket.readyState === WebSocket.OPEN) {
           if (!sentFinalizeSinceLastAudio) {
             sentFinalizeSinceLastAudio = true
+            sawFinSinceLastFinalize = false
             lastFinalizeSentAtMs = Date.now()
             upstreamSocket.send(JSON.stringify({ type: 'finalize' }))
             telemetry.recordFinalizeSent()
           }
-          scheduleIdleHibernate(muteHibernateMs)
+          beginUpstreamHibernate()
         } else if (upstreamSocket) {
           // Preserve pendingAudioQueue and finalize/hibernate as soon as upstream opens
           pendingPauseOnOpen = true
@@ -754,10 +772,11 @@ export async function handleSonioxWebSocketProxy(params: {
       if (ctrl === 'finalize') {
         if (upstreamSocket && upstreamReady && upstreamSocket.readyState === WebSocket.OPEN) {
           sentFinalizeSinceLastAudio = true
+          sawFinSinceLastFinalize = false
           lastFinalizeSentAtMs = Date.now()
           upstreamSocket.send(JSON.stringify({ type: 'finalize' }))
           telemetry.recordFinalizeSent()
-          scheduleIdleHibernate(Math.min(idleHibernateMs, 1800))
+          beginUpstreamHibernate()
         } else if (upstreamSocket) {
           // Queue finalize after buffered opening PCM frames so trailing words are never stuck unfinalized
           pendingFinalizeOnOpen = true

@@ -326,12 +326,12 @@ export class StreamingSttManager {
     this.isRunning = false
 
     if (this.clientA) {
-      this.clientA.disconnect()
+      this.clientA.disconnect({ flushActiveTurn: true })
       this.clientA = null
     }
 
     if (this.clientB) {
-      this.clientB.disconnect()
+      this.clientB.disconnect({ flushActiveTurn: true })
       this.clientB = null
     }
   }

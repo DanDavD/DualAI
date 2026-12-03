@@ -356,6 +356,8 @@ export interface GatewaySttExtraCallbacks {
   onUnifiedDraftDiscard?: (channelId: ChannelId, turnId: string) => void
 }
 
+const MAX_RECONNECT_AUDIO_CHUNKS = 220
+
 export class GatewaySttClient {
   private channelId: ChannelId
   private config: SttClientConfig
@@ -370,6 +372,9 @@ export class GatewaySttClient {
   private currentUtteranceId: string = ''
   private isManuallyClosed: boolean = false
   private allowConcurrencyRetryOnce: boolean = false
+  private reconnectAudioQueue: ArrayBuffer[] = []
+  private pendingFinalizeOnOpen: boolean = false
+  private pendingPauseOnOpen: boolean = false
   private activeProvider: 'soniox-stt' | 'soniox-unified' | 'deepgram-nova-3' | 'deepgram-nova-2' =
     'soniox-stt'
   private sonioxAssembler: SonioxStreamAssembler
@@ -468,6 +473,7 @@ export class GatewaySttClient {
         this.allowConcurrencyRetryOnce = false
         this.updateState('connected')
         this.startKeepalive()
+        this.flushPendingReconnectAudioAndControl()
       }
 
       this.socket.onmessage = (event: MessageEvent) => {
@@ -483,12 +489,14 @@ export class GatewaySttClient {
         this.socket = null
 
         if (this.isManuallyClosed || event.code === 1000) {
+          this.clearPendingReconnectQueue()
           this.updateState('disconnected')
           return
         }
 
         // Authoritative server quota exhaustion, concurrency lock, or session superseded: do NOT auto-reconnect
         if (event.code === 4002) {
+          this.clearPendingReconnectQueue()
           this.updateState('error', 'Interpretation quota exhausted')
           this.callbacks.onQuotaExhausted?.(
             'Your interpretation hours have been used. Upgrade your plan to continue.'
@@ -496,6 +504,7 @@ export class GatewaySttClient {
           return
         }
         if (event.code === 4009) {
+          this.clearPendingReconnectQueue()
           this.updateState('error', 'Session closed from another device')
           this.callbacks.onSessionSuperseded?.(
             'Your session has been closed because you logged in from another device.'
@@ -512,6 +521,7 @@ export class GatewaySttClient {
             this.reconnectTimer = setTimeout(() => this.connect(), 350)
             return
           }
+          this.clearPendingReconnectQueue()
           this.updateState('error', 'Concurrent session limit reached')
           this.callbacks.onConcurrencyLimit?.(
             'Maximum concurrent sessions active on your account.'
@@ -523,8 +533,9 @@ export class GatewaySttClient {
         }
 
         // Flush & reset assembler before reconnecting so a fresh Soniox session starting at 0ms
-        // never collides with stale lastTokenEndMs timestamps from the dropped socket.
-        this.sonioxAssembler.flushActiveTurn()
+        // never collides with stale lastTokenEndMs timestamps from the dropped socket, while
+        // promoting any unfinalized provisional words so zero visible speech is lost.
+        this.sonioxAssembler.flushActiveTurn({ promoteInterim: true })
         this.sonioxAssembler.reset()
         this.handleReconnection(`Gateway socket closed (code: ${event.code})`)
       }
@@ -533,8 +544,46 @@ export class GatewaySttClient {
     }
   }
 
+  private flushPendingReconnectAudioAndControl(): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return
+
+    while (this.reconnectAudioQueue.length > 0 && this.socket.readyState === WebSocket.OPEN) {
+      const chunk = this.reconnectAudioQueue.shift()
+      if (chunk) {
+        this.socket.send(chunk)
+      }
+    }
+
+    if (this.pendingPauseOnOpen && this.socket.readyState === WebSocket.OPEN) {
+      this.pendingPauseOnOpen = false
+      this.pendingFinalizeOnOpen = false
+      this.socket.send(JSON.stringify({ type: 'pause' }))
+    } else if (this.pendingFinalizeOnOpen && this.socket.readyState === WebSocket.OPEN) {
+      this.pendingFinalizeOnOpen = false
+      const msgType = this.isDeepgramProvider() ? 'Finalize' : 'finalize'
+      this.socket.send(JSON.stringify({ type: msgType }))
+      this.finalizesSent++
+    }
+  }
+
   public sendAudio(pcmData: Int16Array): void {
+    if (!(pcmData.buffer instanceof ArrayBuffer)) {
+      return
+    }
+    const payload =
+      pcmData.byteOffset === 0 && pcmData.byteLength === pcmData.buffer.byteLength
+        ? pcmData.buffer.slice(0)
+        : pcmData.buffer.slice(pcmData.byteOffset, pcmData.byteOffset + pcmData.byteLength)
+
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      if (!this.isManuallyClosed && this.connectionState !== 'error') {
+        if (this.reconnectAudioQueue.length >= MAX_RECONNECT_AUDIO_CHUNKS) {
+          this.reconnectAudioQueue.shift()
+        }
+        this.reconnectAudioQueue.push(payload)
+        this.pendingFinalizeOnOpen = false
+        this.pendingPauseOnOpen = false
+      }
       return
     }
 
@@ -543,13 +592,7 @@ export class GatewaySttClient {
       this.currentUtteranceId = `${this.channelId}-${Date.now()}`
     }
 
-    if (pcmData.buffer instanceof ArrayBuffer) {
-      const payload =
-        pcmData.byteOffset === 0 && pcmData.byteLength === pcmData.buffer.byteLength
-          ? pcmData.buffer
-          : pcmData.buffer.slice(pcmData.byteOffset, pcmData.byteOffset + pcmData.byteLength)
-      this.socket.send(payload)
-    }
+    this.socket.send(payload)
   }
 
   private isDeepgramProvider(): boolean {
@@ -558,13 +601,13 @@ export class GatewaySttClient {
 
   public signalSpeechEnd(): void {
     this.speechStartTimestamp = 0
-    // Both Soniox and Deepgram use native endpointing + explicit 2.2s pause finalization
+    // Both Soniox and Deepgram use native endpointing + explicit pause finalization
     // (finalizeTurn from SmartSpeechGate), avoiding premature mid-sentence chops on short VAD dips.
   }
 
   /**
    * Explicitly tells the active upstream engine (Soniox or Deepgram) to finalize all pending
-   * words once audio goes silent for >2.2s, preventing stale provisional tails from repeating.
+   * words once audio goes silent, queuing the finalize if the Gateway WebSocket is mid-reconnect.
    */
   public finalizeTurn(): void {
     this.speechStartTimestamp = 0
@@ -572,6 +615,8 @@ export class GatewaySttClient {
       const msgType = this.isDeepgramProvider() ? 'Finalize' : 'finalize'
       this.socket.send(JSON.stringify({ type: msgType }))
       this.finalizesSent++
+    } else if (!this.isManuallyClosed && this.connectionState !== 'error') {
+      this.pendingFinalizeOnOpen = true
     }
   }
 
@@ -602,6 +647,8 @@ export class GatewaySttClient {
     this.speechStartTimestamp = 0
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify({ type: 'pause' }))
+    } else if (!this.isManuallyClosed && this.connectionState !== 'error') {
+      this.pendingPauseOnOpen = true
     }
   }
 
@@ -679,7 +726,7 @@ export class GatewaySttClient {
       }
 
       if (data.type === 'soniox_stream_reset') {
-        this.sonioxAssembler.resetStreamClock()
+        this.sonioxAssembler.promoteActiveInterimOnStreamReset()
         return
       }
 
@@ -809,14 +856,21 @@ export class GatewaySttClient {
         this.currentUtteranceId = ''
         this.speechStartTimestamp = 0
       }
-    } catch {
-      // Ignore malformed frames
+    } catch (err) {
+      console.warn('[DUALAI-STT] Error handling Gateway WebSocket message:', err)
     }
+  }
+
+  private clearPendingReconnectQueue(): void {
+    this.reconnectAudioQueue = []
+    this.pendingFinalizeOnOpen = false
+    this.pendingPauseOnOpen = false
   }
 
   private handleReconnection(reason: string): void {
     if (this.isManuallyClosed) return
     if (this.reconnectAttempts >= this.config.reconnectMaxAttempts) {
+      this.clearPendingReconnectQueue()
       this.updateState('error', `Max reconnects exceeded: ${reason}`)
       this.callbacks.onError(new Error(`Gateway WebSocket failed after retries: ${reason}`))
       return
@@ -879,8 +933,9 @@ export class GatewaySttClient {
     this.isManuallyClosed = true
     this.clearReconnectTimer()
     this.stopKeepalive()
+    this.clearPendingReconnectQueue()
     if (options?.flushActiveTurn) {
-      this.sonioxAssembler.flushActiveTurn()
+      this.sonioxAssembler.flushActiveTurn({ promoteInterim: true })
     }
     this.sonioxAssembler.reset()
 

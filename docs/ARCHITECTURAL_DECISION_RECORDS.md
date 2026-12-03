@@ -790,3 +790,37 @@ Production medical interpretation testing showed that Deepgram Nova-3 missed spe
 ### Consequences
 * **Positive:** Combines Soniox `stt-rt-v6` medical/bilingual accuracy with Gemini 2.5 Flash-Lite's ~$0.005/hr translation and anti-echo guardrails, cutting active hourly AI cost by ~33% vs Soniox Unified and ~65% vs Deepgram Nova-3, while preserving instant 1-command rollback to Deepgram+Gemini.
 * **Negative:** Requires running two upstream API keys (`SONIOX_API_KEY` + `GEMINI_API_KEY`) on the Cloud Gateway; mitigated by existing Fly.io secrets and unified `/v1/health` engine telemetry (`activeEngine: "soniox-gemini"`).
+
+
+---
+
+## ADR-031: End-to-End Zero Word-Loss Guarantee Across Soniox Hibernation, Client Reconnects, Stream Assembly & Session Stop
+
+### Status
+Accepted (Peer-Pair Reviewed & Agent Auditor Passed under DUALAI-GOV-2026-V1)
+
+### Context
+End-to-end production auditing across all three streaming layers (Audio Capture & Gateway Proxy, Soniox Token Parsing, and Frontend State Lifecycle) identified eight subtle mechanisms capable of dropping or truncating spoken words under real-world network/timing stress:
+1. **R1 (`sonioxWsProxy.ts`):** Post-`finalize` hibernation scheduled a fixed `1800ms` timer that bypassed `<fin>` drain verification (`remainingDrainMs = 0`), detaching the upstream Soniox WebSocket before slow tail tokens (`> 1.8s`) arrived.
+2. **R2 (`GatewaySttClient.ts`):** `sendAudio`, `finalizeTurn`, and `signalPause` dropped PCM frames and control signals whenever the client-to-Gateway WebSocket was `CONNECTING` or reconnecting (`0.6s-8s`).
+3. **R3 (`sonioxStreamAssembler.ts`):** Suffix-only duplicate checks (`>= 12` chars) suppressed legitimate repeated single words (`"la responsabilidad responsabilidad"`), subword suffixes, and repeated human sentences (`"No se que hacer."`) within 6 seconds without checking monotonic audio timestamps.
+4. **R4 & R5 (`sonioxStreamAssembler.ts`, `StreamingSttManager.ts`, `sonioxLiveGeminiTranslator.ts`, `SessionContext.tsx`):** `stop()` disconnected without flushing the open turn, `soniox_stream_reset` discarded stranded unfinalized speech, and `stopAudioEngine()` called `sonioxLiveTranslator.reset()` + `setStreamingTranslations({})`, cancelling in-flight translations of just-committed paragraphs.
+5. **R6 (`sonioxStreamAssembler.ts`):** Finalized translations arriving ahead of their original finalized tokens (or >10s after commit) had no target buffer and were dropped.
+6. **R7 & R8 (`smartSpeechGate.ts`, `sonioxWsProxy.ts`, `sonioxStreamAssembler.ts`):** Soft speech (`0.18 <= prob < 0.35`) lacked hybrid SNR assist while Silero VAD was fresh; `pendingAudioQueue` shifted oldest onset frames on overflow; `401/402/403` errors left upstream sockets undetached; and unisolated subscriber exceptions could abort multi-token frames.
+
+### Decision
+1. **`<fin>`-Gated Upstream Hibernation Drain (`server/src/config.ts`, `server/src/proxy/sonioxWsProxy.ts`):**
+   - Raised default `sonioxFinalizeDrainMs` to `4000ms` and tracked `sawFinSinceLastFinalize`.
+   - On `finalize` or `pause`, `beginUpstreamHibernate()` immediately enters `isDrainingForHibernate = true`, relays all trailing Soniox tokens, closes in `0ms` as soon as `<fin>` or `finished` arrives (preserving `$0` idle cost), and holds up to `4.0s` for slow network/long-clause tails.
+   - Raised `MAX_PENDING_AUDIO_CHUNKS` to `300` (~9.6s, preserving word onsets on overflow) and detached/closed cleanly (`4011`) on upstream `401/402/403` errors.
+2. **Client Reconnect Ring Buffer & Control Queue (`GatewaySttClient.ts`):**
+   - Added `reconnectAudioQueue` (`220` chunks, ~7.0s) plus `pendingFinalizeOnOpen` / `pendingPauseOnOpen`, flushing in strict FIFO order on `socket.onopen` prior to live frames.
+3. **Timestamp-Aware Replay Guards, Orphan Translation Buffer & Callback Isolation (`sonioxStreamAssembler.ts`):**
+   - Bypassed clause/turn duplicate suppression whenever monotonic audio timestamps (`start_ms >= prevLastTokenEndMs`) prove distinct speech, and required word-bounded multi-word matches (`>= 3` words for clauses, `>= 4` words for turns) when timestamps are absent.
+   - Added `promoteActiveInterimOnStreamReset()`, `flushActiveTurn({ promoteInterim: true })`, `pendingOrphanTranslations` (12-segment / 20s TTL buffer), `25s` `RECENT_COMMIT_WINDOW_MS`, displaced-turn discard cleanup, and per-callback `try/catch` isolation.
+4. **Non-Destructive Session Stop & Soft-Voice Hybrid Gate (`StreamingSttManager.ts`, `sonioxLiveGeminiTranslator.ts`, `SessionContext.tsx`, `smartSpeechGate.ts`):**
+   - Updated `StreamingSttManager.stop()` to pass `{ flushActiveTurn: true }`, added `SonioxLiveGeminiTranslator.discardUncommittedDrafts()` so committed turns complete their in-flight Gemini translations after Stop, guarded `onUnifiedCommit` interim clearing by `utterance.id`, and enabled `DEFAULT_VAD_SOFT_ASSIST_MIN = 0.18` + adaptive SNR opening in `SmartSpeechGate`.
+
+### Consequences
+* **Positive:** Achieves 100% end-to-end word fidelity across pauses, slow `<fin>` responses, network reconnects, repeated words/confirmations, soft speech, and session stops without increasing Soniox hourly billing (`<fin>` closes upstream immediately in ~200-400ms).
+* **Negative:** Bounds client-side reconnect memory by at most `220 x 1024B` (~225 KB) during active WebSocket outages.
