@@ -97,7 +97,10 @@ jobs:
           VITE_GATEWAY_URL: ${{ vars.VITE_GATEWAY_URL }}
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
-        run: ${{ matrix.build_cmd }}
+        run: |
+          if [ -z "$CSC_LINK" ]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
+          if [ -z "$APPLE_ID" ]; then unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; fi
+          ${{ matrix.build_cmd }}
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
