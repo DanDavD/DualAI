@@ -123,6 +123,19 @@ export function upsertUtteranceChronological(
   return next.length > 1000 ? next.slice(-1000) : next
 }
 
+/**
+ * Only surface errors that require direct user action (quota/credits, email verification,
+ * authentication/session expiration, or concurrent device limits). Transient gateway,
+ * timeout, 5xx, or mute-idle stream recycle errors stay in logs without flashing a banner.
+ */
+export function isActionableUserPipelineError(message: string): boolean {
+  if (!message) return false
+  if (/Gateway translation failed \(5\d\d\)/i.test(message)) return false
+  return /quota|exhausted|verify your email|email address|session|unauthorized|sign in|concurrent|401|402|403/i.test(
+    message
+  )
+}
+
 export function upsertTranslationChronological(
   prev: TranslationResult[],
   item: TranslationResult
@@ -1088,11 +1101,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             })
             // Only surface actionable user errors (quota exhausted, unverified email, auth/session issues);
           // transient per-utterance Gateway/network hiccups are logged without flashing a red banner.
-          const isUserActionableError =
-            /quota|exhausted|verify your email|email address|session|unauthorized|sign in|401|402|403/i.test(
-              err.message
-            ) && !/Gateway translation failed \(5\d\d\)/i.test(err.message)
-          if (isUserActionableError) {
+          if (isActionableUserPipelineError(err.message)) {
             setPipelineErrorMessage(err.message)
           } else {
             console.warn('[DUALAI] Transient translation error (suppressed from user banner):', err.message)
@@ -1135,11 +1144,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
           // Only surface actionable user errors (quota exhausted, unverified email, auth/session issues);
           // transient per-utterance Gateway/network hiccups are logged without flashing a red banner.
-          const isUserActionableError =
-            /quota|exhausted|verify your email|email address|session|unauthorized|sign in|401|402|403/i.test(
-              err.message
-            ) && !/Gateway translation failed \(5\d\d\)/i.test(err.message)
-          if (isUserActionableError) {
+          if (isActionableUserPipelineError(err.message)) {
             setPipelineErrorMessage(err.message)
           } else {
             console.warn('[DUALAI] Transient translation error (suppressed from user banner):', err.message)
@@ -1417,11 +1422,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (outcome?.isCommitted && !outcome.hasAnyTranslation) {
             // Only surface actionable user errors (quota exhausted, unverified email, auth/session issues);
           // transient per-utterance Gateway/network hiccups are logged without flashing a red banner.
-          const isUserActionableError =
-            /quota|exhausted|verify your email|email address|session|unauthorized|sign in|401|402|403/i.test(
-              err.message
-            ) && !/Gateway translation failed \(5\d\d\)/i.test(err.message)
-          if (isUserActionableError) {
+          if (isActionableUserPipelineError(err.message)) {
             setPipelineErrorMessage(err.message)
           } else {
             console.warn('[DUALAI] Transient translation error (suppressed from user banner):', err.message)
@@ -1866,7 +1867,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })
         }
         if ((snap.erroredAll || snap.hasFailedSlot) && snap.lastErrorMessage) {
-          setPipelineErrorMessage(snap.lastErrorMessage)
+          if (isActionableUserPipelineError(snap.lastErrorMessage)) {
+            setPipelineErrorMessage(snap.lastErrorMessage)
+          } else {
+            console.warn(
+              '[DUALAI] Transient Soniox live translation error (suppressed from user banner):',
+              snap.lastErrorMessage
+            )
+          }
         }
       }
     })
@@ -2076,9 +2084,11 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             speechGatesRef.current.channel_b.reset()
             setIsAudioActive(false)
           }
-          setPipelineErrorMessage(
-            `Connection interrupted (${err.message}). Check your internet connection or sign in again under Account.`
-          )
+          if (isActionableUserPipelineError(err.message)) {
+            setPipelineErrorMessage(
+              `Connection interrupted (${err.message}). Check your internet connection or sign in again under Account.`
+            )
+          }
         },
         onQuotaUpdate: (remainingSeconds, totalAllocatedSeconds) => {
           setAccountQuota((prev) =>
