@@ -296,8 +296,8 @@ export async function handleSonioxWebSocketProxy(params: {
       ? 'soniox-stt'
       : 'soniox-unified'
     : 'gateway-dev-mock'
-  const idleHibernateMs = Math.max(500, config.sonioxIdleHibernateMs || 8000)
-  const muteHibernateMs = Math.max(200, config.sonioxMuteHibernateMs || 1500)
+  const idleHibernateMs = Math.max(500, config.sonioxIdleHibernateMs || 3500)
+  const muteHibernateMs = Math.max(200, config.sonioxMuteHibernateMs || 1000)
   const finalizeDrainMs = Math.max(150, config.sonioxFinalizeDrainMs || 900)
 
   if (config.nodeEnv !== 'production') {
@@ -756,6 +756,7 @@ export async function handleSonioxWebSocketProxy(params: {
           lastFinalizeSentAtMs = Date.now()
           upstreamSocket.send(JSON.stringify({ type: 'finalize' }))
           telemetry.recordFinalizeSent()
+          scheduleIdleHibernate(Math.min(idleHibernateMs, 1800))
         } else if (upstreamSocket) {
           // Queue finalize after buffered opening PCM frames so trailing words are never stuck unfinalized
           pendingFinalizeOnOpen = true
