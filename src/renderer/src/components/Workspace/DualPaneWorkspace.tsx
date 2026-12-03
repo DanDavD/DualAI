@@ -23,6 +23,8 @@ import { AudioRouteMode, OperatingMode } from '../../../../types/audio'
 import { DOMAIN_PRESETS } from '../../../../types/domain'
 import { SUPPORTED_LANGUAGES, SupportedLanguage } from '../../../../types/language'
 import { useSession } from '../../context/SessionContext'
+
+declare const __APP_VERSION__: string
 import { SplitDivider } from './SplitDivider'
 import { UtteranceCard } from './UtteranceCard'
 import { TranslationCard } from './TranslationCard'
@@ -1353,6 +1355,11 @@ export const DualPaneWorkspace: React.FC = () => {
             <span>{glossaryNotification}</span>
           </div>
         )}
+
+        {/* Subtle Bottom-Left App Version Indicator */}
+        <div className="pointer-events-none absolute bottom-5 left-5 z-20 select-none font-mono text-[10px] tracking-wide text-white/30">
+          v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.10'}
+        </div>
       </div>
     </div>
   )
