@@ -835,12 +835,21 @@ export class GatewaySttClient {
     this.reconnectTimer = setTimeout(() => this.connect(), delay)
   }
 
+  private lastKeepaliveSentAtMs: number = 0
+
   private startKeepalive(): void {
     this.stopKeepalive()
+    this.lastKeepaliveSentAtMs = Date.now()
     this.keepaliveTimer = setInterval(() => {
       if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        const now = Date.now()
+        const minIntervalMs = this.isDeepgramProvider() ? 5000 : 10000
+        if (now - this.lastKeepaliveSentAtMs < minIntervalMs - 250) {
+          return
+        }
+        this.lastKeepaliveSentAtMs = now
         // Gateway absorbs keepalive cleanly while upstream (Soniox or Deepgram) is hibernated.
-        // 5000ms interval safely beats Deepgram's 10s NET-0001 idle timeout with network jitter.
+        // 5000ms interval safely beats Deepgram's 10s NET-0001 idle timeout; Soniox uses 10000ms.
         const keepaliveType = this.isDeepgramProvider() ? 'KeepAlive' : 'keepalive'
         this.socket.send(JSON.stringify({ type: keepaliveType }))
       }

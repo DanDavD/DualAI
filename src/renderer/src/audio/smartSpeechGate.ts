@@ -46,13 +46,13 @@ export interface SpeechGateStats {
 
 const DEFAULT_SAMPLE_RATE = 16000
 const DEFAULT_PRE_ROLL_MS = 320
-const DEFAULT_HANGOVER_MS = 2200
+const DEFAULT_HANGOVER_MS = 1400
 const DEFAULT_BATCH_SAMPLES = 512 // 32ms at 16kHz (4 x 128-sample WebAudio quanta)
 const DEFAULT_VAD_OPEN_THRESHOLD = 0.35
 const DEFAULT_VAD_HOLD_THRESHOLD = 0.25
-const DEFAULT_FALLBACK_MIN_RMS = 0.0055 // ~ -45.2 dBFS
+const DEFAULT_FALLBACK_MIN_RMS = 0.0075 // ~ -42.5 dBFS
 const DEFAULT_FALLBACK_SNR_RATIO = 3.2
-const DEFAULT_RMS_SAFETY_MIN = 0.018 // ~ -34.9 dBFS (loud speech safety net if VAD lags)
+const DEFAULT_RMS_SAFETY_MIN = 0.024 // ~ -32.4 dBFS (loud speech safety net if VAD lags)
 const DEFAULT_RMS_SAFETY_SNR_RATIO = 4.5
 const VAD_TELEMETRY_STALE_MS = 600
 const MIN_NOISE_FLOOR_RMS = 0.0005

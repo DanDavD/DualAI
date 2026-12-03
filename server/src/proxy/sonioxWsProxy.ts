@@ -703,6 +703,7 @@ export async function handleSonioxWebSocketProxy(params: {
           ensureUpstreamConnected()
         } else {
           // Audio resumed during warm window or drain grace period: cancel hibernation
+          isDrainingForHibernate = false
           scheduleIdleHibernate(idleHibernateMs)
         }
 
