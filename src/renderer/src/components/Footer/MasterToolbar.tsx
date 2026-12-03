@@ -22,6 +22,8 @@ import {
 } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
 
+declare const __APP_VERSION__: string
+
 export const MasterToolbar: React.FC = () => {
   const {
     isAudioActive,
@@ -121,6 +123,9 @@ export const MasterToolbar: React.FC = () => {
       >
         <span className={`h-2 w-2 rounded-full ${statusStyle.dot}`} />
         <span className={`text-xs font-medium ${statusStyle.text}`}>{pipelineState.label}</span>
+        <span className="text-[10px] font-mono text-text-muted/60 pl-1">
+          v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.9'}
+        </span>
       </div>
 
       {/* Right Cluster: Mute, Clear, Teleprompter HUD, Settings & Single Primary Transport Control */}
