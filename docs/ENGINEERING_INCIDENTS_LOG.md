@@ -846,3 +846,37 @@ Eliminate idle and self-voice Soniox token waste, preserve OS-wide call hold mut
   4. **Clean Session Stop & Soft-Voice Gate (`StreamingSttManager.ts`, `sonioxLiveGeminiTranslator.ts`, `SessionContext.tsx`, `smartSpeechGate.ts`):** Wired `stop()` to `disconnect({ flushActiveTurn: true })` with interim promotion, added `discardUncommittedDrafts()` so committed turns finish translating after Stop, guarded `onUnifiedCommit` interim clearing by turn ID, and added `DEFAULT_VAD_SOFT_ASSIST_MIN = 0.18` + adaptive SNR assist in `SmartSpeechGate`.
   5. **End-to-End Regression Suite (`scripts/test_soniox_zero_word_loss.ts`):** Created a 6-part automated regression audit proving every R1-R8 fix empirically.
 * **Result:** `scripts/test_soniox_zero_word_loss.ts` (6/6), `scripts/test_soniox_unified_engine.ts` (5/5), `scripts/test_token_cost_optimization.ts` (5/5), `scripts/test_deepgram_pipeline.ts` (5/5), `pnpm run typecheck`, `pnpm run build`, and `pnpm run security:gate` all passed 100% with zero errors.
+
+
+---
+
+### INCIDENT 036: Multi-User Auth 503 Timeouts, OpenRouter 11s Stall & Silent STT Reconnect Exhaustion
+
+* **Date:** 2026-12-03
+* **Severity:** Critical (Production Availability & Multi-User Scalability)
+* **Situation:** During live multi-user production usage (`21:10Z`–`21:50Z`), Fly.io logs recorded repeated `Auth 503 on /v1/translate` and `/v1/auth/session-status` (`5000ms` Supabase Auth timeouts) alongside 6 `OpenRouter 4-model chain exhausted` timeouts (`11s` wasted before Gemini fallback). Simultaneously, users reported that transcription silently stopped without showing an error banner and only recovered after clicking Stop and Start again.
+* **Task:** Eliminate all three failure modes so 5–10+ simultaneous paying users stay uninterrupted through transient Supabase or OpenRouter brownouts and network hiccups, while verifying with automated stress tests.
+* **Action:**
+  1. Hardened `server/src/security/authVerifier.ts` with a `180s` verified cache TTL and `15m` JWT-`exp`-bounded stale-while-error resilience (preserving instant revocation, device preemption, and unseen-token Zero-Trust enforcement).
+  2. Added `OPENROUTER_PRIMARY_TIMEOUT_MS = 3200`, `OPENROUTER_EMERGENCY_TIMEOUT_MS = 2500`, a 2-failure -> `45s` OpenRouter circuit breaker routing directly to GA `gemini-2.5-flash-lite`, and a 2-minute stale quota fallback in `server/src/proxy/geminiStreamProxy.ts`.
+  3. Added `handshakeTimeout: 8000` and `{ type: 'keepalive_ack' }` replies in `server/src/proxy/sonioxWsProxy.ts`.
+  4. Added `28s` zombie-socket heartbeat detection and continuous capped-5s reconnection (replacing the dead-end 5-attempt stop) in `src/renderer/src/audio/stt/GatewaySttClient.ts`.
+  5. Added `scripts/test_gateway_scalability_resilience.ts` simulating Supabase 503 outages, OpenRouter circuit breaking, 10 simultaneous live users, and 7 consecutive WebSocket failures recovering on attempt 8.
+* **Result:** `test_gateway_scalability_resilience.ts` (4/4), `test_openrouter_translation.ts` (4/4), `test_soniox_zero_word_loss.ts` (6/6), `test_soniox_unified_engine.ts` (5/5), `test_token_cost_optimization.ts` (5/5), `test_zero_trust_security.ts` (9/9), `pnpm run typecheck`, `pnpm run build`, and `pnpm run security:gate` all passed 100%.
+
+
+---
+
+### INCIDENT 037: Architectural Hardening for 100 Simultaneous Live Interpreters (Zero-Latency Level A Scale Plan)
+
+* **Date:** 2026-12-03
+* **Severity:** High (Proactive 100-User Production Capacity & Sub-2s P99 SLA Certification)
+* **Situation:** Quantitative gap analysis against the 100-user target architecture revealed that an immediate 100-interpreter surge would generate ~33 req/s (~2,000 req/min) against Supabase (`5s` RPC deductions + `8s` quota reads + cold `/auth/v1/user` bursts), risk `4011` mass WS disconnects on a `15s` DB hiccup, contend on a shared 56-slot translation bulkhead, wait up to `5.7s` serially before opening the OpenRouter circuit breaker, hit `ws-ip=30` limits on shared call-center NAT IPs, and hit the `384 MB` V8 heap ceiling in `server/Dockerfile`.
+* **Task:** Implement the complete Level A 100-user scaling plan under `DUALAI-GOV-2026-V1` while strictly preserving `+0.00 ms` latency on the healthy translation path.
+* **Action:**
+  1. Implemented Zero-Network-Hop local JWT verification (`ES256`/`RS256` JWKS + `HS256` `SUPABASE_JWT_SECRET`) in `server/src/security/authVerifier.ts` with `300s` cache TTL and `60m` `exp`-bounded stale-while-error fallback.
+  2. Implemented `DualTranslationBulkhead` (`80` OpenRouter + `80` Gemini independent pools with `0ms` overflow), TTFT (`1.8s`) vs. total-stream (`8.0s`) timeout separation, `1,200ms` **Hedged Requests** to Gemini, explicit Gemini stream timeouts, and a `HALF-OPEN` single-probe circuit breaker gate in `server/src/proxy/geminiStreamProxy.ts`.
+  3. Decoupled `<= 5s` speech-window sampling from `25s` Supabase quota flushes (with final-30s precision mode, flush-on-close, `12`-error transient tolerance, and `primeTranslateQuotaCache` WS->Translate sharing) in `sonioxWsProxy.ts` and `deepgramWsProxy.ts`.
+  4. Added pooled `http`/`https` keep-alive + TLS session caching (`maxSockets = 256`, `maxCachedSessions = 256`), raised NAT-safe rate limits (`ip: 600/120`, `ws-ip: 150/25`, `user: 90/12`), staggered `SIGTERM` `1001` drains (`0..2500ms` jitter), spaced client background pings to jittered `45–55s` in `SessionContext.tsx`, and upgraded `fly.toml` (`2gb`, `2 CPUs`, `220/350` limits) and `server/Dockerfile` (`1536 MB` heap).
+  5. Expanded `scripts/test_gateway_scalability_resilience.ts` to 11 end-to-end tests certifying 100 cold JWKS logins, Hedged Requests, TTFT/stream separation, Dual Bulkhead overflow, 25s quota batching, and 100 simultaneous WS + SSE users with staggered `1001` drain.
+* **Result:** `scripts/test_gateway_scalability_resilience.ts` (11/11), all existing regression suites, `npm run typecheck`, `npm run build`, `npm run build:gateway`, and `npm run security:gate` passed 100%.

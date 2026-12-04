@@ -10,6 +10,11 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai'
 import { GatewayConfig, resolveActiveTranslationProvider } from '../config.js'
 import { AuthenticatedUser } from '../security/authVerifier.js'
 import { GatewayRateLimiter } from '../security/rateLimiter.js'
+import {
+  BulkheadRejectedError,
+  DualTranslationBulkhead,
+  TranslationBulkhead
+} from '../security/translationBulkhead.js'
 import { QuotaStore, UserQuotaRecord } from '../quota/quotaStore.js'
 
 export interface TranslateProxyPayload {
@@ -338,13 +343,103 @@ const COMPACT_DOMAIN_INSTRUCTIONS: Record<string, string> = {
     'Simultaneous interpreter. Accurate, natural translation preserving numbers, names, and spellings verbatim. Plain text only, no quotes or markdown.'
 }
 
-const OPENROUTER_TIMEOUT_MS = 5_500
+const OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS = 1_800
+const OPENROUTER_EMERGENCY_TTFT_TIMEOUT_MS = 1_500
+const OPENROUTER_TOTAL_STREAM_TIMEOUT_MS = 8_000
+const GEMINI_TTFT_TIMEOUT_MS = 2_800
+const GEMINI_TOTAL_STREAM_TIMEOUT_MS = 8_500
+const OPENROUTER_CIRCUIT_FAILURE_THRESHOLD = 2
+const OPENROUTER_CIRCUIT_COOLDOWN_MS = 45_000
 
 const MAX_SOURCE_TEXT_LENGTH = 4000
 const MAX_GLOSSARY_ENTRIES = 50
 const MAX_HISTORY_TURNS = 4
-const QUOTA_CACHE_TTL_MS = 8000
-const MAX_QUOTA_CACHE_ENTRIES = 2000
+const QUOTA_CACHE_TTL_MS = 30_000
+const QUOTA_STALE_GRACE_MS = 300_000
+const MAX_QUOTA_CACHE_ENTRIES = 5000
+
+let openRouterConsecutiveFailures = 0
+let openRouterCircuitOpenUntilMs = 0
+let openRouterHalfOpenProbeInFlight = false
+const defaultTranslationBulkhead = new DualTranslationBulkhead()
+
+export function resetOpenRouterCircuitBreaker(): void {
+  openRouterConsecutiveFailures = 0
+  openRouterCircuitOpenUntilMs = 0
+  openRouterHalfOpenProbeInFlight = false
+}
+
+export function isOpenRouterCircuitOpenNow(): boolean {
+  return Date.now() < openRouterCircuitOpenUntilMs || openRouterHalfOpenProbeInFlight
+}
+
+function tryEnterOpenRouterCircuit(hasGeminiBackup: boolean): {
+  allowed: boolean
+  isHalfOpenProbe: boolean
+} {
+  if (!hasGeminiBackup) {
+    return { allowed: true, isHalfOpenProbe: false }
+  }
+  const now = Date.now()
+  if (openRouterCircuitOpenUntilMs === 0) {
+    return { allowed: true, isHalfOpenProbe: false }
+  }
+  if (now < openRouterCircuitOpenUntilMs) {
+    return { allowed: false, isHalfOpenProbe: false }
+  }
+  // HALF-OPEN single-probe gate: let exactly 1 probe test OpenRouter while the other 99+ users stay on Gemini
+  if (openRouterHalfOpenProbeInFlight) {
+    return { allowed: false, isHalfOpenProbe: false }
+  }
+  openRouterHalfOpenProbeInFlight = true
+  return { allowed: true, isHalfOpenProbe: true }
+}
+
+function recordOpenRouterSuccess(): void {
+  openRouterConsecutiveFailures = 0
+  openRouterCircuitOpenUntilMs = 0
+  openRouterHalfOpenProbeInFlight = false
+}
+
+function recordOpenRouterFailure(
+  hasGeminiBackup: boolean,
+  wasHalfOpenProbe: boolean,
+  primaryModel: string,
+  errMsg: string
+): void {
+  openRouterConsecutiveFailures += 1
+  if (wasHalfOpenProbe) {
+    openRouterHalfOpenProbeInFlight = false
+  }
+  if (
+    hasGeminiBackup &&
+    (wasHalfOpenProbe || openRouterConsecutiveFailures >= OPENROUTER_CIRCUIT_FAILURE_THRESHOLD)
+  ) {
+    openRouterCircuitOpenUntilMs = Date.now() + OPENROUTER_CIRCUIT_COOLDOWN_MS
+    console.warn(
+      `[DUALAI-GATEWAY] OpenRouter circuit opened for ${OPENROUTER_CIRCUIT_COOLDOWN_MS / 1000}s after ${openRouterConsecutiveFailures} failure(s); routing directly to Gemini`
+    )
+  } else {
+    console.warn(
+      `[DUALAI-GATEWAY] OpenRouter 4-model chain exhausted (primary=${primaryModel}), ${hasGeminiBackup ? 'falling back to Gemini' : 'no fallback key'}: ${sanitizeErrorSecrets(errMsg)}`
+    )
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 interface CachedQuotaEntry {
   remainingSeconds: number
@@ -360,6 +455,30 @@ export function invalidateTranslateQuotaCache(userId?: string): void {
   } else {
     translateQuotaCache.clear()
   }
+}
+
+/**
+ * Feeds authoritative remainingSeconds directly from WebSocket quota metering into
+ * the /v1/translate cache so 100 concurrent active speakers avoid redundant DB reads.
+ */
+export function primeTranslateQuotaCache(
+  userId: string,
+  remainingSeconds: number,
+  subscriptionStatus: UserQuotaRecord['subscriptionStatus']
+): void {
+  if (remainingSeconds <= 0 || subscriptionStatus === 'canceled') {
+    translateQuotaCache.delete(userId)
+    return
+  }
+  if (!translateQuotaCache.has(userId) && translateQuotaCache.size >= MAX_QUOTA_CACHE_ENTRIES) {
+    const oldestKey = translateQuotaCache.keys().next().value
+    if (oldestKey) translateQuotaCache.delete(oldestKey)
+  }
+  translateQuotaCache.set(userId, {
+    remainingSeconds,
+    subscriptionStatus,
+    fetchedAtMs: Date.now()
+  })
 }
 
 async function getFastQuotaState(
@@ -382,7 +501,27 @@ async function getFastQuotaState(
       subscriptionStatus: cached.subscriptionStatus
     }
   }
-  const quota = await quotaStore.getOrCreateUserQuota(userId)
+  let quota: UserQuotaRecord
+  try {
+    quota = await quotaStore.getOrCreateUserQuota(userId)
+  } catch (err) {
+    if (
+      cached &&
+      now - cached.fetchedAtMs <= QUOTA_STALE_GRACE_MS &&
+      cached.remainingSeconds > 30 &&
+      cached.subscriptionStatus !== 'canceled'
+    ) {
+      console.warn(
+        '[DUALAI-GATEWAY] Quota store slow on /v1/translate; serving verified stale quota cache:',
+        err instanceof Error ? err.message : String(err)
+      )
+      return {
+        remainingSeconds: cached.remainingSeconds,
+        subscriptionStatus: cached.subscriptionStatus
+      }
+    }
+    throw err
+  }
   if (!translateQuotaCache.has(userId) && translateQuotaCache.size >= MAX_QUOTA_CACHE_ENTRIES) {
     const oldestKey = translateQuotaCache.keys().next().value
     if (oldestKey) translateQuotaCache.delete(oldestKey)
@@ -399,13 +538,23 @@ async function getFastQuotaState(
 }
 
 let cachedClientKey: string | null = null
+let cachedClientBaseUrl: string | null = null
 let cachedGenAiClient: GoogleGenAI | null = null
 const unavailableGeminiModels = new Set<string>()
 
-function getGenAiClient(apiKey: string): GoogleGenAI {
-  if (!cachedGenAiClient || cachedClientKey !== apiKey) {
-    cachedGenAiClient = new GoogleGenAI({ apiKey })
+function getGenAiClient(apiKey: string, baseUrl?: string | null): GoogleGenAI {
+  const normalizedBaseUrl = baseUrl || null
+  if (
+    !cachedGenAiClient ||
+    cachedClientKey !== apiKey ||
+    cachedClientBaseUrl !== normalizedBaseUrl
+  ) {
+    cachedGenAiClient = new GoogleGenAI({
+      apiKey,
+      ...(normalizedBaseUrl ? { httpOptions: { baseUrl: normalizedBaseUrl } } : {})
+    })
     cachedClientKey = apiKey
+    cachedClientBaseUrl = normalizedBaseUrl
   }
   return cachedGenAiClient
 }
@@ -520,20 +669,41 @@ async function streamOpenRouterChat(params: {
   prompt: string
   temperature: number
   maxTokens: number
+  ttftTimeoutMs?: number
+  streamTimeoutMs?: number
   clientSignal?: AbortSignal
+  hedgeAbortSignal?: AbortSignal
   isAborted: () => boolean
   onToken: (text: string) => void
 }): Promise<{ text: string; servedModel: string }> {
   const controller = new AbortController()
-  const onClientAbort = (): void => controller.abort()
+  const onExternalAbort = (): void => controller.abort()
   if (params.clientSignal) {
     if (params.clientSignal.aborted) {
       controller.abort()
     } else {
-      params.clientSignal.addEventListener('abort', onClientAbort, { once: true })
+      params.clientSignal.addEventListener('abort', onExternalAbort, { once: true })
     }
   }
-  const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
+  if (params.hedgeAbortSignal) {
+    if (params.hedgeAbortSignal.aborted) {
+      controller.abort()
+    } else {
+      params.hedgeAbortSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+
+  let receivedFirstToken = false
+  const ttftTimer = setTimeout(() => {
+    if (!receivedFirstToken) {
+      controller.abort()
+    }
+  }, params.ttftTimeoutMs ?? OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS)
+
+  const streamTimer = setTimeout(
+    () => controller.abort(),
+    params.streamTimeoutMs ?? OPENROUTER_TOTAL_STREAM_TIMEOUT_MS
+  )
 
   try {
     const requestPayload: Record<string, unknown> = {
@@ -600,6 +770,10 @@ async function streamOpenRouterChat(params: {
         }
         const deltaText = parsed.choices?.[0]?.delta?.content
         if (typeof deltaText === 'string' && deltaText.length > 0) {
+          if (!receivedFirstToken) {
+            receivedFirstToken = true
+            clearTimeout(ttftTimer)
+          }
           fullOutput += deltaText
           params.onToken(deltaText)
         }
@@ -613,14 +787,14 @@ async function streamOpenRouterChat(params: {
 
     try {
       while (true) {
-        if (params.isAborted()) {
+        if (params.isAborted() || controller.signal.aborted) {
           await reader.cancel().catch(() => undefined)
           break
         }
         const { done, value } = await reader.read()
         if (done) {
           sseBuffer += decoder.decode()
-          if (sseBuffer.trim().length > 0 && !params.isAborted()) {
+          if (sseBuffer.trim().length > 0 && !params.isAborted() && !controller.signal.aborted) {
             for (const trailingLine of sseBuffer.split(/\r?\n/)) {
               processSseLine(trailingLine)
             }
@@ -642,8 +816,10 @@ async function streamOpenRouterChat(params: {
 
     return { text: fullOutput, servedModel }
   } finally {
-    clearTimeout(timer)
-    params.clientSignal?.removeEventListener('abort', onClientAbort)
+    clearTimeout(ttftTimer)
+    clearTimeout(streamTimer)
+    params.clientSignal?.removeEventListener('abort', onExternalAbort)
+    params.hedgeAbortSignal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
@@ -666,7 +842,7 @@ async function callOpenRouterChatOnce(params: {
       params.clientSignal.addEventListener('abort', onClientAbort, { once: true })
     }
   }
-  const timer = setTimeout(() => controller.abort(), OPENROUTER_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS * 2)
 
   try {
     const requestPayload: Record<string, unknown> = {
@@ -709,6 +885,163 @@ async function callOpenRouterChatOnce(params: {
   }
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal, abortMessage: string): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new Error(abortMessage))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new Error(abortMessage))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
+async function streamGeminiCandidateChain(params: {
+  apiKey: string
+  baseUrl?: string | null
+  primaryModel: string
+  systemInstruction: string
+  prompt: string
+  ttftTimeoutMs?: number
+  streamTimeoutMs?: number
+  clientSignal?: AbortSignal
+  hedgeAbortSignal?: AbortSignal
+  isAborted: () => boolean
+  onToken: (text: string) => void
+}): Promise<{ text: string; servedModel: string }> {
+  const client = getGenAiClient(params.apiKey, params.baseUrl)
+  const rawCandidates = Array.from(
+    new Set([params.primaryModel, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'])
+  )
+  const filteredCandidates = rawCandidates.filter((m) => !unavailableGeminiModels.has(m))
+  const candidateModels = filteredCandidates.length > 0 ? filteredCandidates : rawCandidates
+
+  let lastModelErr: unknown = null
+  for (const modelName of candidateModels) {
+    if (params.isAborted() || params.clientSignal?.aborted || params.hedgeAbortSignal?.aborted) {
+      throw new Error('Gemini stream aborted')
+    }
+
+    const attemptController = new AbortController()
+    const onExternalAbort = (): void => attemptController.abort()
+    if (params.clientSignal) {
+      if (params.clientSignal.aborted) attemptController.abort()
+      else params.clientSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+    if (params.hedgeAbortSignal) {
+      if (params.hedgeAbortSignal.aborted) attemptController.abort()
+      else params.hedgeAbortSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+
+    let receivedFirstToken = false
+    const ttftTimer = setTimeout(() => {
+      if (!receivedFirstToken) {
+        attemptController.abort()
+      }
+    }, params.ttftTimeoutMs ?? GEMINI_TTFT_TIMEOUT_MS)
+
+    const streamTimer = setTimeout(
+      () => attemptController.abort(),
+      params.streamTimeoutMs ?? GEMINI_TOTAL_STREAM_TIMEOUT_MS
+    )
+
+    let attemptOutput = ''
+    try {
+      const isGemini3 = modelName.includes('gemini-3')
+      const stream = await raceWithAbort(
+        client.models.generateContentStream({
+          model: modelName,
+          contents: params.prompt,
+          config: {
+            systemInstruction: params.systemInstruction,
+            temperature: 0.1,
+            abortSignal: attemptController.signal,
+            ...(isGemini3 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {})
+          }
+        }),
+        attemptController.signal,
+        'Gemini stream timed out or aborted before first chunk'
+      )
+
+      const iterator = stream[Symbol.asyncIterator]()
+      while (true) {
+        if (params.isAborted() || attemptController.signal.aborted) {
+          break
+        }
+        const nextStep = await raceWithAbort(
+          iterator.next(),
+          attemptController.signal,
+          'Gemini stream timed out or aborted mid-stream'
+        )
+        if (nextStep.done) {
+          break
+        }
+        const text = nextStep.value?.text
+        if (text) {
+          if (!receivedFirstToken) {
+            receivedFirstToken = true
+            clearTimeout(ttftTimer)
+          }
+          attemptOutput += text
+          params.onToken(text)
+        }
+      }
+
+      if (params.hedgeAbortSignal?.aborted) {
+        throw new Error('Gemini hedge superseded by primary provider')
+      }
+      if (attemptController.signal.aborted && !params.clientSignal?.aborted && attemptOutput.trim().length === 0) {
+        throw new Error('Gemini stream timed out')
+      }
+      if (attemptOutput.trim().length === 0 && !params.isAborted()) {
+        throw new Error('Gemini returned empty translation stream')
+      }
+
+      return { text: attemptOutput, servedModel: modelName }
+    } catch (modelErr) {
+      lastModelErr = modelErr
+      if (params.hedgeAbortSignal?.aborted || params.clientSignal?.aborted || params.isAborted()) {
+        throw modelErr
+      }
+      if (attemptOutput.length > 0) {
+        // Partial tokens were already emitted on this model; let caller handle recovery
+        throw modelErr
+      }
+      const errText = modelErr instanceof Error ? modelErr.message : String(modelErr)
+      const isModelDeprecated =
+        errText.includes('404') ||
+        errText.includes('no longer available') ||
+        errText.includes('NOT_FOUND')
+      if (isModelDeprecated) {
+        unavailableGeminiModels.add(modelName)
+      }
+      const isRetryableModelErr =
+        isModelDeprecated || errText.includes('503') || errText.includes('timed out')
+      if (!isRetryableModelErr) {
+        throw modelErr
+      }
+    } finally {
+      clearTimeout(ttftTimer)
+      clearTimeout(streamTimer)
+      params.clientSignal?.removeEventListener('abort', onExternalAbort)
+      params.hedgeAbortSignal?.removeEventListener('abort', onExternalAbort)
+    }
+  }
+
+  throw lastModelErr || new Error('All Gemini candidate models failed')
+}
+
 export async function handleGeminiTranslateStream(params: {
   payload: TranslateProxyPayload
   res: ServerResponse
@@ -716,8 +1049,12 @@ export async function handleGeminiTranslateStream(params: {
   config: GatewayConfig
   quotaStore: QuotaStore
   rateLimiter?: GatewayRateLimiter
+  bulkhead?: TranslationBulkhead | DualTranslationBulkhead
 }): Promise<void> {
-  const { payload, res, user, config, quotaStore, rateLimiter } = params
+  const { payload, res, user, config, quotaStore, rateLimiter, bulkhead } = params
+  const activeBulkhead = bulkhead ?? defaultTranslationBulkhead
+  const isDualBulkhead = activeBulkhead instanceof DualTranslationBulkhead
+  const admissionPool = isDualBulkhead ? activeBulkhead.userAdmission : activeBulkhead
 
   // 1. Validate authoritative quota & subscription status
   const quotaState = await getFastQuotaState(user.userId, quotaStore)
@@ -841,6 +1178,49 @@ export async function handleGeminiTranslateStream(params: {
     glossaryEntries
   })
 
+  const clientAbortController = new AbortController()
+  const onResClose = (): void => {
+    if (!res.writableEnded) {
+      clientAbortController.abort()
+    }
+  }
+  res.on('close', onResClose)
+  const isClientDisconnected = (): boolean =>
+    clientAbortController.signal.aborted || res.destroyed || res.writableEnded
+
+  // Acquire per-user & global admission slot BEFORE sending SSE headers (+0ms on healthy load)
+  let releaseBulkheadSlot: (() => void) | null = null
+  try {
+    releaseBulkheadSlot = await admissionPool.acquire(user.userId, clientAbortController.signal)
+  } catch (bulkheadErr) {
+    res.removeListener('close', onResClose)
+    if (isClientDisconnected()) {
+      return
+    }
+    if (bulkheadErr instanceof BulkheadRejectedError) {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': String(bulkheadErr.retryAfterSec)
+      })
+      res.end(
+        JSON.stringify({
+          code: 'TRANSLATION_CONCURRENCY_LIMIT',
+          scope: bulkheadErr.scope,
+          message: bulkheadErr.message
+        })
+      )
+      return
+    }
+    res.writeHead(503, { 'Content-Type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        code: 'TRANSLATION_UNAVAILABLE',
+        message: 'Translation service is temporarily busy. Please retry shortly.'
+      })
+    )
+    return
+  }
+
   // 3. Begin Server-Sent Events stream with immediate header flush (0ms Node buffer delay)
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -854,39 +1234,34 @@ export async function handleGeminiTranslateStream(params: {
   const hasAnyTranslatorKey = Boolean(config.openRouterApiKey || config.geminiApiKey)
 
   if (!hasAnyTranslatorKey) {
-    if (config.nodeEnv === 'production') {
-      sendSseEvent(res, 'error', {
-        code: 'PROVIDER_NOT_CONFIGURED',
-        message: 'Translation provider is not configured on Gateway.'
+    try {
+      if (config.nodeEnv === 'production') {
+        sendSseEvent(res, 'error', {
+          code: 'PROVIDER_NOT_CONFIGURED',
+          message: 'Translation provider is not configured on Gateway.'
+        })
+        res.end()
+        return
+      }
+
+      // Non-production dev fallback stream when neither OPENROUTER_API_KEY nor GEMINI_API_KEY is set
+      const mockTranslation = `[Gateway Dev ${targetLang.toUpperCase()}] ${cleanSourceText}`
+      for (const part of mockTranslation.split(' ')) {
+        sendSseEvent(res, 'token', { text: `${part} ` })
+      }
+      sendSseEvent(res, 'done', {
+        provider: 'gateway-dev-mock',
+        remainingSeconds,
+        detectedSourceLang: sourceLang,
+        effectiveTargetLang: targetLang
       })
       res.end()
       return
-    }
-
-    // Non-production dev fallback stream when neither OPENROUTER_API_KEY nor GEMINI_API_KEY is set
-    const mockTranslation = `[Gateway Dev ${targetLang.toUpperCase()}] ${cleanSourceText}`
-    for (const part of mockTranslation.split(' ')) {
-      sendSseEvent(res, 'token', { text: `${part} ` })
-    }
-    sendSseEvent(res, 'done', {
-      provider: 'gateway-dev-mock',
-      remainingSeconds,
-      detectedSourceLang: sourceLang,
-      effectiveTargetLang: targetLang
-    })
-    res.end()
-    return
-  }
-
-  const clientAbortController = new AbortController()
-  const onResClose = (): void => {
-    if (!res.writableEnded) {
-      clientAbortController.abort()
+    } finally {
+      releaseBulkheadSlot?.()
+      res.removeListener('close', onResClose)
     }
   }
-  res.on('close', onResClose)
-  const isClientDisconnected = (): boolean =>
-    clientAbortController.signal.aborted || res.destroyed || res.writableEnded
 
   try {
     let lastError: unknown = null
@@ -897,173 +1272,341 @@ export async function handleGeminiTranslateStream(params: {
     let fullOutput = ''
     let emittedAnyPriorTokens = false
 
-    // Primary Path A: OpenRouter 4-Model Multi-Cloud Chain (paid from single OpenRouter balance)
-    // 1. Native 3-model failover in 1 HTTP call: [llama-4-scout, gpt-4.1-nano, mistral-small-3.2-24b]
-    // 2. Emergency 4th-model retry inside OpenRouter: meta-llama/llama-3.1-8b-instruct (Groq/Bedrock/CoreWeave)
-    if (activeTranslator === 'openrouter' && config.openRouterApiKey) {
-      let openRouterEmitted = false
-      const primaryChain = buildOpenRouterModelsChain(config.openRouterModel)
-      try {
-        const attemptResult = await streamOpenRouterChat({
-          apiKey: config.openRouterApiKey,
-          baseUrl: config.openRouterBaseUrl,
-          model: config.openRouterModel,
-          fallbackModels: primaryChain,
-          systemInstruction,
-          prompt,
-          temperature: 0.1,
-          maxTokens: payload.compactPrompt ? 256 : 512,
-          clientSignal: clientAbortController.signal,
-          isAborted: isClientDisconnected,
-          onToken: (text) => {
-            if (!emittedAnyPriorTokens) {
-              openRouterEmitted = true
-              sendSseEvent(res, 'token', { text })
+    // Primary Path A: OpenRouter 4-Model Multi-Cloud Chain + Sub-2s Hedged Request Router
+    // - Healthy path (<1200ms TTFT): 0 Gemini calls, +0.00ms added latency.
+    // - Slow OpenRouter (>1200ms TTFT): fires parallel Gemini hedge; first valid token wins & aborts loser.
+    // - Saturated OpenRouter pool (80/80 in flight): skips OpenRouter in 0ms directly to Gemini pool.
+    // - Circuit Breaker: 2 consecutive chain failures open circuit for 45s with HALF-OPEN single-probe gate.
+    const hasGeminiBackup = Boolean(config.geminiApiKey)
+    const openRouterPoolSaturated =
+      isDualBulkhead && hasGeminiBackup && activeBulkhead.openRouter.isGlobalSaturated()
+    let geminiAlreadyAttemptedAndFailed = false
+
+    if (activeTranslator === 'openrouter' && config.openRouterApiKey && !openRouterPoolSaturated) {
+      const circuitDecision = tryEnterOpenRouterCircuit(hasGeminiBackup)
+      if (circuitDecision.allowed) {
+        let releaseOrSlot: (() => void) | null = null
+        let orSlotBypassedToGemini = false
+        if (isDualBulkhead) {
+          try {
+            releaseOrSlot = await activeBulkhead.openRouter.acquire(
+              user.userId,
+              clientAbortController.signal
+            )
+          } catch (orBulkheadErr) {
+            if (hasGeminiBackup) {
+              orSlotBypassedToGemini = true
+            } else {
+              throw orBulkheadErr
             }
           }
-        })
-        if (isClientDisconnected()) {
-          return
         }
-        if (attemptResult.text.trim().length > 0) {
-          fullOutput = attemptResult.text
-          usedBackend = 'openrouter'
-          usedModel = attemptResult.servedModel
-          succeeded = true
-        } else {
-          throw new Error('OpenRouter returned empty translation stream')
-        }
-      } catch (primaryOpenRouterErr) {
-        if (isClientDisconnected()) {
-          return
-        }
-        if (openRouterEmitted) {
-          emittedAnyPriorTokens = true
-        }
-        lastError = primaryOpenRouterErr
-        const primaryErrMsg =
-          primaryOpenRouterErr instanceof Error
-            ? primaryOpenRouterErr.message
-            : String(primaryOpenRouterErr)
 
-        // Attempt 2: Emergency retry inside OpenRouter using Groq/Bedrock/CoreWeave Llama 3.1 8B
-        // (3x cheaper, 500+ tok/s, zero Gemini billing dependency)
-        if (!openRouterEmitted && config.openRouterModel !== OPENROUTER_EMERGENCY_MODEL) {
-          try {
-            const emergencyResult = await streamOpenRouterChat({
-              apiKey: config.openRouterApiKey,
-              baseUrl: config.openRouterBaseUrl,
-              model: OPENROUTER_EMERGENCY_MODEL,
-              systemInstruction,
-              prompt,
-              temperature: 0.1,
-              maxTokens: payload.compactPrompt ? 256 : 512,
-              clientSignal: clientAbortController.signal,
-              isAborted: isClientDisconnected,
-              onToken: (text) => {
-                if (!emittedAnyPriorTokens) {
+        let openRouterOutcomeRecorded = false
+        let hedgeTimer: ReturnType<typeof setTimeout> | null = null
+        const orHedgeAbort = new AbortController()
+        const geminiHedgeAbort = new AbortController()
+        type HedgeOutcome =
+          | { ok: true; text: string; model: string }
+          | { ok: false; error: unknown; emittedPartial: boolean }
+        const raceState: {
+          winner: 'none' | 'openrouter' | 'gemini'
+          geminiHedgePromise: Promise<HedgeOutcome> | null
+        } = {
+          winner: 'none',
+          geminiHedgePromise: null
+        }
+        const getWinner = (): 'none' | 'openrouter' | 'gemini' => raceState.winner
+
+        try {
+          if (!orSlotBypassedToGemini) {
+            if (hasGeminiBackup && config.openRouterHedgeDelayMs > 0) {
+              hedgeTimer = setTimeout(() => {
+                hedgeTimer = null
+                if (raceState.winner !== 'none' || isClientDisconnected() || !config.geminiApiKey) {
+                  return
+                }
+                raceState.geminiHedgePromise = (async (): Promise<HedgeOutcome> => {
+                  let releaseGemSlot: (() => void) | null = null
+                  let hedgeEmitted = false
+                  try {
+                    if (isDualBulkhead) {
+                      releaseGemSlot = await activeBulkhead.gemini.acquire(
+                        user.userId,
+                        geminiHedgeAbort.signal
+                      )
+                    }
+                    const gemRes = await streamGeminiCandidateChain({
+                      apiKey: config.geminiApiKey!,
+                      baseUrl: config.geminiBaseUrl,
+                      primaryModel: config.geminiModel,
+                      systemInstruction,
+                      prompt,
+                      clientSignal: clientAbortController.signal,
+                      hedgeAbortSignal: geminiHedgeAbort.signal,
+                      isAborted: () => isClientDisconnected() || raceState.winner === 'openrouter',
+                      onToken: (text) => {
+                        if (raceState.winner === 'openrouter' || emittedAnyPriorTokens) return
+                        if (raceState.winner === 'none') {
+                          raceState.winner = 'gemini'
+                          orHedgeAbort.abort()
+                        }
+                        hedgeEmitted = true
+                        sendSseEvent(res, 'token', { text })
+                      }
+                    })
+                    if (raceState.winner === 'openrouter' || gemRes.text.trim().length === 0) {
+                      return {
+                        ok: false,
+                        error: new Error('Gemini hedge superseded or empty'),
+                        emittedPartial: hedgeEmitted
+                      }
+                    }
+                    return { ok: true, text: gemRes.text, model: gemRes.servedModel }
+                  } catch (hedgeErr) {
+                    return { ok: false, error: hedgeErr, emittedPartial: hedgeEmitted }
+                  } finally {
+                    releaseGemSlot?.()
+                  }
+                })()
+              }, config.openRouterHedgeDelayMs)
+            }
+
+            let openRouterEmitted = false
+            const primaryChain = buildOpenRouterModelsChain(config.openRouterModel)
+            try {
+              const attemptResult = await streamOpenRouterChat({
+                apiKey: config.openRouterApiKey,
+                baseUrl: config.openRouterBaseUrl,
+                model: config.openRouterModel,
+                fallbackModels: primaryChain,
+                systemInstruction,
+                prompt,
+                temperature: 0.1,
+                maxTokens: payload.compactPrompt ? 256 : 512,
+                ttftTimeoutMs: OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS,
+                streamTimeoutMs: OPENROUTER_TOTAL_STREAM_TIMEOUT_MS,
+                clientSignal: clientAbortController.signal,
+                hedgeAbortSignal: orHedgeAbort.signal,
+                isAborted: () => isClientDisconnected() || raceState.winner === 'gemini',
+                onToken: (text) => {
+                  if (raceState.winner === 'gemini' || emittedAnyPriorTokens) return
+                  if (raceState.winner === 'none') {
+                    raceState.winner = 'openrouter'
+                    if (hedgeTimer) {
+                      clearTimeout(hedgeTimer)
+                      hedgeTimer = null
+                    }
+                    geminiHedgeAbort.abort()
+                  }
                   openRouterEmitted = true
                   sendSseEvent(res, 'token', { text })
                 }
+              })
+              if (isClientDisconnected()) {
+                return
               }
-            })
-            if (isClientDisconnected()) {
-              return
-            }
-            if (emergencyResult.text.trim().length > 0) {
-              fullOutput = emergencyResult.text
-              usedBackend = 'openrouter'
-              usedModel = emergencyResult.servedModel
-              succeeded = true
-            }
-          } catch (emergencyErr) {
-            if (isClientDisconnected()) {
-              return
-            }
-            lastError = emergencyErr
-          }
-        }
+              if (raceState.winner !== 'gemini' && attemptResult.text.trim().length > 0) {
+                if (hedgeTimer) {
+                  clearTimeout(hedgeTimer)
+                  hedgeTimer = null
+                }
+                geminiHedgeAbort.abort()
+                recordOpenRouterSuccess()
+                openRouterOutcomeRecorded = true
+                fullOutput = attemptResult.text
+                usedBackend = 'openrouter'
+                usedModel = attemptResult.servedModel
+                succeeded = true
+              } else if (raceState.winner === 'gemini') {
+                throw new Error('OpenRouter exceeded hedge delay; Gemini won TTFT race')
+              } else {
+                throw new Error('OpenRouter returned empty translation stream')
+              }
+            } catch (primaryOpenRouterErr) {
+              if (isClientDisconnected()) {
+                return
+              }
+              if (openRouterEmitted) {
+                emittedAnyPriorTokens = true
+              }
+              lastError = primaryOpenRouterErr
+              const primaryErrMsg =
+                primaryOpenRouterErr instanceof Error
+                  ? primaryOpenRouterErr.message
+                  : String(primaryOpenRouterErr)
 
-        if (!succeeded) {
-          console.warn(
-            `[DUALAI-GATEWAY] OpenRouter 4-model chain exhausted (primary=${config.openRouterModel}), ${config.geminiApiKey ? 'falling back to Gemini' : 'no fallback key'}: ${sanitizeErrorSecrets(primaryErrMsg)}`
-          )
-          // If explicit TRANSLATION_PROVIDER=openrouter with no Gemini key, rethrow directly
-          if (!config.geminiApiKey) {
-            throw lastError
+              // Attempt 2: Emergency retry inside OpenRouter (Llama 3.1 8B) ONLY if neither provider
+              // has emitted tokens yet and a Gemini hedge has not already taken over.
+              if (
+                raceState.winner === 'none' &&
+                !raceState.geminiHedgePromise &&
+                !openRouterEmitted &&
+                config.openRouterModel !== OPENROUTER_EMERGENCY_MODEL
+              ) {
+                if (/429|502|503/.test(primaryErrMsg)) {
+                  const jitterMs = 60 + Math.floor(Math.random() * 100)
+                  await sleepWithAbort(jitterMs, clientAbortController.signal)
+                  if (isClientDisconnected()) {
+                    return
+                  }
+                }
+                if (raceState.winner === 'none') {
+                  try {
+                    const emergencyResult = await streamOpenRouterChat({
+                      apiKey: config.openRouterApiKey,
+                      baseUrl: config.openRouterBaseUrl,
+                      model: OPENROUTER_EMERGENCY_MODEL,
+                      systemInstruction,
+                      prompt,
+                      temperature: 0.1,
+                      maxTokens: payload.compactPrompt ? 256 : 512,
+                      ttftTimeoutMs: OPENROUTER_EMERGENCY_TTFT_TIMEOUT_MS,
+                      streamTimeoutMs: OPENROUTER_TOTAL_STREAM_TIMEOUT_MS,
+                      clientSignal: clientAbortController.signal,
+                      hedgeAbortSignal: orHedgeAbort.signal,
+                      isAborted: () => isClientDisconnected() || raceState.winner === 'gemini',
+                      onToken: (text) => {
+                        if (raceState.winner === 'gemini' || emittedAnyPriorTokens) return
+                        if (raceState.winner === 'none') {
+                          raceState.winner = 'openrouter'
+                          if (hedgeTimer) {
+                            clearTimeout(hedgeTimer)
+                            hedgeTimer = null
+                          }
+                          geminiHedgeAbort.abort()
+                        }
+                        openRouterEmitted = true
+                        sendSseEvent(res, 'token', { text })
+                      }
+                    })
+                    if (isClientDisconnected()) {
+                      return
+                    }
+                    if (getWinner() !== 'gemini' && emergencyResult.text.trim().length > 0) {
+                      if (hedgeTimer) {
+                        clearTimeout(hedgeTimer)
+                        hedgeTimer = null
+                      }
+                      geminiHedgeAbort.abort()
+                      recordOpenRouterSuccess()
+                      openRouterOutcomeRecorded = true
+                      fullOutput = emergencyResult.text
+                      usedBackend = 'openrouter'
+                      usedModel = emergencyResult.servedModel
+                      succeeded = true
+                    }
+                  } catch (emergencyErr) {
+                    if (isClientDisconnected()) {
+                      return
+                    }
+                    lastError = emergencyErr
+                  }
+                }
+              }
+
+              // Release OpenRouter bulkhead slot before awaiting any in-flight Gemini hedge
+              releaseOrSlot?.()
+              releaseOrSlot = null
+
+              if (!succeeded && raceState.geminiHedgePromise) {
+                const hedgeRes = await raceState.geminiHedgePromise
+                if (isClientDisconnected()) {
+                  return
+                }
+                if (hedgeRes.ok) {
+                  recordOpenRouterFailure(
+                    hasGeminiBackup,
+                    circuitDecision.isHalfOpenProbe,
+                    config.openRouterModel,
+                    primaryErrMsg
+                  )
+                  openRouterOutcomeRecorded = true
+                  fullOutput = hedgeRes.text
+                  usedBackend = 'gemini'
+                  usedModel = hedgeRes.model
+                  succeeded = true
+                } else {
+                  if (hedgeRes.emittedPartial) {
+                    emittedAnyPriorTokens = true
+                  } else {
+                    geminiAlreadyAttemptedAndFailed = true
+                  }
+                  lastError = hedgeRes.error || lastError
+                }
+              }
+
+              if (!succeeded) {
+                recordOpenRouterFailure(
+                  hasGeminiBackup,
+                  circuitDecision.isHalfOpenProbe,
+                  config.openRouterModel,
+                  primaryErrMsg
+                )
+                openRouterOutcomeRecorded = true
+                if (!hasGeminiBackup) {
+                  throw lastError
+                }
+              }
+            }
+          }
+        } finally {
+          if (hedgeTimer) {
+            clearTimeout(hedgeTimer)
+            hedgeTimer = null
+          }
+          if (!succeeded && raceState.winner !== 'gemini') {
+            geminiHedgeAbort.abort()
+          }
+          releaseOrSlot?.()
+          if (circuitDecision.isHalfOpenProbe && !openRouterOutcomeRecorded) {
+            openRouterHalfOpenProbeInFlight = false
           }
         }
       }
     }
 
-    // Path B: Gemini (Primary when TRANSLATION_PROVIDER=gemini / no OpenRouter key, or automatic fallback)
-    if (!succeeded && !isClientDisconnected() && config.geminiApiKey) {
-      const client = getGenAiClient(config.geminiApiKey)
-      const rawCandidates = Array.from(
-        new Set([
-          config.geminiModel,
-          'gemini-3.5-flash-lite',
-          'gemini-2.5-flash-lite',
-          'gemini-3.8-flash'
-        ])
-      )
-      const filteredCandidates = rawCandidates.filter((m) => !unavailableGeminiModels.has(m))
-      const candidateModels = filteredCandidates.length > 0 ? filteredCandidates : rawCandidates
-
-      for (const modelName of candidateModels) {
-        if (isClientDisconnected()) return
-        let attemptOutput = ''
-        try {
-          const isGemini3 = modelName.includes('gemini-3')
-          const stream = await client.models.generateContentStream({
-            model: modelName,
-            contents: prompt,
-            config: {
-              systemInstruction,
-              temperature: 0.1,
-              ...(isGemini3 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {})
-            }
-          })
-
-          for await (const chunk of stream) {
-            if (isClientDisconnected()) break
-            const text = chunk.text
-            if (text) {
-              attemptOutput += text
-              if (!emittedAnyPriorTokens) {
-                sendSseEvent(res, 'token', { text })
-              }
-            }
-          }
-
-          if (isClientDisconnected()) return
-
-          fullOutput = attemptOutput
-          if (emittedAnyPriorTokens && fullOutput.trim().length > 0) {
-            sendSseEvent(res, 'replace', { text: fullOutput })
-          }
-          usedBackend = 'gemini'
-          usedModel = modelName
-          succeeded = true
-          break
-        } catch (modelErr) {
-          if (attemptOutput.length > 0) {
-            emittedAnyPriorTokens = true
-          }
-          lastError = modelErr
-          const errText = modelErr instanceof Error ? modelErr.message : String(modelErr)
-          const isModelDeprecated =
-            errText.includes('404') ||
-            errText.includes('no longer available') ||
-            errText.includes('NOT_FOUND')
-          if (isModelDeprecated) {
-            unavailableGeminiModels.add(modelName)
-          }
-          const isRetryableModelErr = isModelDeprecated || errText.includes('503')
-          if (!isRetryableModelErr) {
-            throw modelErr
-          }
+    // Path B: Gemini (Primary when TRANSLATION_PROVIDER=gemini / no OpenRouter key, circuit OPEN, or fallback)
+    if (
+      !succeeded &&
+      !geminiAlreadyAttemptedAndFailed &&
+      !isClientDisconnected() &&
+      config.geminiApiKey
+    ) {
+      let releaseGemSlot: (() => void) | null = null
+      try {
+        if (isDualBulkhead) {
+          releaseGemSlot = await activeBulkhead.gemini.acquire(
+            user.userId,
+            clientAbortController.signal
+          )
         }
+        const gemResult = await streamGeminiCandidateChain({
+          apiKey: config.geminiApiKey,
+          baseUrl: config.geminiBaseUrl,
+          primaryModel: config.geminiModel,
+          systemInstruction,
+          prompt,
+          clientSignal: clientAbortController.signal,
+          isAborted: isClientDisconnected,
+          onToken: (text) => {
+            if (!emittedAnyPriorTokens) {
+              sendSseEvent(res, 'token', { text })
+            }
+          }
+        })
+        if (isClientDisconnected()) return
+        fullOutput = gemResult.text
+        if (emittedAnyPriorTokens && fullOutput.trim().length > 0) {
+          sendSseEvent(res, 'replace', { text: fullOutput })
+        }
+        usedBackend = 'gemini'
+        usedModel = gemResult.servedModel
+        succeeded = true
+      } catch (gemErr) {
+        lastError = gemErr
+      } finally {
+        releaseGemSlot?.()
       }
     }
 
@@ -1106,7 +1649,7 @@ export async function handleGeminiTranslateStream(params: {
             clientSignal: clientAbortController.signal
           })
         } else if (config.geminiApiKey) {
-          const client = getGenAiClient(config.geminiApiKey)
+          const client = getGenAiClient(config.geminiApiKey, config.geminiBaseUrl)
           const isCorrectiveGemini3 = usedModel.includes('gemini-3')
           const correctiveResponse = await client.models.generateContent({
             model: usedModel,
@@ -1168,6 +1711,7 @@ export async function handleGeminiTranslateStream(params: {
     })
     res.end()
   } finally {
+    releaseBulkheadSlot?.()
     res.removeListener('close', onResClose)
   }
 }

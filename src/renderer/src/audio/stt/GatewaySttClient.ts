@@ -661,10 +661,15 @@ export class GatewaySttClient {
   }
 
   private handleMessage(event: MessageEvent): void {
+    this.lastServerActivityAtMs = Date.now()
     if (typeof event.data !== 'string') return
 
     try {
       const data = JSON.parse(event.data) as RelayedGatewayMessage
+
+      if (data.type === 'keepalive_ack') {
+        return
+      }
 
       if (data.type === 'dualai_quota') {
         if (data.provider === 'soniox-stt') {
@@ -869,34 +874,56 @@ export class GatewaySttClient {
 
   private handleReconnection(reason: string): void {
     if (this.isManuallyClosed) return
-    if (this.reconnectAttempts >= this.config.reconnectMaxAttempts) {
-      this.clearPendingReconnectQueue()
-      this.updateState('error', `Max reconnects exceeded: ${reason}`)
-      this.callbacks.onError(new Error(`Gateway WebSocket failed after retries: ${reason}`))
-      return
-    }
 
     this.reconnectAttempts++
+    // Never permanently give up on transient network/Supabase outages during an active live session:
+    // drop stale buffered audio once past reconnectMaxAttempts to bound memory, then continue capped 5s retries.
+    if (this.reconnectAttempts > this.config.reconnectMaxAttempts) {
+      this.clearPendingReconnectQueue()
+    }
+    const cappedExponent = Math.min(this.reconnectAttempts - 1, 5)
     const delay =
-      Math.min(5000, this.config.reconnectBaseDelayMs * Math.pow(1.5, this.reconnectAttempts - 1)) +
-      Math.floor(Math.random() * 200)
+      Math.min(5000, this.config.reconnectBaseDelayMs * Math.pow(1.5, cappedExponent)) +
+      Math.floor(Math.random() * 350)
 
-    this.updateState(
-      'reconnecting',
-      `Attempt ${this.reconnectAttempts}/${this.config.reconnectMaxAttempts}`
-    )
+    this.updateState('reconnecting', `Reconnecting (attempt ${this.reconnectAttempts}): ${reason}`)
     this.clearReconnectTimer()
     this.reconnectTimer = setTimeout(() => this.connect(), delay)
   }
 
   private lastKeepaliveSentAtMs: number = 0
+  private lastServerActivityAtMs: number = 0
 
   private startKeepalive(): void {
     this.stopKeepalive()
-    this.lastKeepaliveSentAtMs = Date.now()
+    const startedAt = Date.now()
+    this.lastKeepaliveSentAtMs = startedAt
+    this.lastServerActivityAtMs = startedAt
     this.keepaliveTimer = setInterval(() => {
       if (this.socket && this.socket.readyState === WebSocket.OPEN) {
         const now = Date.now()
+        // Detect half-open zombie TCP sockets (no server tokens or keepalive_ack for > 28s)
+        // and force a clean reconnect instead of silently sending audio into a dead connection.
+        if (now - this.lastServerActivityAtMs > 28_000) {
+          console.warn('[DUALAI-STT] Gateway WebSocket heartbeat timeout (zombie socket); forcing reconnect')
+          // Detach immediately: a blackholed socket would sit in CLOSING for ~60s before onclose fires.
+          const deadSocket = this.socket
+          this.stopKeepalive()
+          deadSocket.onopen = null
+          deadSocket.onmessage = null
+          deadSocket.onerror = null
+          deadSocket.onclose = null
+          this.socket = null
+          try {
+            deadSocket.close(4000, 'Heartbeat timeout')
+          } catch {
+            // ignore close error
+          }
+          this.sonioxAssembler.flushActiveTurn({ promoteInterim: true })
+          this.sonioxAssembler.reset()
+          this.handleReconnection('Gateway heartbeat timeout')
+          return
+        }
         const minIntervalMs = this.isDeepgramProvider() ? 5000 : 10000
         if (now - this.lastKeepaliveSentAtMs < minIntervalMs - 250) {
           return

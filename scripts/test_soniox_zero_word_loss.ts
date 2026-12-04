@@ -214,6 +214,7 @@ async function run(): Promise<void> {
       ws401.on('close', (code) => resolve(code))
     })
     assert.equal(closeCode401, 4011, 'Soniox 401 error must detach upstream and close client with 4011')
+    await sleep(60)
     assert.equal(activeUpstreams, 0, 'Upstream socket must be detached on 401')
   } finally {
     await gw.close()

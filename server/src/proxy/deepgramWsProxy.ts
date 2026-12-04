@@ -18,7 +18,11 @@ import { GatewayConfig } from '../config.js'
 import { AuthenticatedUser } from '../security/authVerifier.js'
 import { GatewayRateLimiter } from '../security/rateLimiter.js'
 import { QuotaStore } from '../quota/quotaStore.js'
+import { primeTranslateQuotaCache } from './geminiStreamProxy.js'
+import { trackQuotaFlush } from '../quota/pendingFlushes.js'
 import { normalizeGlossaryTerms } from './sonioxWsProxy.js'
+
+const MAX_CONSECUTIVE_QUOTA_SYNC_ERRORS = 12
 
 const WS_CLOSE_QUOTA_EXHAUSTED = 4002
 const WS_CLOSE_CONCURRENCY_LIMIT = 4003
@@ -179,6 +183,8 @@ export async function handleSttWebSocketProxy(params: {
     clientSocket.close(WS_CLOSE_QUOTA_EXHAUSTED, 'QUOTA_EXHAUSTED')
     return
   }
+
+  primeTranslateQuotaCache(user.userId, quota.remainingSeconds, quota.subscriptionStatus)
 
   // Enforce strict single-stream concurrent session cap (listen-only system audio architecture)
   const maxSockets = quota.maxConcurrentSessions
@@ -441,6 +447,17 @@ export async function handleSttWebSocketProxy(params: {
     })
   }
 
+  const safeMeterChannel = ['system', 'mic', 'bilateral', 'app'].includes(channelMode)
+    ? channelMode
+    : 'system'
+  const flushIntervalMs = Math.max(1000, config.quotaMeterIntervalMs)
+  const tickIntervalMs = Math.min(5000, flushIntervalMs)
+  let lastFlushTimestamp = Date.now()
+  let lastKnownRemainingSeconds = quota.remainingSeconds
+  let isMetering = false
+  let pendingMeteredSeconds = 0
+  let consecutiveQuotaSyncErrors = 0
+
   const cleanup = (closeCode?: number, closeReason?: string): void => {
     if (cleanedUp) return
     cleanedUp = true
@@ -449,6 +466,29 @@ export async function handleSttWebSocketProxy(params: {
       clearInterval(meterTimer)
       meterTimer = null
     }
+
+    if (closeCode !== WS_CLOSE_QUOTA_EXHAUSTED) {
+      if (receivedAudioInWindow) {
+        receivedAudioInWindow = false
+        const finalElapsedSec = Math.max(1, Math.round((Date.now() - lastMeterTimestamp) / 1000))
+        pendingMeteredSeconds += finalElapsedSec
+      }
+      if (pendingMeteredSeconds > 0) {
+        const finalSecondsToDeduct = pendingMeteredSeconds
+        pendingMeteredSeconds = 0
+        void trackQuotaFlush(quotaStore
+          .deductSeconds(user.userId, sessionId, finalSecondsToDeduct, safeMeterChannel))
+          .then((updated) => {
+            primeTranslateQuotaCache(
+              user.userId,
+              updated.remainingSeconds,
+              updated.exhausted ? 'exhausted' : quota.subscriptionStatus
+            )
+          })
+          .catch(() => undefined)
+      }
+    }
+
     detachAndCloseUpstream('Proxy session closed')
     rateLimiter.releaseSession(user.userId, sessionId)
 
@@ -475,11 +515,7 @@ export async function handleSttWebSocketProxy(params: {
     )
   }
 
-  // Authoritative server-side quota metering loop (bills active speech windows only)
-  const intervalMs = Math.max(1000, config.quotaMeterIntervalMs)
-  let isMetering = false
-  let pendingMeteredSeconds = 0
-  let consecutiveQuotaSyncErrors = 0
+  // Authoritative server-side quota metering loop (samples speech at <=5s precision, batches DB flushes)
   meterTimer = setInterval(async () => {
     if (cleanedUp) return
     const now = Date.now()
@@ -492,7 +528,13 @@ export async function handleSttWebSocketProxy(params: {
     }
 
     if (isMetering || pendingMeteredSeconds <= 0) return
+
+    const nearExhaustion = lastKnownRemainingSeconds - pendingMeteredSeconds <= 30
+    const flushDue = now - lastFlushTimestamp >= flushIntervalMs
+    if (!nearExhaustion && !flushDue) return
+
     isMetering = true
+    lastFlushTimestamp = now
     const secondsToDeduct = pendingMeteredSeconds
     pendingMeteredSeconds = 0
 
@@ -501,9 +543,15 @@ export async function handleSttWebSocketProxy(params: {
         user.userId,
         sessionId,
         secondsToDeduct,
-        ['system', 'mic', 'bilateral', 'app'].includes(channelMode) ? channelMode : 'system'
+        safeMeterChannel
       )
       consecutiveQuotaSyncErrors = 0
+      lastKnownRemainingSeconds = updated.remainingSeconds
+      primeTranslateQuotaCache(
+        user.userId,
+        updated.remainingSeconds,
+        updated.exhausted ? 'exhausted' : quota.subscriptionStatus
+      )
 
       if (clientSocket.readyState === WebSocket.OPEN) {
         clientSocket.send(
@@ -532,13 +580,13 @@ export async function handleSttWebSocketProxy(params: {
     } catch {
       pendingMeteredSeconds += secondsToDeduct
       consecutiveQuotaSyncErrors += 1
-      if (consecutiveQuotaSyncErrors >= 3) {
+      if (consecutiveQuotaSyncErrors >= MAX_CONSECUTIVE_QUOTA_SYNC_ERRORS) {
         cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_SYNC_ERROR')
       }
     } finally {
       isMetering = false
     }
-  }, intervalMs)
+  }, tickIntervalMs)
 
   clientSocket.on('message', (data: RawData, isBinary: boolean) => {
     if (cleanedUp) return
@@ -607,6 +655,14 @@ export async function handleSttWebSocketProxy(params: {
       }
 
       if (ctrl === 'keepalive') {
+        // Always acknowledge client liveness ($0 upstream cost) so the client heartbeat watchdog never false-triggers
+        if (clientSocket.readyState === WebSocket.OPEN) {
+          try {
+            clientSocket.send(JSON.stringify({ type: 'keepalive_ack' }))
+          } catch {
+            // ignore send error
+          }
+        }
         // Only forward KeepAlive while upstream is actively warm (absorbed silently when hibernated)
         if (
           upstreamSocket &&

@@ -2651,8 +2651,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     let cancelled = false
 
-    const checkActiveDeviceSession = async (): Promise<void> => {
+    let lastCheckAtMs = 0
+    const checkActiveDeviceSession = async (force: boolean = false): Promise<void> => {
       if (cancelled || document.hidden) return
+      const now = Date.now()
+      if (!force && now - lastCheckAtMs < 3_000) return
+      lastCheckAtMs = now
       const current = authSessionRef.current
       if (!current?.accessToken) return
       try {
@@ -2685,9 +2689,17 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    const intervalTimer = setInterval(() => {
-      void checkActiveDeviceSession()
-    }, 15_000)
+    // Jittered 45-55s interval prevents 100+ clients from polling /v1/auth/session-status in lockstep
+    // (active live sessions already receive instant server-push 4009 SESSION_SUPERSEDED over WebSocket)
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null
+    const scheduleNextSessionPoll = (): void => {
+      if (cancelled) return
+      const jitteredDelayMs = 45_000 + Math.floor(Math.random() * 10_000)
+      pollTimeout = setTimeout(() => {
+        void checkActiveDeviceSession().finally(scheduleNextSessionPoll)
+      }, jitteredDelayMs)
+    }
+    scheduleNextSessionPoll()
 
     const onWindowFocus = (): void => {
       void checkActiveDeviceSession()
@@ -2696,7 +2708,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     return () => {
       cancelled = true
-      clearInterval(intervalTimer)
+      if (pollTimeout) clearTimeout(pollTimeout)
       window.removeEventListener('focus', onWindowFocus)
     }
   }, [authSession?.accessToken, handleSessionSuperseded])
@@ -3364,7 +3376,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [])
 
-  // 15-second live Zero-Trust Gateway roundtrip telemetry ping (pauses when hidden to protect office NATs)
+  // 45-55-second jittered live Zero-Trust Gateway roundtrip telemetry ping (pauses when hidden to protect office NATs)
   useEffect(() => {
     let active = true
     const measurePing = async () => {
@@ -3391,13 +3403,19 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     void measurePing()
-    const pollInterval = setInterval(() => {
-      void measurePing()
-    }, 15_000)
+    let pingTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleNextPing = (): void => {
+      if (!active) return
+      const jitteredDelayMs = 45_000 + Math.floor(Math.random() * 10_000)
+      pingTimer = setTimeout(() => {
+        void measurePing().finally(scheduleNextPing)
+      }, jitteredDelayMs)
+    }
+    scheduleNextPing()
 
     return () => {
       active = false
-      clearInterval(pollInterval)
+      if (pingTimer) clearTimeout(pingTimer)
     }
   }, [latencyMode])
 
