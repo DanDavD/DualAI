@@ -1,6 +1,6 @@
 {
   "name": "dualai",
-  "version": "1.2.12",
+  "version": "1.2.13",
   "description": "Cross-platform real-time voice, text, and screen translation tool tailored for interpreters and specialized professionals (Medical, Legal, Call Center).",
   "main": "./out/main/index.js",
   "author": "DanDavD",
