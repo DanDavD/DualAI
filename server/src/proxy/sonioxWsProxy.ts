@@ -17,13 +17,25 @@
  */
 
 import crypto from 'node:crypto'
+import https from 'node:https'
 import { IncomingMessage } from 'node:http'
 import { WebSocket, RawData } from 'ws'
 import { GatewayConfig, SonioxTranslationMode } from '../config.js'
 import { AuthenticatedUser } from '../security/authVerifier.js'
 import { GatewayRateLimiter } from '../security/rateLimiter.js'
 import { QuotaStore } from '../quota/quotaStore.js'
+import { primeTranslateQuotaCache } from './geminiStreamProxy.js'
+import { trackQuotaFlush } from '../quota/pendingFlushes.js'
 import { SonioxSessionTelemetry } from '../telemetry/sonioxTelemetryRecorder.js'
+
+const sharedSonioxTlsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 256,
+  maxFreeSockets: 64,
+  maxCachedSessions: 256
+})
+const MAX_CONSECUTIVE_QUOTA_SYNC_ERRORS = 12
 
 const WS_CLOSE_QUOTA_EXHAUSTED = 4002
 const WS_CLOSE_CONCURRENCY_LIMIT = 4003
@@ -232,6 +244,8 @@ export async function handleSonioxWebSocketProxy(params: {
     return
   }
 
+  primeTranslateQuotaCache(user.userId, quota.remainingSeconds, quota.subscriptionStatus)
+
   // Enforce strict single-stream concurrent session cap (1 Soniox stream per user session).
   // If the same authenticated device session is reconnecting (e.g. mid-live mode/language switch
   // or Wi-Fi recovery), cleanly evict its stale socket before rejecting with 4003.
@@ -433,7 +447,9 @@ export async function handleSonioxWebSocketProxy(params: {
     const sock = new WebSocket(sonioxWsUrl, {
       headers: {
         Authorization: `Bearer ${config.sonioxApiKey}`
-      }
+      },
+      handshakeTimeout: 8000,
+      ...(sonioxWsUrl.startsWith('wss://') ? { agent: sharedSonioxTlsAgent } : {})
     })
     upstreamSocket = sock
     upstreamReady = false
@@ -597,6 +613,17 @@ export async function handleSonioxWebSocketProxy(params: {
     })
   }
 
+  const safeMeterChannel = ['system', 'mic', 'bilateral', 'app'].includes(channelMode)
+    ? channelMode
+    : 'system'
+  const flushIntervalMs = Math.max(1000, config.quotaMeterIntervalMs)
+  const tickIntervalMs = Math.min(5000, flushIntervalMs)
+  let lastFlushTimestamp = Date.now()
+  let lastKnownRemainingSeconds = quota.remainingSeconds
+  let isMetering = false
+  let pendingMeteredSeconds = 0
+  let consecutiveQuotaSyncErrors = 0
+
   const cleanup = (closeCode?: number, closeReason?: string): void => {
     if (cleanedUp) return
     cleanedUp = true
@@ -605,6 +632,30 @@ export async function handleSonioxWebSocketProxy(params: {
       clearInterval(meterTimer)
       meterTimer = null
     }
+
+    if (closeCode !== WS_CLOSE_QUOTA_EXHAUSTED) {
+      if (receivedAudioInWindow) {
+        receivedAudioInWindow = false
+        const finalElapsedSec = Math.max(1, Math.round((Date.now() - lastMeterTimestamp) / 1000))
+        pendingMeteredSeconds += finalElapsedSec
+      }
+      if (pendingMeteredSeconds > 0) {
+        const finalSecondsToDeduct = pendingMeteredSeconds
+        pendingMeteredSeconds = 0
+        void trackQuotaFlush(quotaStore
+          .deductSeconds(user.userId, sessionId, finalSecondsToDeduct, safeMeterChannel))
+          .then((updated) => {
+            telemetry.recordQuotaDeducted(finalSecondsToDeduct)
+            primeTranslateQuotaCache(
+              user.userId,
+              updated.remainingSeconds,
+              updated.exhausted ? 'exhausted' : quota.subscriptionStatus
+            )
+          })
+          .catch(() => undefined)
+      }
+    }
+
     detachAndCloseUpstream('Proxy session closed')
     telemetry.finish()
     rateLimiter.releaseSession(user.userId, sessionId)
@@ -632,12 +683,9 @@ export async function handleSonioxWebSocketProxy(params: {
     )
   }
 
-  // Authoritative server-side quota metering loop (bills active speech windows only)
-  // Tolerates up to 3 consecutive transient Supabase hiccups by accumulating pending seconds
-  const intervalMs = Math.max(1000, config.quotaMeterIntervalMs)
-  let isMetering = false
-  let pendingMeteredSeconds = 0
-  let consecutiveQuotaSyncErrors = 0
+  // Authoritative server-side quota metering loop:
+  // Samples active speech at <=5s precision while batching DB writes every `flushIntervalMs` (default 25s,
+  // tightening to per-tick precision inside the final 30s of quota) and tolerating up to 12 transient DB errors.
   meterTimer = setInterval(async () => {
     if (cleanedUp) return
     const now = Date.now()
@@ -650,7 +698,13 @@ export async function handleSonioxWebSocketProxy(params: {
     }
 
     if (isMetering || pendingMeteredSeconds <= 0) return
+
+    const nearExhaustion = lastKnownRemainingSeconds - pendingMeteredSeconds <= 30
+    const flushDue = now - lastFlushTimestamp >= flushIntervalMs
+    if (!nearExhaustion && !flushDue) return
+
     isMetering = true
+    lastFlushTimestamp = now
     const secondsToDeduct = pendingMeteredSeconds
     pendingMeteredSeconds = 0
 
@@ -659,10 +713,16 @@ export async function handleSonioxWebSocketProxy(params: {
         user.userId,
         sessionId,
         secondsToDeduct,
-        ['system', 'mic', 'bilateral', 'app'].includes(channelMode) ? channelMode : 'system'
+        safeMeterChannel
       )
       consecutiveQuotaSyncErrors = 0
+      lastKnownRemainingSeconds = updated.remainingSeconds
       telemetry.recordQuotaDeducted(secondsToDeduct)
+      primeTranslateQuotaCache(
+        user.userId,
+        updated.remainingSeconds,
+        updated.exhausted ? 'exhausted' : quota.subscriptionStatus
+      )
 
       if (clientSocket.readyState === WebSocket.OPEN) {
         clientSocket.send(
@@ -691,13 +751,13 @@ export async function handleSonioxWebSocketProxy(params: {
     } catch {
       pendingMeteredSeconds += secondsToDeduct
       consecutiveQuotaSyncErrors += 1
-      if (consecutiveQuotaSyncErrors >= 3) {
+      if (consecutiveQuotaSyncErrors >= MAX_CONSECUTIVE_QUOTA_SYNC_ERRORS) {
         cleanup(WS_CLOSE_UPSTREAM_UNAVAILABLE, 'QUOTA_SYNC_ERROR')
       }
     } finally {
       isMetering = false
     }
-  }, intervalMs)
+  }, tickIntervalMs)
 
   clientSocket.on('message', (data: RawData, isBinary: boolean) => {
     if (cleanedUp) return
@@ -785,6 +845,14 @@ export async function handleSonioxWebSocketProxy(params: {
       }
 
       if (ctrl === 'keepalive') {
+        // Always acknowledge client liveness ($0 Soniox cost) so client detects half-open zombie sockets
+        if (clientSocket.readyState === WebSocket.OPEN) {
+          try {
+            clientSocket.send(JSON.stringify({ type: 'keepalive_ack' }))
+          } catch {
+            // ignore send error
+          }
+        }
         // Only forward keepalive while upstream is actively warm (not hibernated or draining)
         if (
           upstreamSocket &&

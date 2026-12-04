@@ -31,7 +31,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV GATEWAY_HOST=0.0.0.0
 ENV PORT=8787
-ENV NODE_OPTIONS="--max-old-space-size=384"
+ENV NODE_OPTIONS="--max-old-space-size=1536"
 
 RUN addgroup -S dualai && adduser -S dualai -G dualai
 

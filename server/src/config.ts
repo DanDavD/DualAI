@@ -34,10 +34,13 @@ export interface GatewayConfig {
   openRouterApiKey: string | null
   openRouterModel: string
   openRouterBaseUrl: string
+  openRouterHedgeDelayMs: number
   geminiApiKey: string | null
   geminiModel: string
+  geminiBaseUrl: string | null
   supabaseUrl: string | null
   supabaseServiceRoleKey: string | null
+  supabaseJwtSecret: string | null
   msStoreTenantId: string | null
   msStoreClientId: string | null
   msStoreClientSecret: string | null
@@ -194,10 +197,18 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
     openRouterBaseUrl:
       process.env.OPENROUTER_BASE_URL?.trim().replace(/\/+$/, '') ||
       'https://openrouter.ai/api/v1',
+    openRouterHedgeDelayMs: Math.max(
+      0,
+      Number.isFinite(Number(process.env.OPENROUTER_HEDGE_DELAY_MS))
+        ? Number(process.env.OPENROUTER_HEDGE_DELAY_MS)
+        : 1200
+    ),
     geminiApiKey: normalizeSecret(process.env.GEMINI_API_KEY),
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite',
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash-lite',
+    geminiBaseUrl: process.env.GEMINI_BASE_URL?.trim().replace(/\/+$/, '') || null,
     supabaseUrl: process.env.SUPABASE_URL?.trim() || null,
     supabaseServiceRoleKey: normalizeSecret(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    supabaseJwtSecret: normalizeSecret(process.env.SUPABASE_JWT_SECRET),
     msStoreTenantId: process.env.MS_STORE_TENANT_ID?.trim() || null,
     msStoreClientId: process.env.MS_STORE_CLIENT_ID?.trim() || null,
     msStoreClientSecret: normalizeSecret(process.env.MS_STORE_CLIENT_SECRET),
@@ -219,7 +230,10 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
         : 'production',
     devLocalAuthSecret:
       process.env.DEV_LOCAL_AUTH_SECRET?.trim() || 'dualai_local_dev_hmac_secret_ephemeral',
-    quotaMeterIntervalMs: Number(process.env.QUOTA_METER_INTERVAL_MS || 5000),
+    quotaMeterIntervalMs: Math.max(
+      1000,
+      Number(process.env.QUOTA_METER_INTERVAL_MS || 25000) || 25000
+    ),
     ...overrides
   }
 

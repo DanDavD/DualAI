@@ -37,6 +37,7 @@ export interface ActiveDeviceSession {
 interface CachedAuthEntry {
   user: AuthenticatedUser
   expiresAtMs: number
+  staleUntilMs: number
 }
 
 interface DevJwtPayload {
@@ -49,6 +50,39 @@ interface DevJwtPayload {
   session_id?: string
 }
 
+interface JwtHeaderClaims {
+  alg?: string
+  typ?: string
+  kid?: string
+}
+
+interface SupabaseJwtClaims {
+  sub?: string
+  email?: string
+  role?: string
+  aud?: string | string[]
+  iss?: string
+  exp?: number
+  iat?: number
+  session_id?: string
+  jti?: string
+  email_confirmed_at?: string | null
+  confirmed_at?: string | null
+  app_metadata?: Record<string, unknown>
+  user_metadata?: Record<string, unknown>
+}
+
+interface CachedJwkKey {
+  kid: string
+  alg: 'ES256' | 'RS256'
+  publicKey: crypto.KeyObject
+}
+
+type LocalJwtVerifyOutcome =
+  | { status: 'verified'; user: AuthenticatedUser }
+  | { status: 'invalid' }
+  | { status: 'unsupported' }
+
 function base64UrlEncode(input: Buffer | string): string {
   return Buffer.from(input)
     .toString('base64')
@@ -57,11 +91,15 @@ function base64UrlEncode(input: Buffer | string): string {
     .replace(/\//g, '_')
 }
 
-function base64UrlDecode(input: string): string {
+function base64UrlDecodeBuffer(input: string): Buffer {
   const padded = input.replace(/-/g, '+').replace(/_/g, '/')
   const mod = padded.length % 4
   const suffix = mod === 0 ? '' : '='.repeat(4 - mod)
-  return Buffer.from(padded + suffix, 'base64').toString('utf-8')
+  return Buffer.from(padded + suffix, 'base64')
+}
+
+function base64UrlDecode(input: string): string {
+  return base64UrlDecodeBuffer(input).toString('utf-8')
 }
 
 export class AuthVerifier {
@@ -72,8 +110,16 @@ export class AuthVerifier {
   private supersededTokenDigests: Map<string, number> = new Map()
   private supersededSessionIds: Map<string, number> = new Map()
   private activeUserSessions: Map<string, ActiveDeviceSession> = new Map()
+  private jwksCache: Map<string, CachedJwkKey> = new Map()
+  private jwksFetchedAtMs = 0
+  private jwksHasFetchedOnce = false
+  private inFlightJwksFetch: Promise<void> | null = null
   private onSessionSupersededCallback?: (userId: string, prevSession: ActiveDeviceSession) => void
-  private readonly cacheTtlMs = 45_000
+  private readonly cacheTtlMs = 300_000
+  private readonly refreshAheadMs = 60_000
+  private readonly staleGraceMs = 60 * 60 * 1000
+  private readonly jwksTtlMs = 15 * 60 * 1000
+  private readonly jwksMinRotationRetryMs = 30_000
   private readonly defaultRevocationTtlMs = 12 * 60 * 60 * 1000
   private readonly maxMapEntries = 5000
 
@@ -114,8 +160,22 @@ export class AuthVerifier {
     this.pruneBoundedMap(this.revokedTokens, (expMs, now) => expMs <= now)
     this.pruneBoundedMap(this.supersededTokenDigests, (expMs, now) => expMs <= now)
     this.pruneBoundedMap(this.supersededSessionIds, (expMs, now) => expMs <= now)
-    this.pruneBoundedMap(this.cache, (entry, now) => entry.expiresAtMs <= now)
+    this.pruneBoundedMap(this.cache, (entry, now) => entry.staleUntilMs <= now)
     this.pruneBoundedMap(this.activeUserSessions)
+  }
+
+  private extractJwtExpMs(token: string): number | null {
+    try {
+      const parts = token.split('.')
+      if (parts.length !== 3) return null
+      const payload = JSON.parse(base64UrlDecode(parts[1])) as { exp?: unknown }
+      if (typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > 0) {
+        return payload.exp * 1000
+      }
+    } catch {
+      // Ignore malformed payload; upstream verifier will reject invalid JWTs
+    }
+    return null
   }
 
   /**
@@ -333,9 +393,25 @@ export class AuthVerifier {
     }
 
     const cached = this.cache.get(tokenDigest)
-    if (cached && cached.expiresAtMs > Date.now()) {
+    const now = Date.now()
+    if (cached && cached.expiresAtMs > now) {
       if (this.isSessionSuperseded(cached.user.userId, token)) {
         return null
+      }
+      // Proactive stale-while-revalidate: refresh quietly in the background inside the final 45s
+      // of TTL so active live sessions never hit a synchronous Supabase Auth roundtrip stall.
+      if (
+        cached.expiresAtMs - now <= this.refreshAheadMs &&
+        !this.inFlightVerifications.has(tokenDigest)
+      ) {
+        const bgRefresh = this.verifyTokenUncached(token, tokenDigest, cached)
+          .catch(() => cached.user)
+          .finally(() => {
+            if (this.inFlightVerifications.get(tokenDigest) === bgRefresh) {
+              this.inFlightVerifications.delete(tokenDigest)
+            }
+          })
+        this.inFlightVerifications.set(tokenDigest, bgRefresh)
       }
       return cached.user
     }
@@ -346,7 +422,7 @@ export class AuthVerifier {
       return existingInFlight
     }
 
-    const verificationPromise = this.verifyTokenUncached(token, tokenDigest).finally(() => {
+    const verificationPromise = this.verifyTokenUncached(token, tokenDigest, cached).finally(() => {
       if (this.inFlightVerifications.get(tokenDigest) === verificationPromise) {
         this.inFlightVerifications.delete(tokenDigest)
       }
@@ -357,20 +433,48 @@ export class AuthVerifier {
 
   private async verifyTokenUncached(
     token: string,
-    tokenDigest: string
+    tokenDigest: string,
+    priorCached?: CachedAuthEntry
   ): Promise<AuthenticatedUser | null> {
     const sessionId = this.extractSessionIdFromJwt(token)
+    const jwtExpMs = this.extractJwtExpMs(token)
 
-    // 1. Authoritative Supabase Auth verification when configured
+    // 1. Authoritative Supabase Auth verification when configured:
+    //    First attempts Zero-Network-Hop local cryptographic verification (JWKS ES256/RS256 or HS256 SUPABASE_JWT_SECRET)
+    //    in <0.2ms CPU so 100+ cold logins never bottleneck on /auth/v1/user, falling back to /auth/v1/user only
+    //    when neither asymmetric JWKS keys nor SUPABASE_JWT_SECRET are available.
     if (this.config.supabaseUrl && this.config.supabaseServiceRoleKey) {
       let supabaseUser: AuthenticatedUser | null = null
-      try {
-        supabaseUser = await this.verifySupabaseToken(token, sessionId)
-      } catch (err) {
-        if (this.config.nodeEnv === 'production') {
-          throw err
+      const localOutcome = await this.verifySupabaseJwtLocally(token, sessionId)
+      if (localOutcome.status === 'verified') {
+        supabaseUser = localOutcome.user
+      } else if (localOutcome.status === 'invalid') {
+        return null
+      } else {
+        try {
+          supabaseUser = await this.verifySupabaseToken(token, sessionId)
+        } catch (err) {
+          // Stale-while-error resilience: if Supabase Auth has a transient timeout/5xx for a JWT
+          // that was ALREADY authoritatively verified, is not revoked/superseded, and has not reached
+          // its cryptographic exp claim, serve the cached identity instead of throwing HTTP 503.
+          const now = Date.now()
+          if (
+            err instanceof AuthServiceUnavailableError &&
+            priorCached &&
+            priorCached.staleUntilMs > now &&
+            (jwtExpMs === null || jwtExpMs > now) &&
+            !this.isSessionSuperseded(priorCached.user.userId, token)
+          ) {
+            console.warn(
+              `[DUALAI-GATEWAY] Supabase Auth slow/unavailable (${err.message}); serving verified stale-cache session cleanly`
+            )
+            return priorCached.user
+          }
+          if (this.config.nodeEnv === 'production') {
+            throw err
+          }
+          // In non-production dev/test mode, allow falling through to local HMAC dev tokens
         }
-        // In non-production dev/test mode, allow falling through to local HMAC dev tokens
       }
       if (supabaseUser) {
         if (this.isSessionSuperseded(supabaseUser.userId, token)) {
@@ -379,9 +483,12 @@ export class AuthVerifier {
         if (!this.activeUserSessions.has(supabaseUser.userId)) {
           this.claimActiveSession(supabaseUser.userId, token)
         }
+        const now = Date.now()
+        const hardExpiryMs = jwtExpMs !== null ? jwtExpMs : now + this.staleGraceMs
         this.cache.set(tokenDigest, {
           user: supabaseUser,
-          expiresAtMs: Date.now() + this.cacheTtlMs
+          expiresAtMs: Math.min(hardExpiryMs, now + this.cacheTtlMs),
+          staleUntilMs: Math.min(hardExpiryMs, now + this.staleGraceMs)
         })
         if (this.cache.size > this.maxMapEntries) {
           this.pruneRevokedTokens()
@@ -404,9 +511,12 @@ export class AuthVerifier {
         if (!this.activeUserSessions.has(devUser.userId)) {
           this.claimActiveSession(devUser.userId, token)
         }
+        const now = Date.now()
+        const hardExpiryMs = devUser.expiresAtMs ?? now + this.staleGraceMs
         this.cache.set(tokenDigest, {
           user: devUser,
-          expiresAtMs: Date.now() + this.cacheTtlMs
+          expiresAtMs: Math.min(hardExpiryMs, now + this.cacheTtlMs),
+          staleUntilMs: Math.min(hardExpiryMs, now + this.staleGraceMs)
         })
         if (this.cache.size > this.maxMapEntries) {
           this.pruneRevokedTokens()
@@ -416,6 +526,257 @@ export class AuthVerifier {
     }
 
     return null
+  }
+
+  private async refreshJwksIfNeeded(forceRotationCheck: boolean = false): Promise<void> {
+    if (!this.config.supabaseUrl) return
+    const now = Date.now()
+    if (!forceRotationCheck && this.jwksHasFetchedOnce && now - this.jwksFetchedAtMs < this.jwksTtlMs) {
+      // Trigger non-blocking ahead-of-expiry refresh inside the final 2 minutes of JWKS TTL
+      if (now - this.jwksFetchedAtMs >= this.jwksTtlMs - 120_000 && !this.inFlightJwksFetch) {
+        this.inFlightJwksFetch = this.fetchJwksKeys().finally(() => {
+          this.inFlightJwksFetch = null
+        })
+      }
+      return
+    }
+    if (forceRotationCheck && now - this.jwksFetchedAtMs < this.jwksMinRotationRetryMs) {
+      return
+    }
+    if (this.inFlightJwksFetch) {
+      await this.inFlightJwksFetch
+      return
+    }
+    this.inFlightJwksFetch = this.fetchJwksKeys().finally(() => {
+      this.inFlightJwksFetch = null
+    })
+    await this.inFlightJwksFetch
+  }
+
+  private async fetchJwksKeys(): Promise<void> {
+    if (!this.config.supabaseUrl) return
+    try {
+      const base = this.config.supabaseUrl.replace(/\/$/, '')
+      const headers: Record<string, string> = { Accept: 'application/json' }
+      if (this.config.supabaseServiceRoleKey) {
+        headers.apikey = this.config.supabaseServiceRoleKey
+      }
+      const response = await fetch(`${base}/auth/v1/.well-known/jwks.json`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(4000)
+      })
+      this.jwksFetchedAtMs = Date.now()
+      this.jwksHasFetchedOnce = true
+      if (!response.ok) return
+
+      const data = (await response.json()) as { keys?: Array<Record<string, unknown>> }
+      if (!Array.isArray(data.keys)) return
+
+      const nextMap = new Map<string, CachedJwkKey>()
+      for (const rawKey of data.keys) {
+        if (!rawKey || typeof rawKey !== 'object') continue
+        const kty = typeof rawKey.kty === 'string' ? rawKey.kty.toUpperCase() : ''
+        const rawAlg = typeof rawKey.alg === 'string' ? rawKey.alg.toUpperCase() : ''
+        const crv = typeof rawKey.crv === 'string' ? rawKey.crv : ''
+        let resolvedAlg: 'ES256' | 'RS256' | null = null
+        if (kty === 'EC' && (rawAlg === 'ES256' || crv === 'P-256')) {
+          resolvedAlg = 'ES256'
+        } else if (kty === 'RSA' && (!rawAlg || rawAlg === 'RS256')) {
+          resolvedAlg = 'RS256'
+        }
+        if (!resolvedAlg) continue
+
+        try {
+          const publicKey = crypto.createPublicKey({
+            key: rawKey as JsonWebKey,
+            format: 'jwk'
+          })
+          const kid =
+            typeof rawKey.kid === 'string' && rawKey.kid.trim()
+              ? rawKey.kid.trim()
+              : `__default_${resolvedAlg}`
+          nextMap.set(kid, { kid, alg: resolvedAlg, publicKey })
+        } catch {
+          // Ignore malformed individual JWK entries
+        }
+      }
+      if (nextMap.size > 0 || this.jwksCache.size === 0) {
+        this.jwksCache = nextMap
+      }
+    } catch {
+      // Network/timeout error loading JWKS: preserve any previously cached keys cleanly
+      this.jwksFetchedAtMs = Date.now()
+    }
+  }
+
+  private validateLocalSupabaseClaims(
+    payload: SupabaseJwtClaims,
+    sessionId: string
+  ): LocalJwtVerifyOutcome {
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (
+      typeof payload.sub !== 'string' ||
+      !payload.sub.trim() ||
+      typeof payload.email !== 'string' ||
+      !payload.email.trim() ||
+      typeof payload.exp !== 'number' ||
+      !Number.isFinite(payload.exp) ||
+      payload.exp <= nowSec
+    ) {
+      return { status: 'invalid' }
+    }
+
+    if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) {
+      return { status: 'invalid' }
+    }
+
+    const audMatches = Array.isArray(payload.aud)
+      ? payload.aud.includes('authenticated')
+      : payload.aud === 'authenticated'
+    if (!audMatches || (typeof payload.role === 'string' && payload.role !== 'authenticated')) {
+      return { status: 'invalid' }
+    }
+
+    if (this.config.supabaseUrl) {
+      const expectedIss = `${this.config.supabaseUrl.replace(/\/$/, '')}/auth/v1`
+      if (payload.iss !== expectedIss) {
+        return { status: 'invalid' }
+      }
+    }
+
+    let emailVerified = true
+    if (
+      payload.app_metadata?.email_verified === false ||
+      payload.user_metadata?.email_verified === false
+    ) {
+      emailVerified = false
+    } else if (
+      payload.email_confirmed_at ||
+      payload.confirmed_at ||
+      payload.app_metadata?.email_verified === true ||
+      payload.user_metadata?.email_verified === true
+    ) {
+      emailVerified = true
+    }
+
+    return {
+      status: 'verified',
+      user: {
+        userId: payload.sub.trim(),
+        email: payload.email.trim(),
+        emailVerified,
+        authMode: 'supabase',
+        expiresAtMs: payload.exp * 1000,
+        sessionId
+      }
+    }
+  }
+
+  private async verifySupabaseJwtLocally(
+    token: string,
+    sessionId: string
+  ): Promise<LocalJwtVerifyOutcome> {
+    const parts = token.split('.')
+    if (parts.length !== 3) return { status: 'invalid' }
+    const [headerPart, payloadPart, sigPart] = parts
+    if (!headerPart || !payloadPart || !sigPart) return { status: 'invalid' }
+
+    let header: JwtHeaderClaims
+    let payload: SupabaseJwtClaims
+    try {
+      header = JSON.parse(base64UrlDecode(headerPart)) as JwtHeaderClaims
+      payload = JSON.parse(base64UrlDecode(payloadPart)) as SupabaseJwtClaims
+    } catch {
+      return { status: 'invalid' }
+    }
+
+    // Allow local dev tokens to fall through to verifyDevToken in non-production
+    if (payload.iss === 'dualai-local-dev') {
+      return this.config.nodeEnv === 'production'
+        ? { status: 'invalid' }
+        : { status: 'unsupported' }
+    }
+
+    const alg = typeof header.alg === 'string' ? header.alg.toUpperCase() : ''
+    if (!alg || alg === 'NONE') {
+      return { status: 'invalid' }
+    }
+
+    const signingInput = `${headerPart}.${payloadPart}`
+
+    // Path A: Symmetric HS256 when SUPABASE_JWT_SECRET is explicitly configured
+    if (alg === 'HS256') {
+      if (!this.config.supabaseJwtSecret) {
+        return { status: 'unsupported' }
+      }
+      const expectedSig = base64UrlEncode(
+        crypto.createHmac('sha256', this.config.supabaseJwtSecret).update(signingInput).digest()
+      )
+      const providedBuf = Buffer.from(sigPart)
+      const expectedBuf = Buffer.from(expectedSig)
+      if (
+        providedBuf.length !== expectedBuf.length ||
+        !crypto.timingSafeEqual(providedBuf, expectedBuf)
+      ) {
+        return { status: 'invalid' }
+      }
+      return this.validateLocalSupabaseClaims(payload, sessionId)
+    }
+
+    // Path B: Asymmetric ES256 / RS256 via cached Supabase JWKS (/.well-known/jwks.json)
+    if (alg === 'ES256' || alg === 'RS256') {
+      await this.refreshJwksIfNeeded(false)
+      const requestedKid = typeof header.kid === 'string' && header.kid.trim() ? header.kid.trim() : null
+      let keyEntry: CachedJwkKey | undefined = requestedKid
+        ? this.jwksCache.get(requestedKid)
+        : this.jwksCache.get(`__default_${alg}`)
+
+      if (!keyEntry && !requestedKid) {
+        for (const candidate of this.jwksCache.values()) {
+          if (candidate.alg === alg) {
+            keyEntry = candidate
+            break
+          }
+        }
+      }
+
+      if (!keyEntry && requestedKid) {
+        await this.refreshJwksIfNeeded(true)
+        keyEntry = this.jwksCache.get(requestedKid)
+      }
+
+      if (!keyEntry) {
+        return { status: 'unsupported' }
+      }
+
+      // Strict algorithm pinning: prevent key-type confusion
+      if (keyEntry.alg !== alg) {
+        return { status: 'invalid' }
+      }
+
+      try {
+        const sigBuf = base64UrlDecodeBuffer(sigPart)
+        const verified =
+          alg === 'ES256'
+            ? crypto.verify(
+                'sha256',
+                Buffer.from(signingInput),
+                { key: keyEntry.publicKey, dsaEncoding: 'ieee-p1363' },
+                sigBuf
+              )
+            : crypto.verify('sha256', Buffer.from(signingInput), keyEntry.publicKey, sigBuf)
+        if (!verified) {
+          return { status: 'invalid' }
+        }
+      } catch {
+        return { status: 'invalid' }
+      }
+
+      return this.validateLocalSupabaseClaims(payload, sessionId)
+    }
+
+    return { status: 'unsupported' }
   }
 
   private async verifySupabaseToken(

@@ -10,6 +10,7 @@
  */
 
 import http, { IncomingMessage, ServerResponse } from 'node:http'
+import https from 'node:https'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer, WebSocket } from 'ws'
 import {
@@ -20,6 +21,7 @@ import {
 } from './config.js'
 import { AuthServiceUnavailableError, AuthVerifier } from './security/authVerifier.js'
 import { GatewayRateLimiter } from './security/rateLimiter.js'
+import { DualTranslationBulkhead } from './security/translationBulkhead.js'
 import {
   SecurityEventLogger,
   SecurityEventSink,
@@ -41,9 +43,30 @@ import {
   isIpInPaddleCidrList
 } from './billing/billingVerifier.js'
 import { PaddleFulfillmentService } from './billing/paddleFulfillment.js'
+import { awaitPendingQuotaFlushes } from './quota/pendingFlushes.js'
 import { handleSttWebSocketProxy } from './proxy/deepgramWsProxy.js'
 import { handleSonioxWebSocketProxy } from './proxy/sonioxWsProxy.js'
-import { handleGeminiTranslateStream, TranslateProxyPayload } from './proxy/geminiStreamProxy.js'
+import {
+  handleGeminiTranslateStream,
+  invalidateTranslateQuotaCache,
+  isOpenRouterCircuitOpenNow,
+  TranslateProxyPayload
+} from './proxy/geminiStreamProxy.js'
+
+// Configure outbound HTTP/HTTPS keep-alive & TLS session caching for 100+ concurrent users
+http.globalAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 256,
+  maxFreeSockets: 64
+})
+https.globalAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 256,
+  maxFreeSockets: 64,
+  maxCachedSessions: 256
+})
 
 const MAX_JSON_BODY_BYTES = 64 * 1024 // 64 KB strict cap
 
@@ -137,6 +160,7 @@ export async function createGatewayServer(
   const authVerifier = new AuthVerifier(config)
   const quotaStore = customQuotaStore || createQuotaStore(config)
   const rateLimiter = customRateLimiter || new GatewayRateLimiter()
+  const translationBulkhead = new DualTranslationBulkhead()
   const billingVerifier = new BillingVerifier(config, quotaStore, billingFetchImpl)
   const paddleFulfillment = new PaddleFulfillmentService(config, quotaStore)
   const securityLogger = new SecurityEventLogger({
@@ -274,14 +298,14 @@ export async function createGatewayServer(
     }
 
     // Global IP rate-limit guard:
-    // - Production uses NAT-safe office ceilings (300 burst / 60 rps) and dedicated webhook ceiling (120 burst / 20 rps)
+    // - Production uses 100-seat call-center NAT-safe ceilings (600 burst / 120 rps) and dedicated webhook ceiling (120 burst / 20 rps)
     // - Test mode retains default rateLimiter bucket for deterministic flood assertions
     const isWebhookPath = pathname === '/v1/billing/webhook' || pathname === '/api/webhook'
     const ipLimit =
       !customRateLimiter && config.nodeEnv !== 'test'
         ? isWebhookPath
           ? rateLimiter.consumeWithLimits(`webhook:${clientIp}`, 1, 120, 20)
-          : rateLimiter.consumeWithLimits(`ip:${clientIp}`, 1, 300, 60)
+          : rateLimiter.consumeWithLimits(`ip:${clientIp}`, 1, 600, 120)
         : rateLimiter.consume(`ip:${clientIp}`, 1)
     if (!ipLimit.allowed) {
       securityLogger.log({
@@ -316,11 +340,17 @@ export async function createGatewayServer(
         : Boolean(config.openRouterApiKey || config.geminiApiKey)
 
       if (config.nodeEnv === 'production') {
+        const bulkheadStats = translationBulkhead.getSnapshot()
         sendJson(res, 200, {
           status: 'ok',
           mode: 'production',
           sttConfigured,
-          translationConfigured
+          translationConfigured,
+          activeTranslations: bulkheadStats.globalInFlight,
+          queuedTranslations: bulkheadStats.queuedCount,
+          openRouterInFlight: bulkheadStats.openRouterInFlight,
+          geminiInFlight: bulkheadStats.geminiInFlight,
+          openRouterCircuitOpen: isOpenRouterCircuitOpenNow()
         })
         return
       }
@@ -451,6 +481,7 @@ export async function createGatewayServer(
           if (eventData) {
             try {
               const result = await paddleFulfillment.processVerifiedEvent(eventData)
+              invalidateTranslateQuotaCache()
               sendJson(res, 200, { received: true, ...result })
             } catch (processErr) {
               // Return 500 on transient DB/upstream failure so Paddle retries automatically
@@ -583,6 +614,9 @@ export async function createGatewayServer(
           userId,
           planId
         })
+        if (result.verified) {
+          invalidateTranslateQuotaCache(userId)
+        }
         sendJson(res, result.verified ? 200 : 400, result)
       } catch {
         sendJson(res, 400, { code: 'WEBHOOK_PARSE_ERROR', message: 'Invalid webhook payload.' })
@@ -646,7 +680,7 @@ export async function createGatewayServer(
 
     const userLimit =
       !customRateLimiter && config.nodeEnv !== 'test'
-        ? rateLimiter.consumeWithLimits(`user:${user.userId}`, 1, 60, 8)
+        ? rateLimiter.consumeWithLimits(`user:${user.userId}`, 1, 90, 12)
         : rateLimiter.consume(`user:${user.userId}`, 1)
     if (!userLimit.allowed) {
       securityLogger.log({
@@ -831,7 +865,15 @@ export async function createGatewayServer(
       try {
         const raw = await readRawBody(req, MAX_JSON_BODY_BYTES)
         const payload = JSON.parse(raw.toString('utf-8')) as TranslateProxyPayload
-        await handleGeminiTranslateStream({ payload, res, user, config, quotaStore, rateLimiter })
+        await handleGeminiTranslateStream({
+          payload,
+          res,
+          user,
+          config,
+          quotaStore,
+          rateLimiter,
+          bulkhead: translationBulkhead
+        })
       } catch (err) {
         if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
           sendJson(res, 413, {
@@ -864,6 +906,9 @@ export async function createGatewayServer(
             { userId: user.userId, email: user.email }
           )
           if (paddleTx.ok && (paddleTx.checkoutUrl || paddleTx.upgradedInPlace)) {
+            if (paddleTx.upgradedInPlace) {
+              invalidateTranslateQuotaCache(user.userId)
+            }
             const plan = PLAN_CATALOG[body.planId as PlanId]
             sendJson(res, 200, {
               ok: true,
@@ -925,6 +970,9 @@ export async function createGatewayServer(
           productId: body.productId || '',
           transactionId: body.transactionId
         })
+        if (result.verified) {
+          invalidateTranslateQuotaCache(user.userId)
+        }
         sendJson(res, result.verified ? 200 : 400, result)
       } catch {
         sendJson(res, 400, {
@@ -943,6 +991,9 @@ export async function createGatewayServer(
           userId: user.userId,
           email: user.email
         })
+        if (result.ok) {
+          invalidateTranslateQuotaCache(user.userId)
+        }
         sendJson(res, result.ok ? 200 : 400, result)
       } catch (err) {
         sendJson(res, 500, {
@@ -959,6 +1010,9 @@ export async function createGatewayServer(
           userId: user.userId,
           email: user.email
         })
+        if (result.ok) {
+          invalidateTranslateQuotaCache(user.userId)
+        }
         sendJson(res, result.ok ? 200 : 400, result)
       } catch (err) {
         sendJson(res, 500, {
@@ -1112,9 +1166,9 @@ export async function createGatewayServer(
       return
     }
 
-    // Rate-limit WebSocket upgrade handshakes per IP in production (prevents auth DoS)
+    // Rate-limit WebSocket upgrade handshakes per IP in production (NAT-safe for 100-seat call centers)
     if (config.nodeEnv === 'production') {
-      const wsIpLimit = rateLimiter.consumeWithLimits(`ws-ip:${clientIp}`, 1, 30, 5)
+      const wsIpLimit = rateLimiter.consumeWithLimits(`ws-ip:${clientIp}`, 1, 150, 25)
       if (!wsIpLimit.allowed) {
         securityLogger.log({
           level: 'warn',
@@ -1316,37 +1370,65 @@ export async function createGatewayServer(
     isClosing = true
     clearInterval(wsHeartbeatTimer)
 
-    // Notify active WebSocket clients with clean 1001 Going Away so desktops auto-reconnect cleanly
+    // Notify active WebSocket clients with clean 1001 Going Away so desktops auto-reconnect cleanly.
+    // When >5 clients are connected (rolling deploy under multi-user load), stagger 1001 frames with
+    // bounded jitter (up to 2,500ms) so 100 clients do not reconnect in the exact same millisecond.
     const closingNotice = JSON.stringify({
       type: 'dualai_error',
       code: 'SERVER_RESTARTING',
       message: 'Gateway restarting cleanly. Reconnecting automatically...'
     })
 
-    for (const client of wss.clients) {
-      if (client.readyState === client.OPEN) {
-        try {
-          client.send(closingNotice)
-          client.close(1001, 'Gateway shutting down cleanly')
-        } catch {
+    const activeClients = Array.from(wss.clients)
+    const maxJitterMs =
+      activeClients.length > 5 ? Math.min(2_500, activeClients.length * 25) : 0
+    const jitterTimers: Array<ReturnType<typeof setTimeout>> = []
+
+    for (let idx = 0; idx < activeClients.length; idx++) {
+      const client = activeClients[idx]
+      const closeClient = (): void => {
+        if (client.readyState === client.OPEN) {
+          try {
+            client.send(closingNotice)
+            client.close(1001, 'Gateway shutting down cleanly')
+          } catch {
+            client.terminate()
+          }
+        } else if (client.readyState === client.CONNECTING) {
           client.terminate()
         }
+      }
+
+      if (maxJitterMs <= 0) {
+        closeClient()
       } else {
-        client.terminate()
+        // Deterministic spread + micro-jitter across [0, maxJitterMs]
+        const baseDelay = Math.floor((idx / activeClients.length) * maxJitterMs)
+        const jitter = Math.floor(Math.random() * 60)
+        const delayMs = Math.min(maxJitterMs, baseDelay + jitter)
+        if (delayMs <= 0) {
+          closeClient()
+        } else {
+          jitterTimers.push(setTimeout(closeClient, delayMs))
+        }
       }
     }
 
-    // Allow brief window for 1001 close frames to flush before terminating stragglers
+    // Allow bounded window for staggered 1001 close frames to flush before terminating stragglers
     if (wss.clients.size > 0) {
+      const drainDeadlineMs = maxJitterMs + 450
       await new Promise<void>((resolve) => {
         const deadline = setTimeout(() => {
+          clearInterval(check)
+          for (const t of jitterTimers) clearTimeout(t)
           for (const client of wss.clients) {
             client.terminate()
           }
           resolve()
-        }, 400)
+        }, drainDeadlineMs)
         const check = setInterval(() => {
           if (wss.clients.size === 0) {
+            for (const t of jitterTimers) clearTimeout(t)
             clearInterval(check)
             clearTimeout(deadline)
             resolve()
@@ -1356,6 +1438,7 @@ export async function createGatewayServer(
     }
 
     await new Promise<void>((resolve) => wss.close(() => resolve()))
+    await awaitPendingQuotaFlushes(5_000)
     await new Promise<void>((resolve) => {
       const hardTimeout = setTimeout(() => {
         server.closeAllConnections?.()
@@ -1399,9 +1482,12 @@ if (isDirectRun) {
     .then((gw) => {
       console.log(`[DUALAI-GATEWAY] Zero-Trust Cloud Gateway active at ${gw.baseUrl}`)
 
+      let shutdownStarted = false
       const handleShutdownSignal = (signal: string) => {
+        if (shutdownStarted) return
+        shutdownStarted = true
         console.log(`[DUALAI-GATEWAY] Received ${signal}. Draining active WebSockets cleanly...`)
-        const forceExit = setTimeout(() => process.exit(0), 11_000)
+        const forceExit = setTimeout(() => process.exit(1), 24_000)
         forceExit.unref?.()
         void gw
           .close()
