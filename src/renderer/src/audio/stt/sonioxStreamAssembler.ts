@@ -969,6 +969,119 @@ export class SonioxStreamAssembler {
     this.emitCommitSafe(snap)
   }
 
+  private static readonly LEXICAL_MARKERS: Record<string, Set<string>> = {
+    en: new Set([
+      'the', 'is', 'are', 'was', 'were', 'have', 'has', 'had', 'this', 'that', 'these', 'those',
+      'with', 'from', 'then', 'and', 'but', 'for', 'not', 'you', 'she', 'they', 'what', 'when',
+      'where', 'which', 'who', 'would', 'could', 'should', 'will', 'can', 'does', 'did', 'about',
+      'into', 'after', 'before', 'because', 'there', 'here', 'very', 'just', 'also', 'some', 'any',
+      'been', 'being', 'going', 'want', 'need', 'please', 'thank', 'thanks', 'hello', 'yes',
+      'dont', 'doesnt', 'cant', 'wont', 'isnt', 'arent', 'youre', 'hes', 'shes', 'theyre', 'really'
+    ]),
+    es: new Set([
+      'los', 'las', 'una', 'unos', 'unas', 'del', 'por', 'para', 'con', 'pero', 'porque', 'como',
+      'cómo', 'cuando', 'cuándo', 'donde', 'dónde', 'quien', 'quién', 'que', 'qué', 'cual', 'cuál',
+      'este', 'esta', 'estos', 'estas', 'ese', 'esa', 'esos', 'esas', 'eso', 'esto', 'aquí', 'aqui',
+      'allí', 'alli', 'muy', 'más', 'mas', 'también', 'tambien', 'tiene', 'tienen', 'tengo',
+      'tienes', 'tenemos', 'está', 'están', 'estan', 'estoy', 'eres', 'somos', 'fue', 'era', 'hay',
+      'hacer', 'puede', 'puedo', 'pueden', 'quiere', 'quiero', 'necesito', 'necesita', 'hola',
+      'gracias', 'buenos', 'buenas', 'día', 'dia', 'días', 'dias', 'antes', 'después', 'despues',
+      'ahora', 'hoy', 'mañana', 'ayer', 'siempre', 'nunca', 'todo', 'toda', 'todos', 'todas',
+      'nada', 'algo', 'usted', 'ustedes', 'nosotros', 'ellos', 'ellas', 'ella', 'entonces', 'luego',
+      'así', 'asi', 'había', 'habia', 'hace', 'les', 'nos', 'yo', 'estaba', 'estaban', 'dio',
+      'hice', 'hizo', 'sé', 'ni', 'pues', 'mismo', 'misma', 'mucho', 'mucha', 'muchos', 'muchas',
+      'muchísimo', 'muchisimo', 'otro', 'otra', 'otros', 'otras', 'sí', 'frente', 'todavía',
+      'aunque', 'sino', 'hacia', 'hasta', 'sobre', 'entre', 'desde', 'tampoco', 'además'
+    ]),
+    fr: new Set([
+      'les', 'des', 'une', 'sont', 'suis', 'êtes', 'sommes', 'avec', 'pour', 'dans', 'mais',
+      'nous', 'vous', 'ils', 'elles', 'elle', 'qui', 'quoi', 'pourquoi', 'quand', 'comment',
+      'donc', 'alors', 'aussi', 'très', 'merci', 'bonjour', 'oui', 'pas', 'tout', 'tous', 'cette'
+    ]),
+    pt: new Set([
+      'uma', 'umas', 'uns', 'com', 'para', 'por', 'mas', 'porque', 'como', 'quando', 'onde',
+      'quem', 'este', 'esta', 'isso', 'isto', 'aqui', 'muito', 'mais', 'também', 'tem', 'tenho',
+      'temos', 'está', 'estão', 'estou', 'você', 'vocês', 'nós', 'eles', 'elas', 'não', 'obrigado'
+    ]),
+    de: new Set([
+      'der', 'die', 'das', 'ein', 'eine', 'und', 'oder', 'aber', 'nicht', 'ist', 'sind', 'war',
+      'haben', 'hat', 'mit', 'für', 'von', 'auf', 'aus', 'bei', 'nach', 'ich', 'wir', 'sie', 'danke'
+    ]),
+    it: new Set([
+      'gli', 'una', 'uno', 'che', 'per', 'non', 'sono', 'siamo', 'essere', 'avere', 'questo',
+      'questa', 'quello', 'quella', 'anche', 'molto', 'grazie', 'ciao', 'perché', 'quando', 'dove'
+    ])
+  }
+
+  private static readonly SHARED_LATIN_ACCENT_LANGS = new Set(['fr', 'pt', 'it', 'de', 'ca', 'gl', 'hu', 'cs', 'sk', 'is', 'vi'])
+
+  /**
+   * Non-destructively reconciles sticky Soniox language tags caused by English filler openings
+   * ("Mm-hmm. And, uh, ...") or code-switching inside a predominantly opposite-language turn
+   * (+0.05ms synchronous O(words)). Leaves `turn.sourceLanguage` untouched so subsequent sticky
+   * Soniox tokens in the same turn never trigger false mid-sentence splits or drop interim words.
+   */
+  private resolveSnapshotLanguagesFromLexicalEvidence(
+    turn: InternalTurnState,
+    sourceText: string
+  ): { sourceLanguage: string; targetLanguage: string } {
+    const fallback = {
+      sourceLanguage: turn.sourceLanguage,
+      targetLanguage: turn.targetLanguage
+    }
+    if (this.config.operatingMode !== 'conversation') return fallback
+    const pairA = this.config.sourceLang
+    const pairB = this.config.targetLang
+    if (!pairA || !pairB || pairA === pairB) return fallback
+
+    const currentLang = turn.sourceLanguage
+    const oppositeLang = currentLang === pairA ? pairB : pairA
+    const currentSet = SonioxStreamAssembler.LEXICAL_MARKERS[currentLang]
+    const oppositeSet = SonioxStreamAssembler.LEXICAL_MARKERS[oppositeLang]
+    if (!currentSet || !oppositeSet) return fallback
+
+    const words = sourceText
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/[^\p{L}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2)
+    if (words.length < 4) return fallback
+
+    const allowSpanishAcuteAccentBoost =
+      (oppositeLang === 'es' && !SonioxStreamAssembler.SHARED_LATIN_ACCENT_LANGS.has(currentLang)) ||
+      (currentLang === 'es' && !SonioxStreamAssembler.SHARED_LATIN_ACCENT_LANGS.has(oppositeLang))
+
+    let currentHits = 0
+    let oppositeHits = 0
+    for (const w of words) {
+      const inCurrent = currentSet.has(w)
+      const inOpposite = oppositeSet.has(w)
+      if (inCurrent) currentHits += 1
+      if (inOpposite) oppositeHits += 1
+
+      if (!inCurrent && !inOpposite) {
+        const hasSpanishDiacritic =
+          /ñ/i.test(w) || (allowSpanishAcuteAccentBoost && /[áéíóúü]/i.test(w))
+        if (hasSpanishDiacritic) {
+          if (oppositeLang === 'es') {
+            oppositeHits += 1
+          } else if (currentLang === 'es') {
+            currentHits += 1
+          }
+        }
+      }
+    }
+
+    if (oppositeHits >= 2 && oppositeHits >= Math.max(2, currentHits * 2)) {
+      return {
+        sourceLanguage: oppositeLang,
+        targetLanguage: currentLang
+      }
+    }
+    return fallback
+  }
+
   private buildSnapshot(turn: InternalTurnState, isFinal: boolean): UnifiedTurnSnapshot | null {
     const finalizedSourceText = cleanJoinedText(turn.finalOriginalText)
     const interimSourceText = isFinal ? '' : cleanJoinedText(turn.interimOriginalText)
@@ -976,6 +1089,9 @@ export class SonioxStreamAssembler {
       ? finalizedSourceText
       : cleanJoinedText(turn.finalOriginalText + turn.interimOriginalText)
     if (!sourceText) return null
+
+    const { sourceLanguage: resolvedSourceLang, targetLanguage: resolvedTargetLang } =
+      this.resolveSnapshotLanguagesFromLexicalEvidence(turn, sourceText)
 
     const isSttOnlyMode = this.config.translationMode === 'none'
     const translatedText = isSttOnlyMode
@@ -994,7 +1110,7 @@ export class SonioxStreamAssembler {
       channelId: this.config.channelId,
       speakerId: turn.speakerId,
       speakerLabel,
-      language: turn.sourceLanguage,
+      language: resolvedSourceLang,
       text: sourceText,
       finalizedText: finalizedSourceText,
       interimText: interimSourceText,
@@ -1021,8 +1137,8 @@ export class SonioxStreamAssembler {
       channelId: this.config.channelId,
       speakerId: turn.speakerId,
       speakerLabel,
-      sourceLang: turn.sourceLanguage,
-      targetLang: turn.targetLanguage,
+      sourceLang: resolvedSourceLang,
+      targetLang: resolvedTargetLang,
       sourceText,
       translatedText,
       tokens: wordTokens,

@@ -1716,8 +1716,10 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     paragraphAccumulatorRef.current = accumulator
 
-    // Isolated Soniox STT-Only Background-Buffered Atomic Translator (0% Deepgram workarounds!)
-    const sonioxLiveTranslator = new SonioxLiveGeminiTranslator({
+    // Isolated Soniox Live-Stream Translator: streams 2-3 word chunks & punctuated clauses
+    // progressively token-by-token right alongside the Soniox source stream (O(N), zero re-translation)
+    const sonioxLiveTranslator = new SonioxLiveGeminiTranslator(
+      {
       cancelClause: (clauseId) => {
         translationManagerRef.current?.cancelRequest(clauseId)
       },
@@ -1781,6 +1783,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               draftTranslationBRef.current = snap.result
               setDraftTranslationB(snap.result)
             }
+          } else if (snap.channelId === 'channel_a') {
+            if (draftTranslationARef.current?.utteranceId === snap.turnId) {
+              draftTranslationARef.current = null
+              setDraftTranslationA(null)
+            }
+          } else if (draftTranslationBRef.current?.utteranceId === snap.turnId) {
+            draftTranslationBRef.current = null
+            setDraftTranslationB(null)
           }
           emitHudTurn({
             id: snap.turnId,
@@ -1798,8 +1808,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const committedUtterance = snap.committedUtterance
         if (!snap.isFullySettled) {
-          // Tail clause still finishing in background (< 1s): hold atomic reveal cleanly
-          // without showing partial half-paragraph text on Full View or Mini View.
+          // Tail clause still streaming live after commit: keep rendering progressive tokens
           setStreamingTranslations((prev) => ({
             ...prev,
             [snap.turnId]: snap.result
@@ -1877,7 +1886,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
       }
-    })
+      },
+      {
+        revealMode: 'live_stream',
+        runOnChunkWords: 3,
+        breathPauseMs: 120,
+        activeInterimBreathMs: 240
+      }
+    )
     sonioxLiveTranslatorRef.current = sonioxLiveTranslator
 
     const stt = new StreamingSttManager(
@@ -1900,7 +1916,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               setDraftTranslationA(translation)
             } else if (
               draftTranslationARef.current &&
-              draftTranslationARef.current.utteranceId !== utterance.id
+              (draftTranslationARef.current.utteranceId !== utterance.id ||
+                draftTranslationARef.current.sourceLang !== utterance.language)
             ) {
               draftTranslationARef.current = null
               setDraftTranslationA(null)
@@ -1913,7 +1930,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
               setDraftTranslationB(translation)
             } else if (
               draftTranslationBRef.current &&
-              draftTranslationBRef.current.utteranceId !== utterance.id
+              (draftTranslationBRef.current.utteranceId !== utterance.id ||
+                draftTranslationBRef.current.sourceLang !== utterance.language)
             ) {
               draftTranslationBRef.current = null
               setDraftTranslationB(null)
@@ -1939,6 +1957,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
 
           // Soniox STT-Only (~$0.12/hr) + Simultaneous Live Gemini Streaming
+          // Ingest first so any direction-flip slot reset runs BEFORE reading getCurrentTranslation for HUD
+          sonioxLiveTranslatorRef.current?.ingestDraft({
+            utterance,
+            sourceLang: utterance.language,
+            targetLang: translation.targetLang,
+            operatingMode: operatingModeRef.current,
+            domainId: domainIdRef.current
+          })
           const existingLiveTrans =
             sonioxLiveTranslatorRef.current?.getCurrentTranslation(utterance.id)
           emitHudTurn({
@@ -1951,13 +1977,6 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
             translatedLang: translation.targetLang,
             timestampMs: utterance.timestampMs,
             isInterim: true
-          })
-          sonioxLiveTranslatorRef.current?.ingestDraft({
-            utterance,
-            sourceLang: utterance.language,
-            targetLang: translation.targetLang,
-            operatingMode: operatingModeRef.current,
-            domainId: domainIdRef.current
           })
         },
         onUnifiedCommit: ({ utterance, translation }) => {

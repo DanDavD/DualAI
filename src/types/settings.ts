@@ -19,12 +19,15 @@ export type WorkspaceLineSpacing = 'compact' | 'standard' | 'relaxed'
 
 export type WorkspaceViewMode = 'dual' | 'stacked'
 
+export type WorkspaceParagraphOrder = 'newest_bottom' | 'newest_top'
+
 export interface WorkspaceDisplaySettings {
   fontFamily: WorkspaceFontFamily
   fontSizePx: number // 13 to 28
   lineSpacing: WorkspaceLineSpacing
   highContrast: boolean
   viewMode: WorkspaceViewMode
+  paragraphOrder: WorkspaceParagraphOrder
   languageAColor: string // Hex color for primary language (sourceLang) regardless of speaker count
   languageBColor: string // Hex color for secondary language (targetLang) regardless of speaker count
   showTimestamps: boolean
@@ -40,6 +43,7 @@ export const DEFAULT_WORKSPACE_DISPLAY_SETTINGS: WorkspaceDisplaySettings = {
   lineSpacing: 'standard',
   highContrast: false,
   viewMode: 'dual',
+  paragraphOrder: 'newest_bottom',
   languageAColor: '#ffffff',
   languageBColor: '#ffaa00',
   showTimestamps: false,

@@ -73,12 +73,15 @@ const sessionSrc = fs.readFileSync(
   'utf-8'
 )
 
-// TEST 1: Smooth Transitions + Zero Soniox BPE Sub-Word Space Corruption + Fluid Non-Selectable Feed
-console.log('[TEST 1] Verifying smooth transitions, non-selectable 60fps rows, and BPE sub-word merging...')
+// TEST 1: Constant Full Opacity (Zero Dimming/Activation Shift) + Zero Soniox BPE Sub-Word Space Corruption + Fluid Non-Selectable Feed
+console.log('[TEST 1] Verifying constant full-opacity text rendering, non-selectable 60fps rows, and BPE sub-word merging...')
 assert.ok(
-  utteranceSrc.includes('transition-opacity duration-150') &&
-    translationSrc.includes('transition-opacity duration-150'),
-  'UtteranceCard and TranslationCard must use GPU-composited opacity transitions with zero layout jump'
+  utteranceSrc.includes('opacity: 1') &&
+    translationSrc.includes('opacity: 1') &&
+    !utteranceSrc.includes('opacity-55') &&
+    !utteranceSrc.includes('isInterim ? 0.6') &&
+    !translationSrc.includes('0.62'),
+  'UtteranceCard and TranslationCard must render at constant full opacity: 1 from first character with zero dim/activation transition'
 )
 assert.ok(
   utteranceSrc.includes('select-none') &&
@@ -233,6 +236,11 @@ assert.ok(
 )
 assert.ok(!subHeaderSrc.includes('HardwareVuMeter'), 'Sound detection VU bar removed from SubHeader.tsx')
 assert.ok(!headerSrc.includes('handleMinimize') && !headerSrc.includes('Minimize Window'), 'Custom window buttons removed from Header.tsx')
+assert.ok(
+  headerSrc.includes('grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]') &&
+    headerSrc.includes('justify-self-center'),
+  'Header.tsx must use symmetric 3-column CSS Grid (1fr auto 1fr) to lock the language selector to the true window center'
+)
 assert.ok(!textPopoverSrc.includes('Workspace Layout'), 'Workspace Layout is NOT clumped inside Text menu')
 for (const removedToggle of [
   'High-Contrast Text',
@@ -257,11 +265,33 @@ assert.ok(
 const corruptedRestored = sanitizeWorkspaceDisplaySettings({
   fontSizePx: 999,
   languageAColor: 'not-a-color',
-  viewMode: 'invalid_mode' as unknown as 'dual'
+  viewMode: 'invalid_mode' as unknown as 'dual',
+  paragraphOrder: 'invalid_order' as unknown as 'newest_bottom'
 })
 assert.equal(corruptedRestored.fontSizePx, 28)
 assert.equal(corruptedRestored.languageAColor, DEFAULT_WORKSPACE_DISPLAY_SETTINGS.languageAColor)
 assert.equal(corruptedRestored.viewMode, DEFAULT_WORKSPACE_DISPLAY_SETTINGS.viewMode)
+assert.equal(corruptedRestored.paragraphOrder, 'newest_bottom')
+const topOrderRestored = sanitizeWorkspaceDisplaySettings({ paragraphOrder: 'newest_top' })
+assert.equal(topOrderRestored.paragraphOrder, 'newest_top')
+
+const settingsModalSrc = fs.readFileSync(
+  path.resolve('src/renderer/src/components/Modals/SettingsModal.tsx'),
+  'utf-8'
+)
+assert.ok(
+  !settingsModalSrc.includes('Call Audio Volume') &&
+    !settingsModalSrc.includes('Voice Detection Sensitivity') &&
+    settingsModalSrc.includes('Test Sound'),
+  'SettingsModal must omit Call Audio Volume and Voice Detection Sensitivity sliders while preserving Test Sound'
+)
+assert.ok(
+  settingsModalSrc.includes('Paragraph Flow Direction') &&
+    layoutPopoverSrc.includes('Paragraph Flow') &&
+    workspaceSrc.includes('MutationObserver') &&
+    workspaceSrc.includes("paragraphOrder === 'newest_top'"),
+  'Paragraph flow direction selector and continuous MutationObserver auto-scroll must be wired end-to-end'
+)
 console.log('  Separate Layout & Text menus | Original/Translation headers | No VU bar | No custom window buttons: VERIFIED')
 console.log('PASS: Criterion 3 satisfied.\n')
 
@@ -284,6 +314,7 @@ const auditedFiles = [
   ['src/renderer/src/components/Workspace/DualPaneWorkspace.tsx', workspaceSrc],
   ['src/renderer/src/components/Workspace/UtteranceCard.tsx', utteranceSrc],
   ['src/renderer/src/components/Workspace/TranslationCard.tsx', translationSrc],
+  ['src/renderer/src/components/Modals/SettingsModal.tsx', settingsModalSrc],
   ['src/renderer/src/components/HUD/TeleprompterHud.tsx', hudSrc]
 ]
 const emojiRegex = /\p{Extended_Pictographic}/u

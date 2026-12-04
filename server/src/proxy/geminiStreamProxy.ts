@@ -126,12 +126,16 @@ const CLOSED_CLASS_STOPWORDS: Record<string, Set<string>> = {
     'alli', 'allí', 'muy', 'mas', 'más', 'tambien', 'también', 'tiene', 'tienen', 'tengo',
     'tienes', 'tenemos', 'está', 'estan', 'están', 'estoy', 'eres', 'somos', 'fue', 'era', 'hay',
     'hacer', 'puede', 'puedo', 'pueden', 'quiere', 'quiero', 'necesito', 'necesita', 'hola',
-    'gracias', 'buenos', 'buenas', 'dias', 'días', 'tardes', 'noches', 'antes', 'despues',
+    'gracias', 'buenos', 'buenas', 'día', 'dia', 'dias', 'días', 'tardes', 'noches', 'antes', 'despues',
     'después', 'ahora', 'hoy', 'mañana', 'ayer', 'siempre', 'nunca', 'todo', 'toda', 'todos',
     'todas', 'nada', 'algo', 'usted', 'ustedes', 'nosotros', 'ellos', 'ellas', 'ella', 'sus',
     'mis', 'tus', 'sea', 'entonces', 'luego', 'así', 'asi', 'primer', 'primero', 'primera',
     'nombre', 'apellido', 'disponibilidad', 'cita', 'doctora', 'hemos', 'había', 'habia',
-    'próxima', 'proxima', 'hace', 'les', 'nos'
+    'próxima', 'proxima', 'hace', 'les', 'nos', 'yo', 'estaba', 'estaban', 'dio', 'hice',
+    'hizo', 'sé', 'ni', 'pues', 'mismo', 'misma', 'mucho', 'mucha', 'muchos', 'muchas',
+    'muchísimo', 'muchisimo', 'otro', 'otra', 'otros', 'otras', 'sí', 'frente', 'todavía',
+    'todavia', 'aunque', 'sino', 'hacia', 'hasta', 'sobre', 'entre', 'desde', 'durante',
+    'contra', 'tampoco', 'además', 'ademas'
   ]),
   fr: new Set([
     'les', 'des', 'une', 'sont', 'suis', 'êtes', 'sommes', 'avec', 'pour', 'dans', 'mais',
@@ -211,11 +215,26 @@ export function detectSpokenLanguageFromText(
     scores[lang] = 0
   }
 
+  const hasOtherAccentLang = candidates.some(
+    (c) => c !== 'es' && ['fr', 'pt', 'it', 'de', 'ca', 'gl', 'hu', 'cs', 'sk', 'is', 'vi'].includes(c)
+  )
+
   for (const word of proseWords) {
+    let matchedAnyCandidate = false
     for (const lang of candidates) {
       if (CLOSED_CLASS_STOPWORDS[lang]?.has(word)) {
         scores[lang] = (scores[lang] || 0) + 1
+        matchedAnyCandidate = true
       }
+    }
+    // Unambiguous Spanish orthographic diacritics: `ñ` is uniquely Spanish; acute/umlaut vowels
+    // boost Spanish only when no other candidate language shares Latin acute/umlaut diacritics.
+    if (
+      scores.es !== undefined &&
+      !matchedAnyCandidate &&
+      (/ñ/i.test(word) || (!hasOtherAccentLang && /[áéíóúü]/i.test(word)))
+    ) {
+      scores.es += 1
     }
   }
 
@@ -276,9 +295,15 @@ export function resolveEffectiveTranslationDirection(params: {
   if (params.operatingMode === 'conversation' && baseA !== baseB) {
     const lexical = detectSpokenLanguageFromText(params.cleanSourceText, [baseA, baseB])
     if (params.trustSourceLang) {
-      // Soniox provides native strict multilingual ID: trust baseA -> baseB unless
-      // lexical evidence overwhelmingly proves the opposite language (>= 3 hits, 0 in baseA).
-      if (lexical.language === baseB && lexical.bestHits >= 3 && (lexical.scores[baseA] || 0) === 0) {
+      // Soniox provides native multilingual ID, but Spanglish/filler openings (e.g. "Mm-hmm. And, uh, el día...")
+      // can cause Soniox to lock the wrong language tag onto a predominantly opposite-language turn.
+      // Override cleanly whenever lexical evidence strongly favors baseB (>= 2 hits and >= 2x baseA hits).
+      const baseAHits = lexical.scores[baseA] || 0
+      if (
+        lexical.language === baseB &&
+        lexical.bestHits >= 2 &&
+        lexical.bestHits >= Math.max(2, baseAHits * 2)
+      ) {
         return { effectiveSourceLang: baseB, effectiveTargetLang: baseA, isDirectionLocked: true }
       }
       return { effectiveSourceLang: baseA, effectiveTargetLang: baseB, isDirectionLocked: true }
@@ -381,15 +406,15 @@ const DOMAIN_INSTRUCTIONS: Record<string, string> = {
  */
 const COMPACT_DOMAIN_INSTRUCTIONS: Record<string, string> = {
   medical:
-    'Clinical medical interpreter. Preserve ICD-10 terms, dosages, vitals, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+    'Clinical medical interpreter. Preserve ICD-10 terms, dosages, vitals, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
   legal:
-    'Courtroom legal interpreter. Preserve legal terms, statutes, dates, sums, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+    'Courtroom legal interpreter. Preserve legal terms, statutes, dates, sums, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
   technical:
-    'Technical engineering interpreter. Preserve acronyms, protocols, numbers, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+    'Technical engineering interpreter. Preserve acronyms, protocols, numbers, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
   business:
-    'Corporate business interpreter. Formal register; preserve figures, KPIs, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only, no quotes or markdown.',
+    'Corporate business interpreter. Formal register; preserve figures, KPIs, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
   general:
-    'Simultaneous interpreter. Accurate, natural translation preserving numbers, names, and spellings verbatim. Plain text only, no quotes or markdown.'
+    'Simultaneous interpreter. Accurate, natural translation preserving numbers, names, and spellings verbatim. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.'
 }
 
 const OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS = 1_800
@@ -1203,7 +1228,7 @@ export async function handleGeminiTranslateStream(params: {
     .slice(-maxHistory)
     .map((turn) => {
       if (payload.compactPrompt) {
-        return `"${formatHistorySnippet(turn.sourceText)}" -> "${formatHistorySnippet(turn.translatedText)}"`
+        return `Source: "${formatHistorySnippet(turn.sourceText)}" | Translation: "${formatHistorySnippet(turn.translatedText)}"`
       }
       const turnSrc = normalizeBaseLangCode(turn.sourceLang).toUpperCase()
       const turnTgt = normalizeBaseLangCode(turn.targetLang).toUpperCase()

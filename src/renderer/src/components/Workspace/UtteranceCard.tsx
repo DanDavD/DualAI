@@ -2,7 +2,7 @@
  * DUALAI - Source Utterance Row Component (Left Pane / Original)
  * Renders clean, boxless flowing paragraphs colored strictly by SPOKEN LANGUAGE
  * (so all speakers of the same language share identical font, size, and color).
- * Live in-progress drafts render softer and transition smoothly into crisp final typography.
+ * Renders immediately at full definitive color and weight with zero opacity activation shift.
  */
 
 import React, { useState, useRef, useEffect } from 'react'
@@ -94,7 +94,7 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
 
   return (
     <div className="group relative text-sm select-none">
-      {/* Flowing, Boxless Source Paragraph (Non-Selectable, Zero Hover Layout Shift, GPU-Smooth) */}
+      {/* Flowing, Boxless Source Paragraph (Non-Selectable, Full Definitive Color From First Character) */}
       <div
         style={{
           fontFamily: fontMetrics.fontFamily,
@@ -102,17 +102,15 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
           fontSize: `${sourceFontSizePx}px`,
           lineHeight: lineMetrics.lineHeight,
           color: resolvedColor,
-          opacity: hasSplitDraftParts ? (isStacked ? 0.85 : 1) : isInterim ? 0.6 : isStacked ? 0.85 : 1
+          opacity: 1
         }}
-        className={`select-none transition-opacity duration-150 ${
-          hasSplitDraftParts ? 'font-normal' : isInterim ? 'font-light' : 'font-normal'
-        }`}
+        className="select-none font-normal"
       >
         {hasSplitDraftParts ? (
           <>
             <span>{highlightCriticalEntities(finalizedPart)}</span>
             {interimPart && (
-              <span className="font-light opacity-55">
+              <span>
                 {/^[,.;:!?。，、？！]/.test(interimPart) ? '' : ' '}
                 {highlightCriticalEntities(interimPart)}
               </span>

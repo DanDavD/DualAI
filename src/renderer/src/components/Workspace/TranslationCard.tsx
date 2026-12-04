@@ -2,7 +2,7 @@
  * DUALAI - Target Translation Row Component (Right Pane / Translation)
  * Renders clean, boxless flowing paragraphs ("what to say") colored strictly by
  * SPOKEN LANGUAGE so all speakers of the same language share identical typography.
- * Live drafts render in softer weight/opacity and snap cleanly into final text on commit.
+ * Streams immediately at full definitive color and weight with zero opacity activation shift.
  */
 
 import React, { useState } from 'react'
@@ -68,7 +68,6 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
     }
   }
 
-  const isInProgressVisual = isDraft || isStreaming
   const fontMetrics = resolveFontFamilyCss(displaySettings.fontFamily)
   const lineMetrics = resolveLineSpacingMetrics(displaySettings.lineSpacing)
   const resolvedColor = textColor || displaySettings.languageAColor
@@ -125,7 +124,7 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
         </div>
       )}
 
-      {/* Flowing Target Translation: Non-Selectable, GPU-Smooth Opacity Transition */}
+      {/* Flowing Target Translation: Non-Selectable, Full Definitive Color From First Token */}
       <div
         style={{
           fontFamily: fontMetrics.fontFamily,
@@ -133,23 +132,18 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
           fontSize: `${displaySettings.fontSizePx}px`,
           lineHeight: lineMetrics.lineHeight,
           color: resolvedColor,
-          opacity: isInProgressVisual ? 0.62 : 1
+          opacity: 1
         }}
-        className={`select-none min-h-[22px] transition-opacity duration-150 ${
-          isInProgressVisual ? 'font-light' : 'font-normal'
-        }`}
+        className="select-none min-h-[22px] font-normal"
       >
         {translation?.translatedText ? (
           highlightCriticalEntities(translation.translatedText)
         ) : isWaitingForPause ? (
-          <span className="font-light text-text-muted text-xs italic">Listening...</span>
+          <span className="font-normal text-text-muted text-xs italic">Listening...</span>
         ) : isStreaming || isDraft ? (
-          <span className="font-light text-text-muted text-xs">Translating...</span>
+          <span className="font-normal text-text-muted text-xs">Translating...</span>
         ) : (
-          <span className="font-light text-text-muted text-xs italic">Translation unavailable</span>
-        )}
-        {isStreaming && translation?.translatedText && (
-          <span className="inline-block w-1.5 h-3.5 bg-accent-emerald/70 ml-1 animate-pulse align-middle" />
+          <span className="font-normal text-text-muted text-xs italic">Translation unavailable</span>
         )}
       </div>
 

@@ -896,3 +896,28 @@ Eliminate idle and self-voice Soniox token waste, preserve OS-wide call hold mut
   3. Removed premature `lg:absolute` centering in `Header.tsx` (deferring to `xl:`/`2xl:` with dot-only compact status below `lg` and flexible `LanguageSelector` widths).
   4. Converted `FloatingTransportPill.tsx` into a dedicated `shrink-0` `<footer>` dock below `<DualPaneWorkspace />`, moving `"Jump to latest"` and transcript bottom clearance strictly above the dock.
 * **Result:** `npm run typecheck`, `npm run build`, `npm run build:gateway`, `npm run security:gate`, and all gateway scalability/translation/zero-word-loss test suites passed 100%, verified via Peer-Pair Code & UX Review and AI Agent Auditor.
+
+
+---
+
+### INCIDENT 039: Live View Paragraph Flow, Long-Paragraph Auto-Scroll Cutoff, Delayed Atomic Translation, Opacity Shift, Audio Slider Clutter & Spanglish Filler Lock
+
+* **Date:** 2026-12-04
+* **Severity:** High (Core Live Reading Ergonomics, Streaming Latency & Bilingual Direction Fidelity)
+* **Situation:** During extended real-world interpretation sessions, users reported six concrete issues:
+  1. No toggle to anchor newest paragraphs at the top of the screen (`newest_top`) vs bottom (`newest_bottom`).
+  2. Long growing paragraphs stopped auto-scrolling mid-paragraph and clipped offscreen, requiring repeated `"Jump to latest"` clicks.
+  3. Live translations waited for pauses/paragraph completion (`atomic_on_commit`) instead of streaming progressively alongside Soniox source words.
+  4. Both source and translation text started dimmed (`opacity: 0.55–0.62`, `font-light`) and "lit up" into full color on finalization.
+  5. `SettingsModal` exposed unnecessary `Call Audio Volume` and `Voice Detection Sensitivity` sliders around `Test Sound`.
+  6. Utterances beginning with brief English fillers (`"Mm-hmm. And, uh,"`) before Spanish clauses remained locked as `EN -> ES` and echoed prompt arrows or meta-notes.
+* **Task:** Deliver all five live UI/UX upgrades and the three-layer Spanglish filler language-lock fix under `DUALAI-GOV-2026-V1` with zero regressions, zero emojis, zero explicit `any` types, and verified build/test green status.
+* **Action:**
+  1. Added persisted `paragraphOrder: 'newest_bottom' | 'newest_top'` in `src/types/settings.ts` and `typographyPreferences.ts`, wired into both `SettingsModal.tsx` (`Reading & Teleprompter`) and `WorkspaceLayoutPopover.tsx` (`Paragraph Flow`).
+  2. Upgraded `DualPaneWorkspace.tsx` to support chronological and reverse row/draft ordering, removed `[content-visibility:auto]` height oscillation, added `ResizeObserver` + `MutationObserver` with `requestAnimationFrame` pinning (`syncScrollOnContentGrowth`), guarded `handleScroll` against layout-growth false disengagement while honoring wheel, pointer scrollbar drag, touch, and keyboard navigation (`onKeyDown`), added `newest_top` paused-reader history anchoring (`preserveReversedHistoryAnchor` `scrollTop += deltaH`), and edge-matched `"Jump to latest"` (`top-3` / `ArrowUpCircle` vs `bottom-3` / `ArrowDownCircle`).
+  3. Configured `SonioxLiveGeminiTranslator` in `SessionContext.tsx` to `revealMode: 'live_stream'` (`runOnChunkWords: 3`, `breathPauseMs: 120`, `activeInterimBreathMs: 240`) and removed `isBackgroundAtomicStt` holdback in `DualPaneWorkspace.tsx`.
+  4. Removed all provisional opacity/weight dimming (`opacity: 1`, `font-normal`) in `UtteranceCard.tsx` and `TranslationCard.tsx`.
+  5. Removed `Call Audio Volume` and `Voice Detection Sensitivity` sliders from `SettingsModal.tsx` and moved `Test Sound` cleanly into the `Audio Devices` card.
+  6. Applied non-destructive lexical language reconciliation (`sonioxStreamAssembler.ts`, preserving raw stream continuity across sticky frames), shared mid-draft + commit-time `directionFlipped` slot reset + stale draft clearing (`sonioxLiveGeminiTranslator.ts`, `SessionContext.tsx`), and partner-aware Spanish diacritic/stopword scoring + arrow-free compact history (`geminiStreamProxy.ts`).
+  7. Converted `Header.tsx` to symmetric `px-3` + 3-column CSS Grid (`grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]`, `>= 600px` macOS / `>= 1080px` Windows) with OS window-control clearance nested inside outer columns and progressive label compaction in `Header.tsx`, `QuotaGauge.tsx`, and `AudioSourcePopover.tsx`, aligning `English ⇄ Español` strictly to the true 50% window center across windowed and fullscreen sizes.
+* **Result:** `npm run typecheck`, `npm run build`, `npm run build:gateway`, `npm run security:gate` (0 secrets across 158 index files + 7 bundles), `test_card16_typography_personalization.ts` (4/4), `test_soniox_unified_engine.ts` (5/5 including sticky-tag multi-frame Spanglish & commit-time `directionFlipped` regression tests), `test_soniox_zero_word_loss.ts` (6/6), and `test_openrouter_translation.ts` (4/4) all passed 100%, verified under Peer-Pair UX Review and Peer-Pair Code Review / AI Agent DoD Audit (`DUALAI-GOV-2026-V1`).

@@ -10,6 +10,7 @@ import {
   WorkspaceDisplaySettings,
   WorkspaceFontFamily,
   WorkspaceLineSpacing,
+  WorkspaceParagraphOrder,
   WorkspaceViewMode
 } from '../../../types/settings'
 
@@ -92,6 +93,26 @@ export const VIEW_MODE_OPTIONS: Array<{
     label: 'Compact Stacked',
     shortLabel: 'Stacked',
     description: 'Source line stacked cleanly above target translation in one column'
+  }
+]
+
+export const PARAGRAPH_ORDER_OPTIONS: Array<{
+  id: WorkspaceParagraphOrder
+  label: string
+  shortLabel: string
+  description: string
+}> = [
+  {
+    id: 'newest_bottom',
+    label: 'Newest at Bottom',
+    shortLabel: 'Bottom',
+    description: 'Chronological flow — new paragraphs append below'
+  },
+  {
+    id: 'newest_top',
+    label: 'Newest at Top',
+    shortLabel: 'Top',
+    description: 'Reverse flow — latest paragraph stays pinned at the top'
   }
 ]
 
@@ -202,6 +223,7 @@ export function sanitizeWorkspaceDisplaySettings(
   const validFonts: WorkspaceFontFamily[] = ['inter', 'geist_mono', 'system_sans', 'high_legibility']
   const validSpacings: WorkspaceLineSpacing[] = ['compact', 'standard', 'relaxed']
   const validViews: WorkspaceViewMode[] = ['dual', 'stacked']
+  const validOrders: WorkspaceParagraphOrder[] = ['newest_bottom', 'newest_top']
 
   return {
     fontFamily: validFonts.includes(raw.fontFamily as WorkspaceFontFamily)
@@ -221,6 +243,9 @@ export function sanitizeWorkspaceDisplaySettings(
     viewMode: validViews.includes(raw.viewMode as WorkspaceViewMode)
       ? (raw.viewMode as WorkspaceViewMode)
       : DEFAULT_WORKSPACE_DISPLAY_SETTINGS.viewMode,
+    paragraphOrder: validOrders.includes(raw.paragraphOrder as WorkspaceParagraphOrder)
+      ? (raw.paragraphOrder as WorkspaceParagraphOrder)
+      : DEFAULT_WORKSPACE_DISPLAY_SETTINGS.paragraphOrder,
     languageAColor: sanitizeHexColor(
       raw.languageAColor,
       DEFAULT_WORKSPACE_DISPLAY_SETTINGS.languageAColor

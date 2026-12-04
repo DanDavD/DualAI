@@ -217,6 +217,166 @@ async function run(): Promise<void> {
   liveTranslator.reset()
   sttAssembler.reset()
 
+  // 3b) Sticky-tag multi-frame Spanglish regression + live_stream directionFlipped recovery (draft & commit)
+  const spanglishDrafts: UnifiedTurnSnapshot[] = []
+  const spanglishCommits: UnifiedTurnSnapshot[] = []
+  const spanglishDispatches: SonioxLiveClauseRequest[] = []
+  const spanglishUpdates: SonioxLiveUpdateSnapshot[] = []
+  const spanglishCancelled: string[] = []
+  const spanglishTranslator = new SonioxLiveGeminiTranslator(
+    {
+      dispatchClause: (req) => spanglishDispatches.push(req),
+      onLiveUpdate: (snap) => spanglishUpdates.push(snap),
+      cancelClause: (id) => spanglishCancelled.push(id)
+    },
+    { revealMode: 'live_stream', runOnChunkWords: 3, breathPauseMs: 120, activeInterimBreathMs: 240 }
+  )
+  const spanglishAsm = new SonioxStreamAssembler(
+    {
+      channelId: 'channel_b',
+      sourceLang: 'en',
+      targetLang: 'es',
+      operatingMode: 'conversation',
+      domainId: 'general',
+      confidenceThreshold: 0.75,
+      sameLanguageSettleMs: 4500,
+      translationMode: 'none'
+    },
+    {
+      onUnifiedDraft: (snap) => {
+        spanglishDrafts.push(snap)
+        spanglishTranslator.ingestDraft({
+          utterance: snap.utterance,
+          sourceLang: snap.utterance.language,
+          targetLang: snap.translation.targetLang,
+          operatingMode: 'conversation',
+          domainId: 'general'
+        })
+      },
+      onUnifiedCommit: (snap) => {
+        spanglishCommits.push(snap)
+        spanglishTranslator.ingestCommit({
+          utterance: snap.utterance,
+          sourceLang: snap.utterance.language,
+          targetLang: snap.translation.targetLang,
+          operatingMode: 'conversation',
+          domainId: 'general'
+        })
+      },
+      onUnifiedCommitUpdate: () => {}
+    }
+  )
+
+  // Frame 1: Filler opening tagged EN -> dispatches initial EN->ES slot
+  spanglishAsm.ingestTokens([
+    { text: 'Mm-hmm.', is_final: true, speaker: '1', language: 'en' },
+    { text: ' And,', is_final: true, speaker: '1', language: 'en' },
+    { text: ' uh,', is_final: true, speaker: '1', language: 'en' }
+  ])
+  assert.equal(spanglishDispatches.length, 1, 'Initial EN filler clause dispatches EN->ES')
+  assert.equal(spanglishDispatches[0].sourceLang, 'en')
+  spanglishDispatches[0].onToken('Mm-hmm. Y, eh,')
+
+  // Frame 2: Spanish body arrives STILL sticky-tagged EN -> flips output to ES->EN, clears stale EN->ES draft,
+  // aborts old slot, and re-dispatches cleanly as ES->EN without splitting the paragraph!
+  spanglishAsm.ingestTokens([
+    { text: ' el', is_final: true, speaker: '1', language: 'en' },
+    { text: ' día', is_final: true, speaker: '1', language: 'en' },
+    { text: ' antes', is_final: true, speaker: '1', language: 'en' },
+    { text: ' de', is_final: true, speaker: '1', language: 'en' },
+    { text: ' Thanksgiving', is_final: true, speaker: '1', language: 'en' },
+    { text: ' yo', is_final: true, speaker: '1', language: 'en' },
+    { text: ' estaba.', is_final: true, speaker: '1', language: 'en' }
+  ])
+  assert.equal(spanglishCommits.length, 0, 'Sticky EN tag must NOT split the ongoing Spanish paragraph')
+  assert.equal(spanglishDrafts[spanglishDrafts.length - 1].utterance.language, 'es')
+  assert.equal(spanglishDrafts[spanglishDrafts.length - 1].translation.targetLang, 'en')
+  assert.ok(spanglishCancelled.length >= 1, 'Wrong-direction EN->ES slot must be aborted on mid-draft flip')
+  assert.ok(
+    spanglishUpdates.some((u) => !u.isCommitted && !u.hasAnyTranslation),
+    'live_stream mid-draft flip must emit empty clear snapshot to wipe stale wrong-direction UI text'
+  )
+  const flippedDraftDispatch = spanglishDispatches[spanglishDispatches.length - 1]
+  assert.equal(flippedDraftDispatch.sourceLang, 'es')
+  assert.equal(flippedDraftDispatch.targetLang, 'en')
+
+  // Frame 3: Additional Spanish words STILL sticky-tagged EN (final + interim) MUST stay in the SAME paragraph
+  // and MUST NOT drop provisional interim tokens!
+  spanglishAsm.ingestTokens([
+    { text: ' Con', is_final: true, speaker: '1', language: 'en' },
+    { text: ' unas', is_final: true, speaker: '1', language: 'en' },
+    { text: ' amistades', is_final: false, speaker: '1', language: 'en' }
+  ])
+  assert.equal(spanglishCommits.length, 0, 'Frame 3 sticky EN tokens must stay inside the same paragraph')
+  const latestSpanglishDraft = spanglishDrafts[spanglishDrafts.length - 1]
+  assert.equal(latestSpanglishDraft.utterance.language, 'es')
+  assert.equal(
+    latestSpanglishDraft.utterance.interimText,
+    'amistades',
+    'Sticky-tagged interim tokens must NEVER be dropped after lexical reconciliation'
+  )
+  spanglishTranslator.reset()
+  spanglishAsm.reset()
+
+  // 3c) Commit-time directionFlipped recovery: prior wrong-direction slot aborted on ingestCommit
+  //     and full committed text re-dispatched cleanly in corrected direction (zero mixed-language output)
+  const commitFlipDispatches: SonioxLiveClauseRequest[] = []
+  const commitFlipCancelled: string[] = []
+  const commitFlipTranslator = new SonioxLiveGeminiTranslator(
+    {
+      dispatchClause: (req) => commitFlipDispatches.push(req),
+      onLiveUpdate: () => {},
+      cancelClause: (id) => commitFlipCancelled.push(id)
+    },
+    { revealMode: 'live_stream', runOnChunkWords: 3, breathPauseMs: 120, activeInterimBreathMs: 240 }
+  )
+  const flipUtteranceBase = {
+    id: 'turn-commit-flip',
+    channelId: 'channel_b' as const,
+    speakerId: '1',
+    speakerLabel: 'Speaker 1',
+    language: 'en',
+    text: 'Mm-hmm. And, uh,',
+    finalizedText: 'Mm-hmm. And, uh,',
+    interimText: '',
+    tokens: [],
+    isFinal: false,
+    timestampMs: Date.now(),
+    durationMs: 0,
+    averageConfidence: 0.96,
+    receivedAtMs: Date.now()
+  }
+  commitFlipTranslator.ingestDraft({
+    utterance: flipUtteranceBase,
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  assert.equal(commitFlipDispatches.length, 1)
+  commitFlipTranslator.ingestCommit({
+    utterance: {
+      ...flipUtteranceBase,
+      language: 'es',
+      text: 'Mm-hmm. And, uh, porque tengo mucho dolor ahora.',
+      finalizedText: 'Mm-hmm. And, uh, porque tengo mucho dolor ahora.',
+      isFinal: true
+    },
+    sourceLang: 'es',
+    targetLang: 'en',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  assert.equal(commitFlipCancelled.length, 1, 'Commit-time flip must abort stale wrong-direction slot')
+  assert.equal(commitFlipDispatches.length, 2, 'Commit-time flip must re-dispatch full turn in corrected direction')
+  assert.equal(commitFlipDispatches[1].sourceLang, 'es')
+  assert.equal(commitFlipDispatches[1].targetLang, 'en')
+  assert.equal(
+    commitFlipDispatches[1].sourceClauseText,
+    'Mm-hmm. And, uh, porque tengo mucho dolor ahora.'
+  )
+  commitFlipTranslator.reset()
+
   // 4) Default atomic_on_commit + 450ms in-place fast pause reveal (decoupled from paragraph split):
   //    Verifies ZERO live flicker while speaking, 450ms in-place reveal inside SAME box,
   //    ZERO duplicate API calls on Trigger A/B & commit promotion, seamless continuation after
