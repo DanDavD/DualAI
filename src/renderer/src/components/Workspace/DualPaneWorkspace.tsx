@@ -24,7 +24,6 @@ import { DOMAIN_PRESETS } from '../../../../types/domain'
 import { SUPPORTED_LANGUAGES, SupportedLanguage } from '../../../../types/language'
 import { useSession } from '../../context/SessionContext'
 
-declare const __APP_VERSION__: string
 import { SplitDivider } from './SplitDivider'
 import { UtteranceCard } from './UtteranceCard'
 import { TranslationCard } from './TranslationCard'
@@ -523,12 +522,12 @@ export const DualPaneWorkspace: React.FC = () => {
           {hasLiveContent ? (
             <div
               ref={feedContentRef}
-              className={hasTranscriptContent ? 'min-h-full py-3 pb-28' : 'flex h-full w-full flex-col'}
+              className={hasTranscriptContent ? 'min-h-full py-3 pb-6' : 'flex h-full w-full flex-col'}
             >
               {/* Instant Live Listening Stage (Shown immediately on Start while awaiting first spoken words) */}
               {!hasTranscriptContent && (
                 isDualView ? (
-                  <div className="flex flex-1 w-full pb-20 animate-utterance">
+                  <div className="flex flex-1 w-full pb-8 animate-utterance">
                     <div
                       style={{ width: `${splitRatio}%` }}
                       className={`flex flex-col justify-start px-6 pt-8 border-r ${dividerBorderClass}`}
@@ -571,7 +570,7 @@ export const DualPaneWorkspace: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <div className="flex flex-1 w-full flex-col items-center justify-center px-6 pb-24 text-center animate-utterance">
+                  <div className="flex flex-1 w-full flex-col items-center justify-center px-6 pb-8 text-center animate-utterance">
                     <div className="glass-capsule-subtle inline-flex items-center space-x-2.5 rounded-full px-4 py-2 text-xs text-white/80">
                       <AcousticPulse
                         active={isAudioActive && !isSystemAudioMuted}
@@ -995,13 +994,13 @@ export const DualPaneWorkspace: React.FC = () => {
                   )
                 })()}
 
-              {/* Bottom clearance so floating transport pill and shortcut hints never cover the last paragraph */}
-              <div className="h-28 shrink-0" aria-hidden="true" />
+              {/* Clean breathing cushion above the dedicated bottom dock footer */}
+              <div className="h-10 shrink-0" aria-hidden="true" />
               {/* End of live conversation feed */}
             </div>
           ) : (
             /* Original Apple-Native Centered Session Stage (Bento Horizontal Tiles + Sliding Mode Pill) */
-            <div className="flex min-h-full w-full items-center justify-center px-5 py-10 pb-24 sm:px-8">
+            <div className="flex min-h-full w-full items-center justify-center px-5 py-6 sm:px-8">
               <div className="w-full max-w-[760px] flex flex-col items-center text-center space-y-7">
                 {/* 1. Calm Editorial Hero */}
                 <div className="space-y-2.5">
@@ -1116,7 +1115,7 @@ export const DualPaneWorkspace: React.FC = () => {
                       <div
                         role="listbox"
                         tabIndex={-1}
-                        className="glass-sheet animate-glass-pop absolute top-10 z-50 w-[280px] rounded-[20px] p-2 text-left shadow-2xl"
+                        className="glass-sheet animate-glass-pop absolute top-10 z-50 w-[280px] max-w-[calc(100vw-24px)] rounded-[20px] p-2 text-left shadow-2xl"
                       >
                         <div className="relative mb-2">
                           <Search
@@ -1128,9 +1127,9 @@ export const DualPaneWorkspace: React.FC = () => {
                             type="text"
                             value={heroSearch}
                             onChange={(e) => setHeroSearch(e.target.value)}
-                            placeholder={`Search ${
+                            placeholder={`Search ${SUPPORTED_LANGUAGES.length} ${
                               heroPicker === 'source' ? 'source' : 'target'
-                            } language...`}
+                            } languages...`}
                             className="h-8 w-full rounded-full border border-white/[0.09] bg-white/[0.06] pl-8 pr-3 text-xs text-white placeholder:text-white/35 focus:border-accent-steel/70 focus:bg-white/[0.09] focus:outline-none transition"
                           />
                         </div>
@@ -1332,13 +1331,13 @@ export const DualPaneWorkspace: React.FC = () => {
           </div>
         )}
 
-        {/* Floating Liquid Glass Auto-Scroll Resume Pill */}
+        {/* Floating Liquid Glass Auto-Scroll Resume Pill (Strictly above the dedicated bottom dock footer) */}
         {!isAutoScrollActive && hasLiveContent && (
-          <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-30 animate-glass-pop-up">
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 animate-glass-pop-up">
             <button
               type="button"
               onClick={scrollToBottom}
-              className="glass-capsule glass-control-hover flex items-center space-x-2 rounded-full px-4 py-2 text-xs font-medium text-white"
+              className="glass-capsule glass-control-hover flex items-center space-x-2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-[0_8px_24px_rgba(0,0,0,0.55)]"
             >
               <ArrowDownCircle className="h-3.5 w-3.5 text-accent-steel" strokeWidth={1.85} />
               <span>
@@ -1348,18 +1347,13 @@ export const DualPaneWorkspace: React.FC = () => {
           </div>
         )}
 
-        {/* Quiet Liquid Glass Glossary Confirmation Toast (Positioned cleanly above bottom-right transport pill) */}
+        {/* Quiet Liquid Glass Glossary Confirmation Toast (Positioned cleanly inside reading viewport above dock) */}
         {glossaryNotification && (
-          <div className="glass-capsule animate-glass-pop-up absolute bottom-20 right-5 z-30 flex items-center space-x-2 rounded-full px-3.5 py-2 text-[11px] font-medium text-accent-emerald">
+          <div className="glass-capsule animate-glass-pop-up absolute bottom-3 right-4 z-30 flex items-center space-x-2 rounded-full px-3.5 py-2 text-[11px] font-medium text-accent-emerald">
             <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.85} />
             <span>{glossaryNotification}</span>
           </div>
         )}
-
-        {/* Subtle Bottom-Left App Version Indicator */}
-        <div className="pointer-events-none absolute bottom-5 left-5 z-20 select-none font-mono text-[10px] tracking-wide text-white/30">
-          v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.10'}
-        </div>
       </div>
     </div>
   )

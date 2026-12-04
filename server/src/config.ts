@@ -204,7 +204,13 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
         : 1200
     ),
     geminiApiKey: normalizeSecret(process.env.GEMINI_API_KEY),
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash-lite',
+    geminiModel: (() => {
+      const raw = process.env.GEMINI_MODEL?.trim()
+      if (!raw || /^gemini-2\.[05]-flash(?:-[a-z0-9-]+)*$/i.test(raw)) {
+        return 'gemini-3.5-flash-lite'
+      }
+      return raw
+    })(),
     geminiBaseUrl: process.env.GEMINI_BASE_URL?.trim().replace(/\/+$/, '') || null,
     supabaseUrl: process.env.SUPABASE_URL?.trim() || null,
     supabaseServiceRoleKey: normalizeSecret(process.env.SUPABASE_SERVICE_ROLE_KEY),

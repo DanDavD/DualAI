@@ -21,7 +21,7 @@ import { isMac, isWindows } from '../../utils/platform'
 /**
  * DUALAI — Unified Apple macOS Tahoe Liquid Glass Top Command Bar
  * Clean top navigation bar with live status on the left, unified language pair in the center,
- * and single-purpose tool capsules on the right (while Start/Stop & Mute float intuitively at bottom-right).
+ * and single-purpose tool capsules on the right (while Start/Stop & Mute sit cleanly in the dedicated bottom dock).
  */
 export const Header: React.FC = () => {
   const {
@@ -113,18 +113,18 @@ export const Header: React.FC = () => {
       role="toolbar"
       aria-label="Master Session Command Bar"
       onKeyDown={handleToolbarKeyDown}
-      className={`app-drag-region relative z-40 flex h-[54px] w-full shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] bg-white/[0.02] backdrop-blur-2xl select-none ${
-        isMac ? 'pl-[80px] pr-3.5' : isWin ? 'pl-3.5 pr-[148px]' : 'px-3.5'
+      className={`app-drag-region relative z-40 flex h-[54px] w-full shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.06] bg-white/[0.02] backdrop-blur-2xl select-none ${
+        isMac ? 'pl-[76px] pr-3' : isWin ? 'pl-3 pr-[144px]' : 'px-3'
       }`}
     >
       {/* LEFT CLUSTER: Calm App Identity, Top-Left Quick Notes Toggle & Live Acoustic Status Pill */}
-      <div className="app-no-drag flex items-center space-x-2 shrink-0">
-        <span className="hidden md:inline text-[13px] font-semibold tracking-tight text-white/85">
+      <div className="app-no-drag flex items-center gap-1.5 min-w-0 shrink-0">
+        <span className="hidden xl:inline text-[13px] font-semibold tracking-tight text-white/85">
           DualAI
         </span>
 
         {/* Compact Top-Left Interpreter Sticky Note Toggle */}
-        <div className="flex items-center" data-tour-id="quick-notes">
+        <div className="flex items-center shrink-0" data-tour-id="quick-notes">
           <GlassTooltip
             label="Quick Notes"
             description={
@@ -150,7 +150,7 @@ export const Header: React.FC = () => {
               }`}
             >
               <StickyNote className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="hidden xl:inline">Notes</span>
+              <span className="hidden 2xl:inline">Notes</span>
               {hasStickyNoteContent && !isStickyNoteOpen && (
                 <span
                   aria-hidden="true"
@@ -161,28 +161,28 @@ export const Header: React.FC = () => {
           </GlassTooltip>
         </div>
 
-        {/* Plain-English Live Status Indicator */}
+        {/* Plain-English Live Status Indicator (dot-only below lg so narrow half-screen never collides) */}
         <div
           role="status"
           aria-live="polite"
-          title={`Latency: ${endToEndLatencyMs > 0 ? `${endToEndLatencyMs}ms` : '--'}`}
-          className={`flex items-center space-x-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-all duration-200 ${
+          title={`${pipelineState.label} | Latency: ${endToEndLatencyMs > 0 ? `${endToEndLatencyMs}ms` : '--'}`}
+          className={`flex items-center space-x-1.5 rounded-full py-1 text-[11px] font-medium transition-all duration-200 ${
             isAudioActive
-              ? 'bg-white/[0.07] border border-white/[0.1] text-white/90'
-              : 'hidden sm:flex text-white/45'
+              ? 'bg-white/[0.07] border border-white/[0.1] px-2 lg:px-2.5 text-white/90'
+              : 'px-1.5 lg:px-2 text-white/45'
           }`}
         >
           <AcousticPulse active={isLivePulsing} tone={pipelineState.accentToken} />
-          <span className="truncate max-w-[115px]">{pipelineState.label}</span>
+          <span className="hidden lg:inline truncate max-w-[96px]">{pipelineState.label}</span>
         </div>
       </div>
 
-      {/* CAPSULE 2 (TRUE MATHEMATICAL CENTER): Unified Language Pair Capsule */}
+      {/* CAPSULE 2: Unified Language Pair Capsule (in normal flex flow below xl / 1680px on Windows to guarantee zero overlap) */}
       <div
-        className={`app-no-drag flex items-center justify-center min-w-0 ${
+        className={`app-no-drag flex items-center justify-center min-w-0 shrink ${
           isWin
-            ? 'xl:absolute xl:left-1/2 xl:-translate-x-1/2'
-            : 'lg:absolute lg:left-1/2 lg:-translate-x-1/2'
+            ? 'min-[1680px]:absolute min-[1680px]:left-1/2 min-[1680px]:-translate-x-1/2'
+            : 'xl:absolute xl:left-1/2 xl:-translate-x-1/2'
         }`}
         data-tour-id="languages"
       >
@@ -230,10 +230,10 @@ export const Header: React.FC = () => {
           {/* 2. Mode & Topic */}
           <ModeTopicPopover />
 
-          <span className="hidden sm:block h-3.5 w-px bg-white/[0.1]" />
+          <span className="hidden md:block h-3.5 w-px bg-white/[0.1]" />
 
           {/* 3. Reading Layout & 4. Text & Colors */}
-          <div className="hidden sm:flex items-center space-x-0.5">
+          <div className="hidden md:flex items-center space-x-0.5">
             <WorkspaceLayoutPopover />
             <TextPersonalizationPopover />
           </div>

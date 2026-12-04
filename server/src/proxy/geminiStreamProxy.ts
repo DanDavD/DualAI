@@ -42,18 +42,66 @@ const STT_REPAIR_GUIDANCE =
   'The input comes from live speech-to-text and may contain phonetic mishearings, stray punctuation, or spelled-out letters. Silently infer intended meaning while preserving every conditional, negation, proper name, and spelled-out letter sequence. CRITICAL: Always translate ALL surrounding words into the target language; never merely clean up or echo the source text. Output ONLY the clean plain-text translation without quotes, markdown, or labels.'
 
 const LANGUAGE_DISPLAY_NAMES: Record<string, string> = {
-  en: 'English',
-  es: 'Spanish',
-  fr: 'French',
-  pt: 'Portuguese',
-  de: 'German',
-  it: 'Italian',
-  zh: 'Chinese',
-  ja: 'Japanese',
-  ko: 'Korean',
-  ru: 'Russian',
+  af: 'Afrikaans',
+  sq: 'Albanian',
   ar: 'Arabic',
-  hi: 'Hindi'
+  az: 'Azerbaijani',
+  eu: 'Basque',
+  be: 'Belarusian',
+  bn: 'Bengali',
+  bs: 'Bosnian',
+  bg: 'Bulgarian',
+  ca: 'Catalan',
+  zh: 'Chinese',
+  hr: 'Croatian',
+  cs: 'Czech',
+  da: 'Danish',
+  nl: 'Dutch',
+  en: 'English',
+  et: 'Estonian',
+  fi: 'Finnish',
+  fr: 'French',
+  gl: 'Galician',
+  de: 'German',
+  el: 'Greek',
+  gu: 'Gujarati',
+  he: 'Hebrew',
+  hi: 'Hindi',
+  hu: 'Hungarian',
+  id: 'Indonesian',
+  it: 'Italian',
+  ja: 'Japanese',
+  kn: 'Kannada',
+  kk: 'Kazakh',
+  ko: 'Korean',
+  lv: 'Latvian',
+  lt: 'Lithuanian',
+  mk: 'Macedonian',
+  ms: 'Malay',
+  ml: 'Malayalam',
+  mr: 'Marathi',
+  no: 'Norwegian',
+  fa: 'Persian',
+  pl: 'Polish',
+  pt: 'Portuguese',
+  pa: 'Punjabi',
+  ro: 'Romanian',
+  ru: 'Russian',
+  sr: 'Serbian',
+  sk: 'Slovak',
+  sl: 'Slovenian',
+  es: 'Spanish',
+  sw: 'Swahili',
+  sv: 'Swedish',
+  tl: 'Tagalog',
+  ta: 'Tamil',
+  te: 'Telugu',
+  th: 'Thai',
+  tr: 'Turkish',
+  uk: 'Ukrainian',
+  ur: 'Urdu',
+  vi: 'Vietnamese',
+  cy: 'Welsh'
 }
 
 // Unambiguous closed-class stopwords per language.
@@ -110,7 +158,8 @@ const CLOSED_CLASS_STOPWORDS: Record<string, Set<string>> = {
   ])
 }
 
-const NON_LATIN_SCRIPT_REGEX = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Devanagari}]/u
+const NON_LATIN_SCRIPT_REGEX =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Devanagari}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Bengali}\p{Script=Gujarati}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Gurmukhi}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Thai}]/u
 
 const SPELLED_SEQUENCE_REGEX = /\b[a-z](?:-[a-z]){1,}\b/gi
 
@@ -922,7 +971,7 @@ async function streamGeminiCandidateChain(params: {
 }): Promise<{ text: string; servedModel: string }> {
   const client = getGenAiClient(params.apiKey, params.baseUrl)
   const rawCandidates = Array.from(
-    new Set([params.primaryModel, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'])
+    new Set([params.primaryModel, 'gemini-3.5-flash-lite', 'gemini-3.5-flash'])
   )
   const filteredCandidates = rawCandidates.filter((m) => !unavailableGeminiModels.has(m))
   const candidateModels = filteredCandidates.length > 0 ? filteredCandidates : rawCandidates

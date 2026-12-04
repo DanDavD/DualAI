@@ -659,7 +659,7 @@ async function run(): Promise<void> {
     openRouterHedgeDelayMs: 180,
     geminiApiKey: 'gem-hedge-test',
     geminiBaseUrl: `http://127.0.0.1:${hedgeGemPort}`,
-    geminiModel: 'gemini-2.5-flash-lite'
+    geminiModel: 'gemini-3.5-flash-lite'
   })
 
   try {
@@ -794,7 +794,7 @@ async function run(): Promise<void> {
       openRouterHedgeDelayMs: 0,
       geminiApiKey: 'gem-dual',
       geminiBaseUrl: `http://127.0.0.1:${dualGemPort}`,
-      geminiModel: 'gemini-2.5-flash-lite'
+      geminiModel: 'gemini-3.5-flash-lite'
     })
 
     const invokeDirectTranslate = (userId: string): Promise<{ status: number; body: string }> =>

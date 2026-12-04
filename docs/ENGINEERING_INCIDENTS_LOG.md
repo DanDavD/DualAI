@@ -880,3 +880,19 @@ Eliminate idle and self-voice Soniox token waste, preserve OS-wide call hold mut
   4. Added pooled `http`/`https` keep-alive + TLS session caching (`maxSockets = 256`, `maxCachedSessions = 256`), raised NAT-safe rate limits (`ip: 600/120`, `ws-ip: 150/25`, `user: 90/12`), staggered `SIGTERM` `1001` drains (`0..2500ms` jitter), spaced client background pings to jittered `45–55s` in `SessionContext.tsx`, and upgraded `fly.toml` (`2gb`, `2 CPUs`, `220/350` limits) and `server/Dockerfile` (`1536 MB` heap).
   5. Expanded `scripts/test_gateway_scalability_resilience.ts` to 11 end-to-end tests certifying 100 cold JWKS logins, Hedged Requests, TTFT/stream separation, Dual Bulkhead overflow, 25s quota batching, and 100 simultaneous WS + SSE users with staggered `1001` drain.
 * **Result:** `scripts/test_gateway_scalability_resilience.ts` (11/11), all existing regression suites, `npm run typecheck`, `npm run build`, `npm run build:gateway`, and `npm run security:gate` passed 100%.
+
+
+---
+
+### INCIDENT 038: Gemini 2.5 Flash-Lite Retirement, Half-Screen UI Overlap & 14-to-60 Soniox Language Expansion
+
+* **Date:** 2026-12-04
+* **Severity:** Medium-High (UX Readability, Fallback Latency & Language Parity)
+* **Situation:** Live half-screen desktop usage revealed that (1) the top bar's centered language pill collided with the left status badge and right toolbar icons, (2) the `fixed` bottom transport pill overlapped both scrolled transcript lines and the centered `"Jump to latest"` button, (3) `gemini-2.5-flash-lite` remained as default/fallback despite December 2026 retirement risk, and (4) only 14 of Soniox's 60 supported languages were selectable.
+* **Task:** Eliminate Gemini 2.5 references, expose all 60 officially supported Soniox languages end-to-end, and make both the top bar and bottom transport controls physically overlap-free at half-screen and full-screen widths under `DUALAI-GOV-2026-V1`.
+* **Action:**
+  1. Migrated `server/src/config.ts` and `server/src/proxy/geminiStreamProxy.ts` to `'gemini-3.5-flash-lite'` -> `'gemini-3.5-flash'` with automatic env-var normalization away from retired `gemini-2.0/2.5-flash*` strings.
+  2. Synchronized all 60 official Soniox ISO 639-1 languages across `src/types/language.ts`, `sonioxWsProxy.ts`, `deepgramWsProxy.ts`, and `geminiStreamProxy.ts` (display names + non-Latin script regex), plus keyboard scroll-into-view in `LanguageSelector.tsx`.
+  3. Removed premature `lg:absolute` centering in `Header.tsx` (deferring to `xl:`/`2xl:` with dot-only compact status below `lg` and flexible `LanguageSelector` widths).
+  4. Converted `FloatingTransportPill.tsx` into a dedicated `shrink-0` `<footer>` dock below `<DualPaneWorkspace />`, moving `"Jump to latest"` and transcript bottom clearance strictly above the dock.
+* **Result:** `npm run typecheck`, `npm run build`, `npm run build:gateway`, `npm run security:gate`, and all gateway scalability/translation/zero-word-loss test suites passed 100%, verified via Peer-Pair Code & UX Review and AI Agent Auditor.

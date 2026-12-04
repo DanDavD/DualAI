@@ -15,6 +15,8 @@ import { useSession } from '../../context/SessionContext'
 import { GlassTooltip } from '../UI/GlassTooltip'
 import { formatPlatformShortcut } from '../../utils/platform'
 
+declare const __APP_VERSION__: string
+
 interface AudioDeviceOption {
   deviceId: string
   label: string
@@ -34,9 +36,9 @@ function cleanDeviceLabel(rawLabel: string, fallback: string): string {
 }
 
 /**
- * Floating Bottom-Right Apple Liquid Glass Transport Pill + Whisper-Quiet Bottom-Left Shortcut Hints.
- * Houses System-Wide Call Microphone Mute, Call Listening Pause + Output Device selector,
- * Mini View floating toggle, and high-contrast Start/Stop CTA.
+ * Dedicated Non-Overlapping Bottom Control Dock Footer.
+ * Houses the subtle version indicator, wide-screen shortcut hints, System-Wide Call Microphone Mute,
+ * Call Listening Pause + Output Device selector, Clear Screen, Mini View toggle, and Start/Stop CTA.
  */
 export const FloatingTransportPill: React.FC = () => {
   const {
@@ -185,42 +187,52 @@ export const FloatingTransportPill: React.FC = () => {
     utterances.length > 0 || Boolean(interimTranscriptA) || Boolean(interimTranscriptB)
 
   return (
-    <>
-      {/* Whisper-Quiet Bottom-Left Shortcut Strip (Visible during active interpretation unless disabled in Settings) */}
-      {isAudioActive && workspaceDisplaySettings.showShortcutHints && (
-        <div
-          aria-label="Common keyboard shortcuts"
-          className="animate-glass-pop-up pointer-events-none fixed bottom-6 left-5 z-20 hidden md:flex items-center space-x-3 rounded-full glass-capsule-subtle px-3 py-1.5 text-[10px] text-white/45 select-none"
-        >
-          <span className="flex items-center space-x-1">
-            <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
-              SPACE
-            </kbd>
-            <span>Mute Mic</span>
-          </span>
-          <span className="h-2.5 w-px bg-white/[0.08]" />
-          <span className="flex items-center space-x-1">
-            <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
-              {formatPlatformShortcut('CommandOrControl+Shift+S')}
-            </kbd>
-            <span>Swap</span>
-          </span>
-          <span className="h-2.5 w-px bg-white/[0.08]" />
-          <span className="flex items-center space-x-1">
-            <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
-              {formatPlatformShortcut('CommandOrControl+Shift+H')}
-            </kbd>
-            <span>Mini View</span>
-          </span>
-        </div>
-      )}
+    <footer
+      role="contentinfo"
+      aria-label="Session Controls Dock"
+      className="relative z-30 flex w-full shrink-0 items-center justify-between gap-2 border-t border-white/[0.06] bg-white/[0.015] px-4 py-2.5 select-none"
+    >
+      {/* Left Cluster: Subtle Version Indicator + Whisper-Quiet Shortcut Hints on Wide Screens */}
+      <div className="flex items-center gap-3 min-w-0">
+        <span className="font-mono text-[10px] tracking-wide text-white/30 shrink-0">
+          v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.11'}
+        </span>
 
-      {/* Floating Bottom-Right Liquid Glass Transport Pill */}
+        {isAudioActive && workspaceDisplaySettings.showShortcutHints && (
+          <div
+            aria-label="Common keyboard shortcuts"
+            className="animate-glass-pop-up pointer-events-none hidden xl:flex items-center space-x-3 rounded-full glass-capsule-subtle px-3 py-1 text-[10px] text-white/45 select-none"
+          >
+            <span className="flex items-center space-x-1">
+              <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
+                SPACE
+              </kbd>
+              <span>Mute Mic</span>
+            </span>
+            <span className="h-2.5 w-px bg-white/[0.08]" />
+            <span className="flex items-center space-x-1">
+              <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
+                {formatPlatformShortcut('CommandOrControl+Shift+S')}
+              </kbd>
+              <span>Swap</span>
+            </span>
+            <span className="h-2.5 w-px bg-white/[0.08]" />
+            <span className="flex items-center space-x-1">
+              <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
+                {formatPlatformShortcut('CommandOrControl+Shift+H')}
+              </kbd>
+              <span>Mini View</span>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Right Cluster: Dedicated Non-Overlapping Transport Pill */}
       <div
         ref={pillContainerRef}
         role="region"
         aria-label="Session Transport Controls"
-        className="fixed bottom-5 right-5 z-30 select-none"
+        className="relative shrink-0 select-none"
       >
         {/* Upward Liquid Glass Output Device Selector Popover */}
         {openMenu === 'output' && (
@@ -248,7 +260,7 @@ export const FloatingTransportPill: React.FC = () => {
                 items[items.length - 1]?.focus()
               }
             }}
-            className="glass-sheet animate-glass-pop-up absolute bottom-full left-0 mb-2.5 z-50 w-[290px] max-w-[calc(100vw-32px)] rounded-[20px] p-2 text-left text-xs text-text-primary"
+            className="glass-sheet animate-glass-pop-up absolute bottom-full right-0 mb-2.5 z-50 w-[290px] max-w-[calc(100vw-32px)] rounded-[20px] p-2 text-left text-xs text-text-primary"
           >
             <div className="flex items-center justify-between px-2.5 py-1.5">
               <div className="flex items-center space-x-1.5">
@@ -537,7 +549,7 @@ export const FloatingTransportPill: React.FC = () => {
                 }}
                 aria-pressed={isAudioActive}
                 aria-label={isAudioActive ? 'Stop Translation Session' : 'Start Translation Session'}
-                className={`flex h-9 items-center justify-center space-x-2 rounded-full px-5 text-xs font-semibold tracking-tight whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 disabled:opacity-60 ${
+                className={`flex h-9 items-center justify-center space-x-2 rounded-full px-4 sm:px-5 text-xs font-semibold tracking-tight whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 disabled:opacity-60 ${
                   isAudioActive ? 'glass-cta-stop' : 'glass-cta-start'
                 }`}
               >
@@ -560,6 +572,6 @@ export const FloatingTransportPill: React.FC = () => {
           </div>
         </div>
       </div>
-    </>
+    </footer>
   )
 }
