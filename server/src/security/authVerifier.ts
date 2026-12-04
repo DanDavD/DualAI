@@ -615,19 +615,30 @@ export class AuthVerifier {
     sessionId: string
   ): LocalJwtVerifyOutcome {
     const nowSec = Math.floor(Date.now() / 1000)
+    const resolvedEmail =
+      (typeof payload.email === 'string' && payload.email.trim()) ||
+      (typeof payload.user_metadata?.email === 'string' && payload.user_metadata.email.trim()) ||
+      ''
     if (
       typeof payload.sub !== 'string' ||
       !payload.sub.trim() ||
-      typeof payload.email !== 'string' ||
-      !payload.email.trim() ||
+      !resolvedEmail ||
       typeof payload.exp !== 'number' ||
       !Number.isFinite(payload.exp) ||
       payload.exp <= nowSec
     ) {
+      if (this.config.nodeEnv === 'production') {
+        console.warn(
+          `[DUALAI-GATEWAY] Local JWT claim rejected (sub=${Boolean(payload.sub)}, email=${Boolean(resolvedEmail)}, expOk=${typeof payload.exp === 'number' && payload.exp > nowSec})`
+        )
+      }
       return { status: 'invalid' }
     }
 
     if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) {
+      if (this.config.nodeEnv === 'production') {
+        console.warn('[DUALAI-GATEWAY] Local JWT claim rejected (iat in future)')
+      }
       return { status: 'invalid' }
     }
 
@@ -635,12 +646,24 @@ export class AuthVerifier {
       ? payload.aud.includes('authenticated')
       : payload.aud === 'authenticated'
     if (!audMatches || (typeof payload.role === 'string' && payload.role !== 'authenticated')) {
+      if (this.config.nodeEnv === 'production') {
+        console.warn(
+          `[DUALAI-GATEWAY] Local JWT claim rejected (audMatches=${audMatches}, role=${typeof payload.role === 'string' ? payload.role : 'none'})`
+        )
+      }
       return { status: 'invalid' }
     }
 
     if (this.config.supabaseUrl) {
-      const expectedIss = `${this.config.supabaseUrl.replace(/\/$/, '')}/auth/v1`
-      if (payload.iss !== expectedIss) {
+      const expectedIss = `${this.config.supabaseUrl.replace(/\/+$/, '').toLowerCase()}/auth/v1`
+      const actualIss =
+        typeof payload.iss === 'string' ? payload.iss.trim().replace(/\/+$/, '').toLowerCase() : ''
+      if (actualIss !== expectedIss) {
+        if (this.config.nodeEnv === 'production') {
+          console.warn(
+            `[DUALAI-GATEWAY] Local JWT claim rejected (iss_mismatch hasIss=${Boolean(actualIss)})`
+          )
+        }
         return { status: 'invalid' }
       }
     }
@@ -664,7 +687,7 @@ export class AuthVerifier {
       status: 'verified',
       user: {
         userId: payload.sub.trim(),
-        email: payload.email.trim(),
+        email: resolvedEmail,
         emailVerified,
         authMode: 'supabase',
         expiresAtMs: payload.exp * 1000,
@@ -767,9 +790,18 @@ export class AuthVerifier {
               )
             : crypto.verify('sha256', Buffer.from(signingInput), keyEntry.publicKey, sigBuf)
         if (!verified) {
+          if (this.config.nodeEnv === 'production') {
+            console.warn(`[DUALAI-GATEWAY] Local JWT signature verification failed (alg=${alg}, hasKid=${Boolean(requestedKid)})`)
+          }
           return { status: 'invalid' }
         }
-      } catch {
+      } catch (verifyErr) {
+        if (this.config.nodeEnv === 'production') {
+          console.warn(
+            `[DUALAI-GATEWAY] Local JWT crypto.verify threw (alg=${alg}):`,
+            verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+          )
+        }
         return { status: 'invalid' }
       }
 
