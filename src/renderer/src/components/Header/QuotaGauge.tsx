@@ -2,6 +2,7 @@ import React from 'react'
 import { User } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
 import { GlassTooltip } from '../UI/GlassTooltip'
+import { isWindows } from '../../utils/platform'
 
 function getInitials(email?: string): string {
   if (!email) return ''
@@ -72,7 +73,11 @@ export const QuotaGauge: React.FC = () => {
               ? `Account ${authSession.user.email}, ${labelText} remaining`
               : 'Sign in for 1-Hour Free Tier'
           }
-          className={`glass-control-hover flex h-7 items-center space-x-1.5 rounded-full pl-1 pr-2 text-[11px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
+          className={`glass-control-hover flex h-7 items-center rounded-full pl-1 text-[11px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
+            isWindows
+              ? 'pr-1 xl:space-x-1.5 xl:pr-2'
+              : 'pr-1 min-[920px]:space-x-1.5 min-[920px]:pr-2'
+          } ${
             isQuotaExhausted ? 'text-accent-crimson' : 'text-white/85 hover:text-white'
           }`}
         >
@@ -111,7 +116,13 @@ export const QuotaGauge: React.FC = () => {
             </span>
           </span>
 
-          <span className="hidden lg:inline tabular-nums text-[11px] whitespace-nowrap">{labelText}</span>
+          <span
+            className={`${
+              isWindows ? 'hidden xl:inline' : 'hidden min-[920px]:inline'
+            } tabular-nums text-[11px] whitespace-nowrap`}
+          >
+            {labelText}
+          </span>
         </button>
       </GlassTooltip>
     </div>

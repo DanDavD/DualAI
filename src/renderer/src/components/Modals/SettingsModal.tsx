@@ -1,7 +1,7 @@
 /**
  * DUALAI - Consumer-Friendly macOS System Settings Modal
  * Clean, plain-English settings organized strictly around everyday user experience:
- *  - Audio: Call Audio Source, Speakers, Self-Voice Echo Blocker, Volume & Test Audio
+ *  - Audio: Call Audio Source, Speakers, Hold Mute Info & Audio Output Check
  *  - Reading & HUD: Layout style, Font family & size, Line spacing, Teleprompter controls
  *  - Shortcuts: Everyday keyboard shortcuts with one-click rebind
  *  - Privacy & Account: Plain-English privacy guarantees (ZDR / HIPAA / GDPR) & Account link
@@ -18,6 +18,8 @@ import {
   RotateCcw,
   Columns2,
   Rows2,
+  ArrowDownToLine,
+  ArrowUpToLine,
   MousePointerClick,
   ArrowRight,
   ArrowRightLeft,
@@ -28,6 +30,7 @@ import { useSession } from '../../context/SessionContext'
 import {
   ShortcutActionId,
   WorkspaceLineSpacing,
+  WorkspaceParagraphOrder,
   WorkspaceViewMode
 } from '../../../../types/settings'
 import { DomainId, DOMAIN_PRESETS } from '../../../../types/domain'
@@ -36,6 +39,7 @@ import {
   LINE_SPACING_METRICS,
   MAX_WORKSPACE_FONT_SIZE_PX,
   MIN_WORKSPACE_FONT_SIZE_PX,
+  PARAGRAPH_ORDER_OPTIONS,
   VIEW_MODE_OPTIONS,
   WORKSPACE_FONT_OPTIONS
 } from '../../utils/typographyPreferences'
@@ -59,6 +63,14 @@ const VIEW_ICONS: Record<
   stacked: Rows2
 }
 
+const ORDER_ICONS: Record<
+  WorkspaceParagraphOrder,
+  React.ComponentType<{ className?: string; strokeWidth?: number }>
+> = {
+  newest_bottom: ArrowDownToLine,
+  newest_top: ArrowUpToLine
+}
+
 const VIRTUAL_LOOPBACK_REGEX =
   /blackhole|loopback|vb-cable|cable output|soundflower|stereo mix|voicemeeter|virtual/i
 
@@ -67,9 +79,6 @@ export const SettingsModal: React.FC = () => {
     isSettingsModalOpen,
     closeSettingsModal,
     gainChannelB,
-    setGainChannelB,
-    vadThreshold,
-    setVadThreshold,
     selectedLoopbackDeviceId,
     selectedOutputDeviceId,
     setSelectedLoopbackDeviceId,
@@ -331,6 +340,24 @@ export const SettingsModal: React.FC = () => {
                       ))}
                     </select>
                   </label>
+
+                  <div className="flex items-center justify-between gap-4 px-4 py-3">
+                    <div className="min-w-0">
+                      <div className="font-medium text-white/85">Audio Output Check</div>
+                      <p className="mt-0.5 text-[11px] text-white/45">
+                        Play a brief tone through your selected speakers or headphones
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void playHardwareCalibrationTone(gainChannelB)}
+                      aria-label="Play 440Hz Monitor Tone"
+                      className="glass-control-hover flex shrink-0 items-center space-x-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3.5 py-1.5 text-[11px] font-medium text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
+                    >
+                      <Volume2 className="h-3.5 w-3.5 text-accent-steel" />
+                      <span>Test Sound</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Hold Mute Info */}
@@ -339,62 +366,6 @@ export const SettingsModal: React.FC = () => {
                     Press <span className="font-mono text-white/85">SPACE</span> or click the
                     microphone button in the bottom bar to mute your OS microphone across Zoom, Teams,
                     and all calls when on hold — without interrupting live call translation.
-                  </div>
-                </div>
-
-                {/* Volume & Sound Test */}
-                <div className="glass-grouped-card rounded-2xl p-4 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-white">Call Audio Volume & Check</span>
-                    <div className="flex items-center space-x-2">
-                      <button
-                        type="button"
-                        onClick={() => void playHardwareCalibrationTone(gainChannelB)}
-                        aria-label="Play 440Hz Monitor Tone"
-                        className="glass-control-hover flex items-center space-x-1.5 rounded-full border border-white/[0.12] bg-white/[0.08] px-3 py-1 text-[11px] font-medium text-white"
-                      >
-                        <Volume2 className="h-3.5 w-3.5 text-accent-steel" />
-                        <span>Test Sound</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-white/70">Call Audio Volume</span>
-                      <span className="font-mono tabular-nums text-white">
-                        {Math.round(gainChannelB * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="Call Audio Volume"
-                      min="0.0"
-                      max="2.0"
-                      step="0.05"
-                      value={gainChannelB}
-                      onChange={(e) => setGainChannelB(parseFloat(e.target.value))}
-                      className="apple-slider w-full"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-white/70">Voice Detection Sensitivity</span>
-                      <span className="font-mono tabular-nums text-white">
-                        {Math.round(vadThreshold * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="Voice Detection Sensitivity"
-                      min="0.2"
-                      max="0.9"
-                      step="0.05"
-                      value={vadThreshold}
-                      onChange={(e) => setVadThreshold(parseFloat(e.target.value))}
-                      className="apple-slider w-full"
-                    />
                   </div>
                 </div>
               </div>
@@ -511,7 +482,7 @@ export const SettingsModal: React.FC = () => {
                 {/* Layout Picker */}
                 <div className="space-y-2">
                   <span className="text-[11px] font-medium text-white/55">Reading Layout</span>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     {VIEW_MODE_OPTIONS.map((opt) => {
                       const Icon = VIEW_ICONS[opt.id]
                       const active = workspaceDisplaySettings.viewMode === opt.id
@@ -519,8 +490,9 @@ export const SettingsModal: React.FC = () => {
                         <button
                           key={opt.id}
                           type="button"
+                          aria-pressed={active}
                           onClick={() => updateWorkspaceDisplaySettings({ viewMode: opt.id })}
-                          className={`glass-control-hover flex flex-col items-start rounded-2xl border p-3 text-left ${
+                          className={`glass-control-hover flex flex-col items-start rounded-2xl border p-3 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
                             active
                               ? 'border-accent-steel/55 bg-accent-steel/18 text-white'
                               : 'border-white/[0.07] bg-white/[0.04] text-white/70 hover:text-white'
@@ -531,6 +503,41 @@ export const SettingsModal: React.FC = () => {
                             strokeWidth={1.75}
                           />
                           <span className="text-xs font-semibold leading-tight">{opt.shortLabel}</span>
+                          <span className="mt-0.5 text-[10px] text-white/45 leading-snug">
+                            {opt.description}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* Paragraph Flow Direction */}
+                <div className="space-y-2">
+                  <span className="text-[11px] font-medium text-white/55">
+                    Paragraph Flow Direction
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {PARAGRAPH_ORDER_OPTIONS.map((opt) => {
+                      const Icon = ORDER_ICONS[opt.id]
+                      const active = workspaceDisplaySettings.paragraphOrder === opt.id
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => updateWorkspaceDisplaySettings({ paragraphOrder: opt.id })}
+                          className={`glass-control-hover flex flex-col items-start rounded-2xl border p-3 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
+                            active
+                              ? 'border-accent-steel/55 bg-accent-steel/18 text-white'
+                              : 'border-white/[0.07] bg-white/[0.04] text-white/70 hover:text-white'
+                          }`}
+                        >
+                          <Icon
+                            className={`h-4 w-4 mb-2 ${active ? 'text-accent-steel' : 'text-white/50'}`}
+                            strokeWidth={1.75}
+                          />
+                          <span className="text-xs font-semibold leading-tight">{opt.label}</span>
                           <span className="mt-0.5 text-[10px] text-white/45 leading-snug">
                             {opt.description}
                           </span>

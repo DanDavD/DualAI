@@ -281,12 +281,25 @@ export class SonioxLiveGeminiTranslator {
     })
     if (entry.isCommitted) return
 
+    const directionFlipped =
+      entry.sourceLang !== sourceLang || entry.targetLang !== targetLang
+
     entry.latestFullSourceText = utterance.text
     entry.speakerId = utterance.speakerId ?? entry.speakerId
     entry.speakerLabel = utterance.speakerLabel || entry.speakerLabel
     entry.sourceLang = sourceLang
     entry.targetLang = targetLang
     entry.domainId = domainId
+
+    // If SonioxStreamAssembler corrected a sticky filler-induced language tag mid-turn (e.g. EN -> ES
+    // flipped to ES -> EN once Spanish clauses arrived), abort prior wrong-direction clauses, notify
+    // live_stream UI to clear stale wrong-direction text, and re-translate cleanly in the new direction.
+    if (directionFlipped && (entry.slots.length > 0 || entry.pauseRevealSlot)) {
+      this.resetTurnSlotsForDirectionFlip(entry)
+      if (this.revealMode === 'live_stream') {
+        this.emitUpdate(entry)
+      }
+    }
 
     const normalizedFullText = utterance.text.trim()
     const fullTextChanged = normalizedFullText !== entry.lastObservedFullText
@@ -433,6 +446,9 @@ export class SonioxLiveGeminiTranslator {
     this.clearBreathTimer(entry)
     this.clearPauseRevealTimer(entry)
 
+    const directionFlipped =
+      entry.sourceLang !== sourceLang || entry.targetLang !== targetLang
+
     entry.isCommitted = true
     entry.committedUtterance = utterance
     entry.latestFullSourceText = utterance.text
@@ -442,6 +458,10 @@ export class SonioxLiveGeminiTranslator {
     entry.sourceLang = sourceLang
     entry.targetLang = targetLang
     entry.domainId = domainId
+
+    if (directionFlipped && (entry.slots.length > 0 || entry.pauseRevealSlot)) {
+      this.resetTurnSlotsForDirectionFlip(entry)
+    }
 
     const committedWords = splitWords(utterance.text)
 
@@ -1080,6 +1100,23 @@ export class SonioxLiveGeminiTranslator {
       erroredAll,
       lastErrorMessage: entry.lastErrorMessage
     })
+  }
+
+  private resetTurnSlotsForDirectionFlip(entry: SonioxTurnState): void {
+    this.clearBreathTimer(entry)
+    this.clearPauseRevealTimer(entry)
+    for (const slot of entry.slots) {
+      this.abortSlot(slot)
+    }
+    entry.slots = []
+    if (entry.pauseRevealSlot) {
+      this.abortSlot(entry.pauseRevealSlot)
+      entry.pauseRevealSlot = null
+    }
+    entry.inFlightClauseIds.clear()
+    entry.claimedWordCount = 0
+    entry.lastRevealedText = ''
+    entry.hasRevealedInPlace = false
   }
 
   private clearBreathTimer(entry: SonioxTurnState): void {

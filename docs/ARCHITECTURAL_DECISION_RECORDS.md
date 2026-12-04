@@ -913,3 +913,43 @@ Three production UX and reliability issues surfaced during live half-screen usag
 ### Consequences
 * **Positive:** Zero latency from deprecated Gemini 2.5 models, full 60-language Soniox coverage, zero header collisions at half-screen width, and guaranteed physical separation between transcript text, `"Jump to latest"`, and bottom transport controls.
 * **Negative:** Reduces vertical reading canvas by the exact height of the dedicated bottom footer dock (~56px), traded deliberately so 100% of visible transcript lines are unobstructed and comfortable to read.
+
+
+---
+
+## ADR-035: Bidirectional Paragraph Flow, Continuous Long-Paragraph Auto-Scroll, Progressive Live Translation Streaming, Constant-Opacity Text & Audio Settings Simplification
+
+### Status
+Accepted (Verified under DUALAI-GOV-2026-V1)
+
+### Context
+Live interpretation sessions surfaced five UI/UX friction points plus a recurring bilingual filler language-lock edge case:
+1. **Fixed Chronological Flow:** Interpreters who prefer reading the active incoming paragraph anchored at the top edge of the screen could not reverse paragraph flow order (`newest_top` vs `newest_bottom`).
+2. **Long-Paragraph Auto-Scroll Cutoff:** During extended monologues, `[content-visibility:auto]` offscreen height estimation shifts and a 100ms `programmaticScrollUntilRef` window allowed `handleScroll` to misclassify content-growth reflows as upward user scrolls, disengaging `isAutoScrollActive` mid-paragraph and forcing manual `"Jump to latest"` clicks.
+3. **Delayed Translation Appearance (`atomic_on_commit` Holdback):** `SessionContext.tsx` instantiated `SonioxLiveGeminiTranslator` without explicit `revealMode`, defaulting to `atomic_on_commit` (holding back live translations until 450ms silence or full commit while `DualPaneWorkspace` displayed `"Listening..."`), whereas the Soniox source stream painted incrementally in real time.
+4. **Provisional Text Opacity/Weight Shift:** `UtteranceCard` (`opacity: 0.6`, `opacity-55`, `font-light`) and `TranslationCard` (`opacity: 0.62`, `font-light`) rendered incoming text dimmed and "lit up" via `transition-opacity duration-150`, creating visual distraction during live sight-reading.
+5. **Audio Settings Slider Clutter:** The `Call Audio Volume` and `Voice Detection Sensitivity` sliders in `SettingsModal.tsx` added unnecessary tuning complexity when users only needed output verification (`Test Sound`).
+6. **Spanglish Filler Language-Lock:** Utterances opening with `"Mm-hmm. And, uh,"` followed by Spanish clauses stayed locked as `EN -> ES` and echoed prompt arrows (`->`) or meta-notes.
+
+### Decision
+1. **Persisted Bidirectional Paragraph Flow (`src/types/settings.ts`, `typographyPreferences.ts`, `SettingsModal.tsx`, `WorkspaceLayoutPopover.tsx`, `DualPaneWorkspace.tsx`):**
+   - Added `WorkspaceParagraphOrder = 'newest_bottom' | 'newest_top'` (default `'newest_bottom'`) persisted in `dualai_workspace_display_settings` and sanitized in `sanitizeWorkspaceDisplaySettings`.
+   - Exposed the selector cleanly in both the top-right `WorkspaceLayoutPopover` (`Paragraph Flow`) and `SettingsModal` -> `Reading & Teleprompter` (`Paragraph Flow Direction`).
+   - When `newest_top` is selected, live active drafts render at the top above reversed committed rows (`[...pairedItems].reverse()`), with `"Jump to latest"` anchored at `top-3` (`ArrowUpCircle`) scrolling to `scrollTop = 0`.
+2. **Continuous Long-Paragraph Auto-Scroll Engine (`DualPaneWorkspace.tsx`):**
+   - Removed `[content-visibility:auto]` height oscillation from live rows, added dual `ResizeObserver` + `MutationObserver({ childList: true, subtree: true, characterData: true })` observation with immediate + `requestAnimationFrame` pinning (`schedulePinToActiveEdge`), and separated explicit user scroll intent (`onWheel`, `onPointerDown`, `onTouchStart`, `onTouchMove`) from layout-growth `scrollHeight` changes so growing paragraphs of arbitrary length never disengage auto-scroll in either mode.
+3. **Progressive Real-Time Translation Streaming (`SessionContext.tsx`, `DualPaneWorkspace.tsx`):**
+   - Configured `SonioxLiveGeminiTranslator` in `SessionContext.tsx` with `{ revealMode: 'live_stream', runOnChunkWords: 3, breathPauseMs: 120, activeInterimBreathMs: 240 }` and removed the `isBackgroundAtomicStt` UI holdback so translations stream token-by-token every ~2-3 finalized words and punctuation boundaries in O(N) without waiting for full paragraph commit.
+4. **Constant Full-Opacity Typography (`UtteranceCard.tsx`, `TranslationCard.tsx`):**
+   - Rendered both provisional and finalized source/translation text at `opacity: 1` and `font-normal` from the very first character, eliminating opacity/brightness activation shifts and cursor flicker.
+5. **Streamlined Audio Settings (`SettingsModal.tsx`):**
+   - Removed the `Call Audio Volume & Check` slider card (`Call Audio Volume` and `Voice Detection Sensitivity`) and integrated the `Test Sound` button cleanly as a single balanced `Audio Output Check` row inside the `Audio Devices` card while preserving default internal audio gain/VAD constants.
+6. **3-Layer Spanglish Filler Language-Lock Self-Healing (`sonioxStreamAssembler.ts`, `sonioxLiveGeminiTranslator.ts`, `geminiStreamProxy.ts`):**
+   - Added `< 0.05ms` lexical turn-language reconciliation in `SonioxStreamAssembler`, mid-turn direction-flip slot re-dispatch in `SonioxLiveGeminiTranslator`, expanded Spanish closed-class stopwords + diacritic scoring, and removed `->` arrow formatting from compact prompt history in `geminiStreamProxy.ts`.
+7. **True Geometric Window-Centered Header (`Header.tsx`, `QuotaGauge.tsx`, `AudioSourcePopover.tsx`):**
+   - Replaced asymmetric `pl-[76px] pr-3` + `flex justify-between` header layout with symmetric `px-3` and a 3-column CSS Grid (`grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]`, active from `600px` on macOS and `1080px` on Windows, with `flex justify-between` fallback below) moving macOS traffic-light clearance (`pl-[64px]`) inside column 1 and Windows native overlay clearance (`pr-[132px]`) inside column 3 so the center language capsule locks pixel-for-pixel to the 50% vertical divider axis in both windowed and fullscreen modes.
+   - Progressive compaction collapses secondary text labels cleanly (`Listening` below `820px`, `QuotaGauge` hours below `920px` on macOS / `xl` on Windows, `AudioSourcePopover` short label below `2xl`) while keeping critical controls `shrink-0` and collision-free.
+
+### Consequences
+* **Positive:** Interpreters can choose top-anchored or bottom-anchored paragraph flow (persisted across restarts), long streaming paragraphs stay smoothly glued to the active edge with zero clipping, translations stream progressively alongside Soniox source words at full crisp opacity from character one, and the Audio Settings menu is cleaner and focused.
+* **Negative:** Switching `SonioxLiveGeminiTranslator` to `live_stream` with `runOnChunkWords: 3` increases per-clause request cadence on long unpunctuated monologues compared to `7`-word atomic batching, bounded by `O(N)` zero-retranslation semantics and `DualTranslationBulkhead` admission limits.

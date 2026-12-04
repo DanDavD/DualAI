@@ -84,9 +84,9 @@ export const AudioSourcePopover: React.FC = () => {
           }`}
         >
           <ActiveRouteIcon className="h-3.5 w-3.5 text-accent-steel shrink-0" strokeWidth={1.75} />
-          <span className="hidden xl:inline whitespace-nowrap">{activeRoute.shortLabel}</span>
+          <span className="hidden 2xl:inline whitespace-nowrap">{activeRoute.shortLabel}</span>
           <ChevronDown
-            className={`hidden xl:inline h-3 w-3 text-white/45 transition-transform duration-200 ${
+            className={`hidden 2xl:inline h-3 w-3 text-white/45 transition-transform duration-200 ${
               isOpen ? 'rotate-180' : ''
             }`}
             strokeWidth={1.75}

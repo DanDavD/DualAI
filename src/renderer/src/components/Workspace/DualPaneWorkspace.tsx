@@ -9,6 +9,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import {
   ArrowDownCircle,
+  ArrowUpCircle,
   Filter,
   CheckCircle2,
   Volume2,
@@ -272,12 +273,20 @@ export const DualPaneWorkspace: React.FC = () => {
     workspaceDisplaySettings
   ])
 
-  // 4. Flawless, Zero-Jitter Auto-Scroll & Narrow Viewport Adaptation
+  // 4. Bulletproof Continuous Auto-Scroll (Chronological & Reverse Flow) & Narrow Viewport Adaptation
+  const isReversedFlow = workspaceDisplaySettings.paragraphOrder === 'newest_top'
+  const isReversedFlowRef = useRef(isReversedFlow)
+  isReversedFlowRef.current = isReversedFlow
+
   const feedContentRef = useRef<HTMLDivElement>(null)
   const [isAutoScrollActive, setIsAutoScrollActive] = useState(true)
   const isAutoScrollActiveRef = useRef(true)
   const programmaticScrollUntilRef = useRef(0)
+  const userScrollIntentUntilRef = useRef(0)
+  const isPointerDraggingRef = useRef(false)
   const lastScrollTopRef = useRef(0)
+  const lastScrollHeightRef = useRef(0)
+  const pinRafIdRef = useRef<number | null>(null)
   const [unreadCount, setUnreadCount] = useState(0)
   const [viewportWidth, setViewportWidth] = useState(1000)
   const prevItemsLengthRef = useRef(pairedItems.length)
@@ -291,14 +300,79 @@ export const DualPaneWorkspace: React.FC = () => {
     }
   }, [])
 
-  const pinToBottomImmediate = useCallback(() => {
+  const pinToActiveEdgeImmediate = useCallback(() => {
     const el = scrollContainerRef.current
     if (!el) return
-    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight)
-    if (Math.abs(el.scrollTop - targetTop) < 1) return
-    programmaticScrollUntilRef.current = performance.now() + 100
+    const currentScrollHeight = el.scrollHeight
+    lastScrollHeightRef.current = currentScrollHeight
+    const targetTop = isReversedFlowRef.current
+      ? 0
+      : Math.max(0, currentScrollHeight - el.clientHeight)
+    if (Math.abs(el.scrollTop - targetTop) < 1) {
+      lastScrollTopRef.current = el.scrollTop
+      return
+    }
+    programmaticScrollUntilRef.current = performance.now() + 180
     el.scrollTop = targetTop
     lastScrollTopRef.current = el.scrollTop
+  }, [])
+
+  // In newest_top mode, when the user is scrolled down reading older history (auto-scroll paused),
+  // compensate scrollTop by exact top-prepended height delta so their reading position never jumps.
+  const preserveReversedHistoryAnchor = useCallback(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const currentScrollHeight = el.scrollHeight
+    const prevScrollHeight = lastScrollHeightRef.current
+    if (
+      isReversedFlowRef.current &&
+      !isAutoScrollActiveRef.current &&
+      prevScrollHeight > 0 &&
+      currentScrollHeight !== prevScrollHeight &&
+      el.scrollTop > AUTO_SCROLL_BOTTOM_THRESHOLD_PX
+    ) {
+      const deltaH = currentScrollHeight - prevScrollHeight
+      const nextTop = Math.max(0, el.scrollTop + deltaH)
+      programmaticScrollUntilRef.current = performance.now() + 140
+      el.scrollTop = nextTop
+      lastScrollTopRef.current = el.scrollTop
+    }
+    lastScrollHeightRef.current = currentScrollHeight
+  }, [])
+
+  const syncScrollOnContentGrowth = useCallback(() => {
+    if (isAutoScrollActiveRef.current) {
+      pinToActiveEdgeImmediate()
+      if (pinRafIdRef.current !== null) return
+      pinRafIdRef.current = requestAnimationFrame(() => {
+        pinRafIdRef.current = null
+        if (isAutoScrollActiveRef.current) {
+          pinToActiveEdgeImmediate()
+        } else {
+          preserveReversedHistoryAnchor()
+        }
+      })
+    } else {
+      preserveReversedHistoryAnchor()
+    }
+  }, [pinToActiveEdgeImmediate, preserveReversedHistoryAnchor])
+
+  useEffect(() => {
+    const handlePointerRelease = () => {
+      if (!isPointerDraggingRef.current) return
+      isPointerDraggingRef.current = false
+      userScrollIntentUntilRef.current = performance.now() + 250
+    }
+    window.addEventListener('pointerup', handlePointerRelease)
+    window.addEventListener('pointercancel', handlePointerRelease)
+    return () => {
+      window.removeEventListener('pointerup', handlePointerRelease)
+      window.removeEventListener('pointercancel', handlePointerRelease)
+      if (pinRafIdRef.current !== null) {
+        cancelAnimationFrame(pinRafIdRef.current)
+        pinRafIdRef.current = null
+      }
+    }
   }, [])
 
   // Track viewport width for narrow-window adaptation & keep pinned on window resize
@@ -309,13 +383,11 @@ export const DualPaneWorkspace: React.FC = () => {
       for (const entry of entries) {
         setViewportWidth(entry.contentRect.width)
       }
-      if (isAutoScrollActiveRef.current) {
-        pinToBottomImmediate()
-      }
+      syncScrollOnContentGrowth()
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [pinToBottomImmediate])
+  }, [syncScrollOnContentGrowth])
 
   const hasTranscriptContent =
     pairedItems.length > 0 ||
@@ -327,29 +399,83 @@ export const DualPaneWorkspace: React.FC = () => {
 
   const hasLiveContent = hasTranscriptContent || isAudioActive || isInitializingAudio
 
-  // Observe exact rendered height of the feed content so every streaming word wrap
-  // and new paragraph pins smoothly to the bottom in the exact same frame with zero bounce
+  // Observe BOTH rendered height changes (ResizeObserver) AND streaming text/DOM mutations
+  // (MutationObserver) so growing paragraphs of arbitrary length stay glued to the active edge
+  // (scrollHeight in newest_bottom, scrollTop = 0 in newest_top) without clipping or dropping lock,
+  // while paused readers in newest_top stay anchored to their exact historical reading position.
   useEffect(() => {
     if (!hasLiveContent) return
     const contentEl = feedContentRef.current
     if (!contentEl) return
-    const observer = new ResizeObserver(() => {
-      if (isAutoScrollActiveRef.current) {
-        pinToBottomImmediate()
-      }
-    })
-    observer.observe(contentEl)
-    return () => observer.disconnect()
-  }, [pinToBottomImmediate, hasLiveContent])
 
-  // Immediate upward wheel intent immediately yields scroll control to the user
+    const resizeObserver = new ResizeObserver(() => {
+      syncScrollOnContentGrowth()
+    })
+    resizeObserver.observe(contentEl)
+
+    const mutationObserver = new MutationObserver(() => {
+      syncScrollOnContentGrowth()
+    })
+    mutationObserver.observe(contentEl, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    })
+
+    return () => {
+      resizeObserver.disconnect()
+      mutationObserver.disconnect()
+    }
+  }, [syncScrollOnContentGrowth, hasLiveContent])
+
+  // Immediately yield scroll lock ONLY when the user genuinely scrolls away from the active edge:
+  // upward (deltaY < 0) in newest_bottom mode, or downward (deltaY > 0) in newest_top mode.
+  // Clear manual-intent guard when scrolling back toward the active edge so re-pinning is instant.
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
       const el = scrollContainerRef.current
-      if (!el) return
-      if (e.deltaY < 0 && el.scrollHeight > el.clientHeight + 8) {
+      if (!el || el.scrollHeight <= el.clientHeight + 8) return
+      const scrollingAway = isReversedFlowRef.current ? e.deltaY > 0 : e.deltaY < 0
+      const scrollingToward = isReversedFlowRef.current ? e.deltaY < 0 : e.deltaY > 0
+      if (scrollingAway) {
+        userScrollIntentUntilRef.current = performance.now() + 450
         programmaticScrollUntilRef.current = 0
         setAutoScrollState(false)
+      } else if (scrollingToward) {
+        userScrollIntentUntilRef.current = 0
+      }
+    },
+    [setAutoScrollState]
+  )
+
+  const handlePointerDown = useCallback(() => {
+    isPointerDraggingRef.current = true
+    programmaticScrollUntilRef.current = 0
+    userScrollIntentUntilRef.current = performance.now() + 650
+  }, [])
+
+  const handleTouchIntent = useCallback(() => {
+    programmaticScrollUntilRef.current = 0
+    userScrollIntentUntilRef.current = performance.now() + 650
+  }, [])
+
+  const handleScrollKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const el = scrollContainerRef.current
+      if (!el || el.scrollHeight <= el.clientHeight + 8) return
+      const reversed = isReversedFlowRef.current
+      const isAwayKey = reversed
+        ? e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === 'End'
+        : e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home'
+      const isTowardKey = reversed
+        ? e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home'
+        : e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === 'End'
+      if (isAwayKey) {
+        programmaticScrollUntilRef.current = 0
+        userScrollIntentUntilRef.current = performance.now() + 450
+        setAutoScrollState(false)
+      } else if (isTowardKey) {
+        userScrollIntentUntilRef.current = 0
       }
     },
     [setAutoScrollState]
@@ -359,29 +485,69 @@ export const DualPaneWorkspace: React.FC = () => {
     const el = scrollContainerRef.current
     if (!el) return
 
+    const now = performance.now()
     const currentTop = el.scrollTop
-    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight
-    const isAtBottom = distanceFromBottom <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX
-    const isProgrammatic = performance.now() <= programmaticScrollUntilRef.current
+    const currentScrollHeight = el.scrollHeight
+    const prevScrollHeight = lastScrollHeightRef.current
+    const heightChanged = prevScrollHeight > 0 && currentScrollHeight !== prevScrollHeight
+    lastScrollHeightRef.current = currentScrollHeight
 
-    if (isAtBottom) {
-      setAutoScrollState(true)
-    } else if (!isProgrammatic && currentTop < lastScrollTopRef.current - 3) {
-      // User deliberately scrolled upward (scrollbar drag, keyboard, touch, or trackpad)
-      setAutoScrollState(false)
+    const reversed = isReversedFlowRef.current
+    const distanceFromActiveEdge = reversed
+      ? currentTop
+      : currentScrollHeight - currentTop - el.clientHeight
+    const isAtActiveEdge = distanceFromActiveEdge <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX
+    const isProgrammatic = now <= programmaticScrollUntilRef.current
+    const hasRecentUserIntent =
+      isPointerDraggingRef.current || now <= userScrollIntentUntilRef.current
+    const movedAwayFromActiveEdge = reversed
+      ? currentTop > lastScrollTopRef.current + 3
+      : currentTop < lastScrollTopRef.current - 3
+
+    // Only re-engage auto-scroll at the active edge if the user is NOT actively scrolling/dragging away
+    if (isAtActiveEdge && (!hasRecentUserIntent || !movedAwayFromActiveEdge)) {
+      if (!hasRecentUserIntent) {
+        setAutoScrollState(true)
+      }
+      lastScrollTopRef.current = currentTop
+      return
+    }
+
+    // If DOM height grew from live text wrapping while auto-scroll is active (and the user is NOT
+    // actively dragging/wheeling/keying away), NEVER disengage — immediately re-pin to the active edge.
+    if (heightChanged && isAutoScrollActiveRef.current && !hasRecentUserIntent) {
+      pinToActiveEdgeImmediate()
+      return
+    }
+
+    if (!isProgrammatic || hasRecentUserIntent) {
+      if (movedAwayFromActiveEdge && (!heightChanged || hasRecentUserIntent)) {
+        setAutoScrollState(false)
+      }
     }
 
     lastScrollTopRef.current = currentTop
-  }, [setAutoScrollState])
+  }, [pinToActiveEdgeImmediate, setAutoScrollState])
+
+  // Reset to active edge cleanly whenever the user switches paragraph flow direction
+  useLayoutEffect(() => {
+    userScrollIntentUntilRef.current = 0
+    isPointerDraggingRef.current = false
+    setAutoScrollState(true)
+    pinToActiveEdgeImmediate()
+  }, [isReversedFlow, setAutoScrollState, pinToActiveEdgeImmediate])
 
   useLayoutEffect(() => {
     const delta = pairedItems.length - prevItemsLengthRef.current
     prevItemsLengthRef.current = pairedItems.length
 
     if (isAutoScrollActiveRef.current) {
-      pinToBottomImmediate()
-    } else if (delta > 0) {
-      setUnreadCount((prev) => prev + delta)
+      syncScrollOnContentGrowth()
+    } else {
+      preserveReversedHistoryAnchor()
+      if (delta > 0) {
+        setUnreadCount((prev) => prev + delta)
+      }
     }
   }, [
     pairedItems,
@@ -391,16 +557,17 @@ export const DualPaneWorkspace: React.FC = () => {
     draftTranslationB,
     interimTranscriptA,
     interimTranscriptB,
-    pinToBottomImmediate
+    syncScrollOnContentGrowth,
+    preserveReversedHistoryAnchor
   ])
 
-  const scrollToBottom = useCallback(() => {
+  const scrollToLatest = useCallback(() => {
     const el = scrollContainerRef.current
     if (!el) return
     programmaticScrollUntilRef.current = performance.now() + 550
     setAutoScrollState(true)
     el.scrollTo({
-      top: el.scrollHeight,
+      top: isReversedFlowRef.current ? 0 : el.scrollHeight,
       behavior: 'smooth'
     })
   }, [setAutoScrollState])
@@ -418,13 +585,15 @@ export const DualPaneWorkspace: React.FC = () => {
     ? 'border-white/[0.14]'
     : 'border-white/[0.06]'
 
-  // Render rows directly with native Chromium content-visibility:auto (zero spacer-height oscillation!)
-  const visibleItems = pairedItems
+  // Chronological (oldest -> newest) or Reverse (newest -> oldest) row order
+  const orderedVisibleItems = useMemo(
+    () => (isReversedFlow ? [...pairedItems].reverse() : pairedItems),
+    [pairedItems, isReversedFlow]
+  )
 
   const sourceDisplayName = getLanguageDisplay(sourceLang)
   const targetDisplayName = getLanguageDisplay(targetLang)
-  const isLiveMode = latencyMode === 'sub_second_live'
-  const isBackgroundAtomicStt = sttProvider === 'soniox-stt'
+  const isLiveMode = latencyMode === 'sub_second_live' || sttProvider === 'soniox-stt'
 
   const renderFlagFilterPill = () =>
     flaggedIds.size > 0 ? (
@@ -515,9 +684,14 @@ export const DualPaneWorkspace: React.FC = () => {
       <div className="relative flex-1 overflow-hidden select-none">
         <div
           ref={scrollContainerRef}
+          tabIndex={-1}
           onScroll={handleScroll}
           onWheel={handleWheel}
-          className="h-full w-full overflow-y-auto relative [overflow-anchor:none]"
+          onPointerDown={handlePointerDown}
+          onTouchStart={handleTouchIntent}
+          onTouchMove={handleTouchIntent}
+          onKeyDown={handleScrollKeyDown}
+          className="h-full w-full overflow-y-auto relative [overflow-anchor:none] focus:outline-none"
         >
           {hasLiveContent ? (
             <div
@@ -597,69 +771,29 @@ export const DualPaneWorkspace: React.FC = () => {
                 )
               )}
 
-              {/* Flowing, Boxless Paired Paragraph Rows */}
-              {visibleItems.map((item) => {
-                const rowSrcIso = (item.utterance.language || sourceLang).split(/[-_]/)[0].toUpperCase()
-                const rowTgtIso = (
-                  item.translation?.targetLang ||
-                  (operatingMode === 'conversation' && rowSrcIso === targetLang.split(/[-_]/)[0].toUpperCase()
-                    ? sourceLang
-                    : targetLang)
-                )
-                  .split(/[-_]/)[0]
-                  .toUpperCase()
-                const directionBadge = `${rowSrcIso} -> ${rowTgtIso}`
-
-                if (isStackedView) {
-                  return (
-                    <div
-                      key={item.id}
-                      className={`[content-visibility:auto] [contain-intrinsic-size:auto_96px] px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] hover:bg-white/[0.025] transition-colors space-y-1 max-w-4xl mx-auto`}
-                    >
-                      <div
-                        className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
-                        style={{ color: item.translationColor }}
-                      >
-                        {directionBadge}
-                      </div>
-                      <UtteranceCard
-                        utterance={item.utterance}
-                        isInterim={false}
-                        isFlagged={item.isFlagged}
-                        isStacked={true}
-                        textColor={item.originalColor}
-                        displaySettings={workspaceDisplaySettings}
-                        onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
-                      />
-                      <TranslationCard
-                        translation={item.translation}
-                        utteranceId={item.id}
-                        isStreaming={item.isRowStreaming}
-                        isDraft={false}
-                        isFlagged={item.isFlagged}
-                        textColor={item.translationColor}
-                        displaySettings={workspaceDisplaySettings}
-                        onToggleFlag={handleToggleFlag}
-                        onAddToGlossary={handleAddToGlossary}
-                      />
-                    </div>
+              {/* Flowing, Boxless Paired Paragraph Rows + Active Streaming Drafts (Chronological or Reverse) */}
+              {(() => {
+                const committedRows = orderedVisibleItems.map((item) => {
+                  const rowSrcIso = (item.utterance.language || sourceLang).split(/[-_]/)[0].toUpperCase()
+                  const rowTgtIso = (
+                    item.translation?.targetLang ||
+                    (operatingMode === 'conversation' && rowSrcIso === targetLang.split(/[-_]/)[0].toUpperCase()
+                      ? sourceLang
+                      : targetLang)
                   )
-                }
+                    .split(/[-_]/)[0]
+                    .toUpperCase()
+                  const directionBadge = `${rowSrcIso} -> ${rowTgtIso}`
 
-                return (
-                  <div
-                    key={item.id}
-                    className="[content-visibility:auto] [contain-intrinsic-size:auto_88px] border-b border-white/[0.04] hover:bg-white/[0.02] transition-colors"
-                  >
-                    {/* Top-Aligned Side-by-Side Row (Zero vertical dead space in Right Pane) */}
-                    <div className="flex items-start">
+                  if (isStackedView) {
+                    return (
                       <div
-                        style={{ width: `${splitRatio}%` }}
-                        className={`px-6 ${rowPaddingClass} border-r ${dividerBorderClass}`}
+                        key={item.id}
+                        className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] hover:bg-white/[0.025] transition-colors space-y-1 max-w-4xl mx-auto`}
                       >
                         <div
-                          className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-55 mb-1 select-none"
-                          style={{ color: item.originalColor }}
+                          className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
+                          style={{ color: item.translationColor }}
                         >
                           {directionBadge}
                         </div>
@@ -667,21 +801,11 @@ export const DualPaneWorkspace: React.FC = () => {
                           utterance={item.utterance}
                           isInterim={false}
                           isFlagged={item.isFlagged}
+                          isStacked={true}
                           textColor={item.originalColor}
                           displaySettings={workspaceDisplaySettings}
                           onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
                         />
-                      </div>
-                      <div
-                        style={{ width: `${100 - splitRatio}%` }}
-                        className={`px-6 ${rowPaddingClass}`}
-                      >
-                        <div
-                          className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-70 mb-1 select-none"
-                          style={{ color: item.translationColor }}
-                        >
-                          {directionBadge}
-                        </div>
                         <TranslationCard
                           translation={item.translation}
                           utteranceId={item.id}
@@ -694,112 +818,104 @@ export const DualPaneWorkspace: React.FC = () => {
                           onAddToGlossary={handleAddToGlossary}
                         />
                       </div>
-                    </div>
-                  </div>
-                )
-              })}
-
-              {/* Active Channel A In-Progress Paragraph Row */}
-              {(interimTranscriptA || draftTranslationA) &&
-                (() => {
-                  const matchedDraftA =
-                    interimTranscriptA &&
-                    draftTranslationA &&
-                    draftTranslationA.utteranceId === interimTranscriptA.id
-                      ? draftTranslationA
-                      : null
-                  const hasReadyTranslationA = Boolean(
-                    matchedDraftA && matchedDraftA.translatedText.trim().length > 0
-                  )
-                  const {
-                    originalColor: draftOriginalColorA,
-                    translationColor: draftTranslationColorA
-                  } = resolveTurnPaneColors({
-                    spokenLang:
-                      interimTranscriptA?.language || matchedDraftA?.sourceLang || sourceLang,
-                    translatedLang: matchedDraftA?.targetLang,
-                    sourceLang,
-                    targetLang,
-                    operatingMode,
-                    settings: workspaceDisplaySettings
-                  })
-
-                  if (isStackedView) {
-                    return (
-                      <div
-                        key={interimTranscriptA?.id || matchedDraftA?.utteranceId || 'draft-a'}
-                        className={`px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}
-                      >
-                        {interimTranscriptA && (
-                          <UtteranceCard
-                            utterance={interimTranscriptA}
-                            isInterim={true}
-                            isStacked={true}
-                            textColor={draftOriginalColorA}
-                            displaySettings={workspaceDisplaySettings}
-                            onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
-                          />
-                        )}
-                        {hasReadyTranslationA || (isLiveMode && !isBackgroundAtomicStt) ? (
-                          <TranslationCard
-                            translation={matchedDraftA || undefined}
-                            utteranceId={
-                              matchedDraftA?.utteranceId ||
-                              interimTranscriptA?.id ||
-                              'draft-channel-a'
-                            }
-                            isStreaming={matchedDraftA ? matchedDraftA.isStreaming : true}
-                            isDraft={!hasReadyTranslationA}
-                            textColor={draftTranslationColorA}
-                            displaySettings={workspaceDisplaySettings}
-                            onToggleFlag={handleToggleFlag}
-                            onAddToGlossary={handleAddToGlossary}
-                          />
-                        ) : (
-                          <TranslationCard
-                            utteranceId={interimTranscriptA?.id || 'accurate-channel-a'}
-                            isWaitingForPause={true}
-                            isDraft={true}
-                            textColor={draftTranslationColorA}
-                            displaySettings={workspaceDisplaySettings}
-                            onToggleFlag={handleToggleFlag}
-                            onAddToGlossary={handleAddToGlossary}
-                          />
-                        )}
-                      </div>
                     )
                   }
 
                   return (
                     <div
-                      key={interimTranscriptA?.id || matchedDraftA?.utteranceId || 'draft-a'}
-                      className="border-b border-white/[0.04]"
+                      key={item.id}
+                      className="border-b border-white/[0.04] hover:bg-white/[0.02] transition-colors"
                     >
-                      <div className="flex">
+                      {/* Top-Aligned Side-by-Side Row (Zero vertical dead space in Right Pane) */}
+                      <div className="flex items-start">
                         <div
                           style={{ width: `${splitRatio}%` }}
-                          className={`px-6 pt-3 pb-1 border-r ${dividerBorderClass}`}
+                          className={`px-6 ${rowPaddingClass} border-r ${dividerBorderClass}`}
+                        >
+                          <div
+                            className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-55 mb-1 select-none"
+                            style={{ color: item.originalColor }}
+                          >
+                            {directionBadge}
+                          </div>
+                          <UtteranceCard
+                            utterance={item.utterance}
+                            isInterim={false}
+                            isFlagged={item.isFlagged}
+                            textColor={item.originalColor}
+                            displaySettings={workspaceDisplaySettings}
+                            onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
+                          />
+                        </div>
+                        <div
+                          style={{ width: `${100 - splitRatio}%` }}
+                          className={`px-6 ${rowPaddingClass}`}
+                        >
+                          <div
+                            className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-70 mb-1 select-none"
+                            style={{ color: item.translationColor }}
+                          >
+                            {directionBadge}
+                          </div>
+                          <TranslationCard
+                            translation={item.translation}
+                            utteranceId={item.id}
+                            isStreaming={item.isRowStreaming}
+                            isDraft={false}
+                            isFlagged={item.isFlagged}
+                            textColor={item.translationColor}
+                            displaySettings={workspaceDisplaySettings}
+                            onToggleFlag={handleToggleFlag}
+                            onAddToGlossary={handleAddToGlossary}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })
+
+                const activeDraftA =
+                  (interimTranscriptA || draftTranslationA) &&
+                  (() => {
+                    const matchedDraftA =
+                      interimTranscriptA &&
+                      draftTranslationA &&
+                      draftTranslationA.utteranceId === interimTranscriptA.id
+                        ? draftTranslationA
+                        : null
+                    const hasReadyTranslationA = Boolean(
+                      matchedDraftA && matchedDraftA.translatedText.trim().length > 0
+                    )
+                    const {
+                      originalColor: draftOriginalColorA,
+                      translationColor: draftTranslationColorA
+                    } = resolveTurnPaneColors({
+                      spokenLang:
+                        interimTranscriptA?.language || matchedDraftA?.sourceLang || sourceLang,
+                      translatedLang: matchedDraftA?.targetLang,
+                      sourceLang,
+                      targetLang,
+                      operatingMode,
+                      settings: workspaceDisplaySettings
+                    })
+
+                    if (isStackedView) {
+                      return (
+                        <div
+                          key={interimTranscriptA?.id || matchedDraftA?.utteranceId || 'draft-a'}
+                          className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}
                         >
                           {interimTranscriptA && (
                             <UtteranceCard
                               utterance={interimTranscriptA}
                               isInterim={true}
+                              isStacked={true}
                               textColor={draftOriginalColorA}
                               displaySettings={workspaceDisplaySettings}
                               onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
                             />
                           )}
-                        </div>
-                        <div style={{ width: `${100 - splitRatio}%` }} className="px-6 pt-3 pb-1" />
-                      </div>
-
-                      <div className="flex">
-                        <div
-                          style={{ width: `${splitRatio}%` }}
-                          className={`px-6 pt-1 pb-3 border-r ${dividerBorderClass}`}
-                        />
-                        <div style={{ width: `${100 - splitRatio}%` }} className="px-6 pt-1 pb-3">
-                          {hasReadyTranslationA || (isLiveMode && !isBackgroundAtomicStt) ? (
+                          {hasReadyTranslationA || isLiveMode ? (
                             <TranslationCard
                               translation={matchedDraftA || undefined}
                               utteranceId={
@@ -826,119 +942,117 @@ export const DualPaneWorkspace: React.FC = () => {
                             />
                           )}
                         </div>
-                      </div>
-                    </div>
-                  )
-                })()}
+                      )
+                    }
 
-              {/* Active Channel B In-Progress Paragraph Row */}
-              {(interimTranscriptB || draftTranslationB) &&
-                (() => {
-                  const matchedDraftB =
-                    interimTranscriptB &&
-                    draftTranslationB &&
-                    draftTranslationB.utteranceId === interimTranscriptB.id
-                      ? draftTranslationB
-                      : null
-                  const {
-                    originalColor: draftOriginalColorB,
-                    translationColor: draftTranslationColorB
-                  } = resolveTurnPaneColors({
-                    spokenLang:
-                      interimTranscriptB?.language || matchedDraftB?.sourceLang || sourceLang,
-                    translatedLang: matchedDraftB?.targetLang,
-                    sourceLang,
-                    targetLang,
-                    operatingMode,
-                    settings: workspaceDisplaySettings
-                  })
-
-                  const hasReadyTranslationB = Boolean(
-                    matchedDraftB && matchedDraftB.translatedText.trim().length > 0
-                  )
-                  const draftSrcIsoB = (
-                    interimTranscriptB?.language ||
-                    matchedDraftB?.sourceLang ||
-                    sourceLang
-                  )
-                    .split(/[-_]/)[0]
-                    .toUpperCase()
-                  const draftTgtIsoB = (
-                    matchedDraftB?.targetLang ||
-                    (draftSrcIsoB === targetLang.split(/[-_]/)[0].toUpperCase() &&
-                    sourceLang.split(/[-_]/)[0].toUpperCase() !== targetLang.split(/[-_]/)[0].toUpperCase()
-                      ? sourceLang
-                      : targetLang)
-                  )
-                    .split(/[-_]/)[0]
-                    .toUpperCase()
-                  const draftDirectionBadgeB = `${draftSrcIsoB} -> ${draftTgtIsoB}`
-
-                  if (isStackedView) {
                     return (
                       <div
-                        key={interimTranscriptB?.id || matchedDraftB?.utteranceId || 'draft-b'}
-                        className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}
+                        key={interimTranscriptA?.id || matchedDraftA?.utteranceId || 'draft-a'}
+                        className="border-b border-white/[0.04]"
                       >
-                        <div
-                          className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
-                          style={{ color: draftTranslationColorB }}
-                        >
-                          {draftDirectionBadgeB}
+                        <div className="flex items-start">
+                          <div
+                            style={{ width: `${splitRatio}%` }}
+                            className={`px-6 ${rowPaddingClass} border-r ${dividerBorderClass}`}
+                          >
+                            {interimTranscriptA && (
+                              <UtteranceCard
+                                utterance={interimTranscriptA}
+                                isInterim={true}
+                                textColor={draftOriginalColorA}
+                                displaySettings={workspaceDisplaySettings}
+                                onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
+                              />
+                            )}
+                          </div>
+                          <div
+                            style={{ width: `${100 - splitRatio}%` }}
+                            className={`px-6 ${rowPaddingClass}`}
+                          >
+                            {hasReadyTranslationA || isLiveMode ? (
+                              <TranslationCard
+                                translation={matchedDraftA || undefined}
+                                utteranceId={
+                                  matchedDraftA?.utteranceId ||
+                                  interimTranscriptA?.id ||
+                                  'draft-channel-a'
+                                }
+                                isStreaming={matchedDraftA ? matchedDraftA.isStreaming : true}
+                                isDraft={!hasReadyTranslationA}
+                                textColor={draftTranslationColorA}
+                                displaySettings={workspaceDisplaySettings}
+                                onToggleFlag={handleToggleFlag}
+                                onAddToGlossary={handleAddToGlossary}
+                              />
+                            ) : (
+                              <TranslationCard
+                                utteranceId={interimTranscriptA?.id || 'accurate-channel-a'}
+                                isWaitingForPause={true}
+                                isDraft={true}
+                                textColor={draftTranslationColorA}
+                                displaySettings={workspaceDisplaySettings}
+                                onToggleFlag={handleToggleFlag}
+                                onAddToGlossary={handleAddToGlossary}
+                              />
+                            )}
+                          </div>
                         </div>
-                        {interimTranscriptB && (
-                          <UtteranceCard
-                            utterance={interimTranscriptB}
-                            isInterim={true}
-                            isStacked={true}
-                            textColor={draftOriginalColorB}
-                            displaySettings={workspaceDisplaySettings}
-                            onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
-                          />
-                        )}
-                        {hasReadyTranslationB || (isLiveMode && !isBackgroundAtomicStt) ? (
-                          <TranslationCard
-                            translation={matchedDraftB || undefined}
-                            utteranceId={
-                              matchedDraftB?.utteranceId ||
-                              interimTranscriptB?.id ||
-                              'draft-channel-b'
-                            }
-                            isStreaming={matchedDraftB ? matchedDraftB.isStreaming : true}
-                            isDraft={!hasReadyTranslationB}
-                            textColor={draftTranslationColorB}
-                            displaySettings={workspaceDisplaySettings}
-                            onToggleFlag={handleToggleFlag}
-                            onAddToGlossary={handleAddToGlossary}
-                          />
-                        ) : (
-                          <TranslationCard
-                            utteranceId={interimTranscriptB?.id || 'accurate-channel-b'}
-                            isWaitingForPause={true}
-                            isDraft={true}
-                            textColor={draftTranslationColorB}
-                            displaySettings={workspaceDisplaySettings}
-                            onToggleFlag={handleToggleFlag}
-                            onAddToGlossary={handleAddToGlossary}
-                          />
-                        )}
                       </div>
                     )
-                  }
+                  })()
 
-                  return (
-                    <div
-                      key={interimTranscriptB?.id || matchedDraftB?.utteranceId || 'draft-b'}
-                      className="border-b border-white/[0.04]"
-                    >
-                      <div className="flex items-start">
+                const activeDraftB =
+                  (interimTranscriptB || draftTranslationB) &&
+                  (() => {
+                    const matchedDraftB =
+                      interimTranscriptB &&
+                      draftTranslationB &&
+                      draftTranslationB.utteranceId === interimTranscriptB.id
+                        ? draftTranslationB
+                        : null
+                    const {
+                      originalColor: draftOriginalColorB,
+                      translationColor: draftTranslationColorB
+                    } = resolveTurnPaneColors({
+                      spokenLang:
+                        interimTranscriptB?.language || matchedDraftB?.sourceLang || sourceLang,
+                      translatedLang: matchedDraftB?.targetLang,
+                      sourceLang,
+                      targetLang,
+                      operatingMode,
+                      settings: workspaceDisplaySettings
+                    })
+
+                    const hasReadyTranslationB = Boolean(
+                      matchedDraftB && matchedDraftB.translatedText.trim().length > 0
+                    )
+                    const draftSrcIsoB = (
+                      interimTranscriptB?.language ||
+                      matchedDraftB?.sourceLang ||
+                      sourceLang
+                    )
+                      .split(/[-_]/)[0]
+                      .toUpperCase()
+                    const draftTgtIsoB = (
+                      matchedDraftB?.targetLang ||
+                      (draftSrcIsoB === targetLang.split(/[-_]/)[0].toUpperCase() &&
+                      sourceLang.split(/[-_]/)[0].toUpperCase() !== targetLang.split(/[-_]/)[0].toUpperCase()
+                        ? sourceLang
+                        : targetLang)
+                    )
+                      .split(/[-_]/)[0]
+                      .toUpperCase()
+                    const draftDirectionBadgeB = `${draftSrcIsoB} -> ${draftTgtIsoB}`
+
+                    if (isStackedView) {
+                      return (
                         <div
-                          style={{ width: `${splitRatio}%` }}
-                          className={`px-6 ${rowPaddingClass} border-r ${dividerBorderClass}`}
+                          key={interimTranscriptB?.id || matchedDraftB?.utteranceId || 'draft-b'}
+                          className={`px-5 sm:px-6 ${rowPaddingClass} border-b border-white/[0.05] space-y-1 max-w-4xl mx-auto`}
                         >
                           <div
-                            className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-55 mb-1 select-none"
-                            style={{ color: draftOriginalColorB }}
+                            className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-65 select-none"
+                            style={{ color: draftTranslationColorB }}
                           >
                             {draftDirectionBadgeB}
                           </div>
@@ -946,23 +1060,13 @@ export const DualPaneWorkspace: React.FC = () => {
                             <UtteranceCard
                               utterance={interimTranscriptB}
                               isInterim={true}
+                              isStacked={true}
                               textColor={draftOriginalColorB}
                               displaySettings={workspaceDisplaySettings}
                               onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
                             />
                           )}
-                        </div>
-                        <div
-                          style={{ width: `${100 - splitRatio}%` }}
-                          className={`px-6 ${rowPaddingClass}`}
-                        >
-                          <div
-                            className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-70 mb-1 select-none"
-                            style={{ color: draftTranslationColorB }}
-                          >
-                            {draftDirectionBadgeB}
-                          </div>
-                          {hasReadyTranslationB || (isLiveMode && !isBackgroundAtomicStt) ? (
+                          {hasReadyTranslationB || isLiveMode ? (
                             <TranslationCard
                               translation={matchedDraftB || undefined}
                               utteranceId={
@@ -989,10 +1093,91 @@ export const DualPaneWorkspace: React.FC = () => {
                             />
                           )}
                         </div>
+                      )
+                    }
+
+                    return (
+                      <div
+                        key={interimTranscriptB?.id || matchedDraftB?.utteranceId || 'draft-b'}
+                        className="border-b border-white/[0.04]"
+                      >
+                        <div className="flex items-start">
+                          <div
+                            style={{ width: `${splitRatio}%` }}
+                            className={`px-6 ${rowPaddingClass} border-r ${dividerBorderClass}`}
+                          >
+                            <div
+                              className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-55 mb-1 select-none"
+                              style={{ color: draftOriginalColorB }}
+                            >
+                              {draftDirectionBadgeB}
+                            </div>
+                            {interimTranscriptB && (
+                              <UtteranceCard
+                                utterance={interimTranscriptB}
+                                isInterim={true}
+                                textColor={draftOriginalColorB}
+                                displaySettings={workspaceDisplaySettings}
+                                onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
+                              />
+                            )}
+                          </div>
+                          <div
+                            style={{ width: `${100 - splitRatio}%` }}
+                            className={`px-6 ${rowPaddingClass}`}
+                          >
+                            <div
+                              className="text-[10px] font-mono font-semibold tracking-wider uppercase opacity-70 mb-1 select-none"
+                              style={{ color: draftTranslationColorB }}
+                            >
+                              {draftDirectionBadgeB}
+                            </div>
+                            {hasReadyTranslationB || isLiveMode ? (
+                              <TranslationCard
+                                translation={matchedDraftB || undefined}
+                                utteranceId={
+                                  matchedDraftB?.utteranceId ||
+                                  interimTranscriptB?.id ||
+                                  'draft-channel-b'
+                                }
+                                isStreaming={matchedDraftB ? matchedDraftB.isStreaming : true}
+                                isDraft={!hasReadyTranslationB}
+                                textColor={draftTranslationColorB}
+                                displaySettings={workspaceDisplaySettings}
+                                onToggleFlag={handleToggleFlag}
+                                onAddToGlossary={handleAddToGlossary}
+                              />
+                            ) : (
+                              <TranslationCard
+                                utteranceId={interimTranscriptB?.id || 'accurate-channel-b'}
+                                isWaitingForPause={true}
+                                isDraft={true}
+                                textColor={draftTranslationColorB}
+                                displaySettings={workspaceDisplaySettings}
+                                onToggleFlag={handleToggleFlag}
+                                onAddToGlossary={handleAddToGlossary}
+                              />
+                            )}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  )
-                })()}
+                    )
+                  })()
+
+                return isReversedFlow ? (
+                  <>
+                    {activeDraftB}
+                    {activeDraftA}
+                    {committedRows}
+                  </>
+                ) : (
+                  <>
+                    {committedRows}
+                    {activeDraftA}
+                    {activeDraftB}
+                  </>
+                )
+              })()}
 
               {/* Clean breathing cushion above the dedicated bottom dock footer */}
               <div className="h-10 shrink-0" aria-hidden="true" />
@@ -1331,15 +1516,23 @@ export const DualPaneWorkspace: React.FC = () => {
           </div>
         )}
 
-        {/* Floating Liquid Glass Auto-Scroll Resume Pill (Strictly above the dedicated bottom dock footer) */}
+        {/* Floating Liquid Glass Auto-Scroll Resume Pill (Edge-matched to paragraph flow direction) */}
         {!isAutoScrollActive && hasLiveContent && (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 animate-glass-pop-up">
+          <div
+            className={`absolute left-1/2 -translate-x-1/2 z-30 animate-glass-pop-up ${
+              isReversedFlow ? 'top-3' : 'bottom-3'
+            }`}
+          >
             <button
               type="button"
-              onClick={scrollToBottom}
-              className="glass-capsule glass-control-hover flex items-center space-x-2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-[0_8px_24px_rgba(0,0,0,0.55)]"
+              onClick={scrollToLatest}
+              className="glass-capsule glass-control-hover flex items-center space-x-2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-[0_8px_24px_rgba(0,0,0,0.55)] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
             >
-              <ArrowDownCircle className="h-3.5 w-3.5 text-accent-steel" strokeWidth={1.85} />
+              {isReversedFlow ? (
+                <ArrowUpCircle className="h-3.5 w-3.5 text-accent-steel" strokeWidth={1.85} />
+              ) : (
+                <ArrowDownCircle className="h-3.5 w-3.5 text-accent-steel" strokeWidth={1.85} />
+              )}
               <span>
                 Jump to latest{unreadCount > 0 ? ` (${unreadCount} new)` : ''}
               </span>

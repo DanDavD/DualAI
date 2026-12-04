@@ -113,13 +113,19 @@ export const Header: React.FC = () => {
       role="toolbar"
       aria-label="Master Session Command Bar"
       onKeyDown={handleToolbarKeyDown}
-      className={`app-drag-region relative z-40 flex h-[54px] w-full shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.06] bg-white/[0.02] backdrop-blur-2xl select-none ${
-        isMac ? 'pl-[76px] pr-3' : isWin ? 'pl-3 pr-[144px]' : 'px-3'
+      className={`app-drag-region relative z-40 h-[54px] w-full shrink-0 items-center gap-1.5 px-3 border-b border-white/[0.06] bg-white/[0.02] backdrop-blur-2xl select-none ${
+        isWin
+          ? 'flex justify-between min-[1080px]:grid min-[1080px]:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]'
+          : 'flex justify-between min-[600px]:grid min-[600px]:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]'
       }`}
     >
-      {/* LEFT CLUSTER: Calm App Identity, Top-Left Quick Notes Toggle & Live Acoustic Status Pill */}
-      <div className="app-no-drag flex items-center gap-1.5 min-w-0 shrink-0">
-        <span className="hidden xl:inline text-[13px] font-semibold tracking-tight text-white/85">
+      {/* LEFT CLUSTER: Traffic-Light Reserve (macOS), Calm Identity, Quick Notes & Live Status */}
+      <div
+        className={`app-no-drag flex items-center gap-1.5 min-w-0 justify-self-start ${
+          isMac ? 'pl-[64px]' : ''
+        }`}
+      >
+        <span className="hidden xl:inline text-[13px] font-semibold tracking-tight text-white/85 shrink-0">
           DualAI
         </span>
 
@@ -161,32 +167,30 @@ export const Header: React.FC = () => {
           </GlassTooltip>
         </div>
 
-        {/* Plain-English Live Status Indicator (dot-only below lg so narrow half-screen never collides) */}
+        {/* Plain-English Live Status Indicator (dot-only in narrow viewports so center stays unobstructed) */}
         <div
           role="status"
           aria-live="polite"
           title={`${pipelineState.label} | Latency: ${endToEndLatencyMs > 0 ? `${endToEndLatencyMs}ms` : '--'}`}
-          className={`flex items-center space-x-1.5 rounded-full py-1 text-[11px] font-medium transition-all duration-200 ${
+          className={`flex items-center space-x-1.5 rounded-full py-1 text-[11px] font-medium transition-all duration-200 min-w-0 ${
             isAudioActive
-              ? 'bg-white/[0.07] border border-white/[0.1] px-2 lg:px-2.5 text-white/90'
-              : 'px-1.5 lg:px-2 text-white/45'
+              ? 'bg-white/[0.07] border border-white/[0.1] px-2 min-[820px]:px-2.5 text-white/90'
+              : 'px-1.5 min-[820px]:px-2 text-white/45'
           }`}
         >
           <AcousticPulse active={isLivePulsing} tone={pipelineState.accentToken} />
-          <span className="hidden lg:inline truncate max-w-[96px]">{pipelineState.label}</span>
+          <span className="hidden min-[820px]:inline truncate max-w-[88px] lg:max-w-[96px]">
+            {pipelineState.label}
+          </span>
         </div>
       </div>
 
-      {/* CAPSULE 2: Unified Language Pair Capsule (in normal flex flow below xl / 1680px on Windows to guarantee zero overlap) */}
+      {/* CAPSULE 2 (TRUE GEOMETRIC WINDOW CENTER): Unified Language Pair Capsule aligned with 50/50 split axis */}
       <div
-        className={`app-no-drag flex items-center justify-center min-w-0 shrink ${
-          isWin
-            ? 'min-[1680px]:absolute min-[1680px]:left-1/2 min-[1680px]:-translate-x-1/2'
-            : 'xl:absolute xl:left-1/2 xl:-translate-x-1/2'
-        }`}
+        className="app-no-drag flex items-center justify-center justify-self-center shrink-0"
         data-tour-id="languages"
       >
-        <div className="glass-capsule flex h-9 items-center space-x-0.5 rounded-full px-1">
+        <div className="glass-capsule flex h-9 items-center space-x-0.5 rounded-full px-1 shrink-0">
           <LanguageSelector
             label="Source Language"
             selectedCode={sourceLang}
@@ -220,10 +224,14 @@ export const Header: React.FC = () => {
         </div>
       </div>
 
-      {/* CAPSULE 3 & 4 (RIGHT): Single-Purpose Tools + Account & Settings */}
-      <div className="app-no-drag flex items-center space-x-1.5 shrink-0">
+      {/* CAPSULE 3 & 4 (RIGHT): Single-Purpose Tools + Account & Settings (+ Windows native overlay reserve) */}
+      <div
+        className={`app-no-drag flex items-center space-x-1 sm:space-x-1.5 justify-self-end shrink-0 ${
+          isWin ? 'pr-[132px]' : ''
+        }`}
+      >
         {/* Capsule 3: 1 Clear Job per Button */}
-        <div className="glass-capsule flex h-9 items-center space-x-0.5 rounded-full p-1">
+        <div className="glass-capsule flex h-9 items-center space-x-0.5 rounded-full p-1 shrink-0">
           {/* 1. Audio Source */}
           <AudioSourcePopover />
 
