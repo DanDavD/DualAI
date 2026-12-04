@@ -881,3 +881,35 @@ Scaling DualAI from 10–40 simultaneous interpreters to **100+ simultaneous act
 ### Consequences
 * **Positive:** Certifies 100 simultaneous live WebSocket + SSE users on a single `2 GB / 2 vCPU` gateway with `+0.00 ms` happy-path latency (and `-118 ms` on cached quota hits), P99 failover `< 1.8s`, and ~88% lower Supabase request volume.
 * **Negative:** Single-machine topology still performs a brief staggered `1001` reconnect (absorbed by the 7s client PCM ring buffer) during `fly deploy`; multi-machine zero-reconnect deploys remain slated for Level B (Upstash Redis + `min_machines_running = 2`).
+
+
+---
+
+## ADR-034: Gemini 3.5 Flash-Lite Migration, Complete 60-Language Soniox Catalog & Non-Overlapping Responsive Workspace Shell
+
+### Status
+Accepted (Verified under DUALAI-GOV-2026-V1)
+
+### Context
+Three production UX and reliability issues surfaced during live half-screen usage and December 2026 model lifecycle review:
+1. **Retired Gemini 2.5 Flash-Lite Fallback Risk:** `server/src/config.ts` and `server/src/proxy/geminiStreamProxy.ts` still referenced `gemini-2.5-flash-lite` and `gemini-2.5-flash`, risking wasted 404/routing latency during OpenRouter failover or hedged translation requests.
+2. **Incomplete 14-Language Subset:** Although Soniox Real-Time STT (`stt-rt-v6`) officially supports 60 ISO 639-1 languages, DualAI's client registry (`src/types/language.ts`) and gateway allowlists (`sonioxWsProxy.ts`, `deepgramWsProxy.ts`, `geminiStreamProxy.ts`) exposed only 14 languages.
+3. **Half-Screen Header Collision & Bottom Dock Text/Jump Overlap:**
+   - In `Header.tsx`, `lg:absolute left-1/2 -translate-x-1/2` combined with wide fixed language triggers caused the center language capsule to collide with the left status pill and right toolbar icons at half-screen width (`~650-760px`).
+   - `FloatingTransportPill.tsx` rendered as `fixed bottom-5 right-5 z-30` directly on top of `<DualPaneWorkspace />`, allowing live transcripts to scroll behind the Mute/Headphones/Trash/Mini View/Start buttons and colliding directly with the `bottom-5` `"Jump to latest"` button.
+
+### Decision
+1. **Gemini 3.5 Flash-Lite Primary & Fallback Chain (`server/src/config.ts`, `server/src/proxy/geminiStreamProxy.ts`):**
+   - Set default `geminiModel` to `'gemini-3.5-flash-lite'` and automatically normalize any stale `GEMINI_MODEL=gemini-2.0-flash|gemini-2.5-flash|gemini-2.5-flash-lite` environment variable to `'gemini-3.5-flash-lite'`.
+   - Updated fallback candidates in `streamGeminiCandidateChain` to `[params.primaryModel, 'gemini-3.5-flash-lite', 'gemini-3.5-flash']` (preserving `ThinkingLevel.MINIMAL` for sub-second TTFT).
+2. **Full 60-Language Official Soniox ISO 639-1 Registry (`src/types/language.ts`, `sonioxWsProxy.ts`, `deepgramWsProxy.ts`, `geminiStreamProxy.ts`):**
+   - Expanded `SUPPORTED_LANGUAGES`, gateway `ALLOWED_LANGUAGES`, and `LANGUAGE_DISPLAY_NAMES` to all 60 officially supported Soniox languages (`af`, `sq`, `ar`, `az`, `eu`, `be`, `bn`, `bs`, `bg`, `ca`, `zh`, `hr`, `cs`, `da`, `nl`, `en`, `et`, `fi`, `fr`, `gl`, `de`, `el`, `gu`, `he`, `hi`, `hu`, `id`, `it`, `ja`, `kn`, `kk`, `ko`, `lv`, `lt`, `mk`, `ms`, `ml`, `mr`, `no`, `fa`, `pl`, `pt`, `pa`, `ro`, `ru`, `sr`, `sk`, `sl`, `es`, `sw`, `sv`, `tl`, `ta`, `te`, `th`, `tr`, `uk`, `ur`, `vi`, `cy`), plus expanded `NON_LATIN_SCRIPT_REGEX` for accurate anti-echo detection across Greek, Hebrew, Thai, and Indic scripts.
+   - Added keyboard scroll-into-view and 60-language search hints in `LanguageSelector.tsx` and `DualPaneWorkspace.tsx`.
+3. **Zero-Overlap Responsive Header & Dedicated Non-Overlapping Bottom Control Dock (`Header.tsx`, `LanguageSelector.tsx`, `FloatingTransportPill.tsx`, `DualPaneWorkspace.tsx`):**
+   - Kept the Header language capsule in normal Flexbox flow below `xl` (`2xl` on Windows), compacted the status label to a live dot below `lg`, and switched `LanguageSelector` triggers to flexible `min-w-[52px] max-w-[82px] md:max-w-[104px]` widths so zero overlap occurs down to `500px` window width.
+   - Converted `FloatingTransportPill` from a `fixed` overlay into a dedicated `shrink-0` `<footer>` dock below `<main>` (housing the subtle app version and wide-screen shortcut strip on the left and the transport pill on the right, with upward output popover anchored `right-0`).
+   - Kept `"Jump to latest"` (`bottom-3`) and glossary notifications inside `<DualPaneWorkspace />` strictly above the footer dock, ensuring transcript text terminates cleanly above the controls with zero visual obstruction.
+
+### Consequences
+* **Positive:** Zero latency from deprecated Gemini 2.5 models, full 60-language Soniox coverage, zero header collisions at half-screen width, and guaranteed physical separation between transcript text, `"Jump to latest"`, and bottom transport controls.
+* **Negative:** Reduces vertical reading canvas by the exact height of the dedicated bottom footer dock (~56px), traded deliberately so 100% of visible transcript lines are unobstructed and comfortable to read.

@@ -22,6 +22,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
 
   const dropdownRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const listContainerRef = useRef<HTMLDivElement>(null)
 
   const currentLanguage =
     SUPPORTED_LANGUAGES.find((l) => l.code === selectedCode) || SUPPORTED_LANGUAGES[0]
@@ -44,16 +45,28 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
         setIsOpen(false)
       }
     }
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
     if (isOpen) {
+      const selectedIdx = SUPPORTED_LANGUAGES.findIndex((l) => l.code === selectedCode)
+      setFocusedIndex(selectedIdx >= 0 ? selectedIdx : 0)
       document.addEventListener('mousedown', handleClickOutside)
-      setTimeout(() => searchInputRef.current?.focus(), 40)
+      focusTimer = setTimeout(() => searchInputRef.current?.focus(), 40)
     } else {
       setSearchQuery('')
     }
     return () => {
+      if (focusTimer) clearTimeout(focusTimer)
       document.removeEventListener('mousedown', handleClickOutside)
     }
-  }, [isOpen])
+  }, [isOpen, selectedCode])
+
+  useEffect(() => {
+    if (!isOpen || !listContainerRef.current) return
+    const focusedEl = listContainerRef.current.querySelector<HTMLElement>(
+      `[data-option-index="${focusedIndex}"]`
+    )
+    focusedEl?.scrollIntoView({ block: 'nearest' })
+  }, [focusedIndex, isOpen])
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (!isOpen) {
@@ -99,7 +112,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
           aria-haspopup="listbox"
           aria-expanded={isOpen}
           aria-label={label}
-          className={`glass-control-hover flex h-7 w-[86px] sm:w-[98px] items-center justify-between rounded-full px-2.5 text-xs font-medium whitespace-nowrap select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
+          className={`glass-control-hover flex h-7 min-w-[48px] max-w-[68px] md:max-w-[96px] xl:max-w-[104px] items-center justify-between gap-1 rounded-full px-2 text-xs font-medium whitespace-nowrap select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
             isOpen ? 'bg-white/[0.15] text-white' : 'text-white/90 hover:text-white'
           }`}
         >
@@ -107,13 +120,13 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
             className={
               compact
                 ? 'inline font-mono text-[11px] uppercase'
-                : 'hidden sm:inline truncate pr-1 text-left'
+                : 'hidden md:inline truncate text-left'
             }
           >
             {compact ? currentLanguage.code.toUpperCase() : currentLanguage.nativeName}
           </span>
           {!compact && (
-            <span className="inline sm:hidden font-mono text-[11px] uppercase truncate pr-1">
+            <span className="inline md:hidden font-mono text-[11px] uppercase truncate">
               {currentLanguage.code.toUpperCase()}
             </span>
           )}
@@ -130,7 +143,11 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
         <div
           role="listbox"
           tabIndex={-1}
-          className="glass-sheet animate-glass-pop absolute left-1/2 -translate-x-1/2 top-10 z-50 w-[292px] rounded-[20px] p-2 outline-none"
+          className={`glass-sheet animate-glass-pop absolute top-10 z-50 w-[292px] max-w-[calc(100vw-24px)] rounded-[20px] p-2 outline-none ${
+            label === 'Source Language'
+              ? 'left-0 xl:left-1/2 xl:-translate-x-1/2'
+              : 'right-0 sm:left-1/2 sm:right-auto sm:-translate-x-1/2'
+          }`}
         >
           {/* Liquid Glass Search Input */}
           <div className="relative mb-2">
@@ -147,13 +164,13 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
                 setFocusedIndex(0)
               }}
               onKeyDown={handleKeyDown}
-              placeholder="Search language..."
+              placeholder={`Search ${SUPPORTED_LANGUAGES.length} languages...`}
               className="h-8 w-full rounded-full border border-white/[0.09] bg-white/[0.06] pl-8 pr-3 text-xs text-white placeholder:text-white/35 focus:border-accent-steel/70 focus:bg-white/[0.09] focus:outline-none transition"
             />
           </div>
 
           {/* Scrollable 2-Line Language List (Zero Truncation Overlap) */}
-          <div className="max-h-64 overflow-y-auto space-y-0.5 pr-1">
+          <div ref={listContainerRef} className="max-h-64 overflow-y-auto space-y-0.5 pr-1">
             {filteredLanguages.length === 0 ? (
               <div className="py-5 text-center text-xs text-white/40">No languages found</div>
             ) : (
@@ -167,6 +184,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
                     key={lang.code}
                     type="button"
                     role="option"
+                    data-option-index={idx}
                     aria-selected={isSelected}
                     onMouseEnter={() => setFocusedIndex(idx)}
                     onClick={() => {

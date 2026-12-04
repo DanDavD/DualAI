@@ -47,7 +47,12 @@ const MAX_PENDING_AUDIO_CHUNKS = 300
 const MAX_GLOSSARY_TERMS = 50
 
 const ALLOWED_LANGUAGES = new Set([
-  'en', 'es', 'pt', 'fr', 'de', 'it', 'zh', 'ja', 'ko', 'ar', 'ru', 'nl', 'pl', 'tr'
+  'af', 'sq', 'ar', 'az', 'eu', 'be', 'bn', 'bs', 'bg', 'ca',
+  'zh', 'hr', 'cs', 'da', 'nl', 'en', 'et', 'fi', 'fr', 'gl',
+  'de', 'el', 'gu', 'he', 'hi', 'hu', 'id', 'it', 'ja', 'kn',
+  'kk', 'ko', 'lv', 'lt', 'mk', 'ms', 'ml', 'mr', 'no', 'fa',
+  'pl', 'pt', 'pa', 'ro', 'ru', 'sr', 'sk', 'sl', 'es', 'sw',
+  'sv', 'tl', 'ta', 'te', 'th', 'tr', 'uk', 'ur', 'vi', 'cy'
 ])
 
 const DOMAIN_CONTEXT_LABELS: Record<string, string> = {

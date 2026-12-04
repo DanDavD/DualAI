@@ -23,7 +23,7 @@ const WorkspaceContent: React.FC = () => {
         </main>
       </div>
 
-      {/* FLOATING BOTTOM-RIGHT LIQUID GLASS START/STOP & MUTE PILL */}
+      {/* DEDICATED NON-OVERLAPPING BOTTOM DOCK: VERSION, SHORTCUTS & TRANSPORT CONTROLS */}
       <FloatingTransportPill />
 
       {/* MACOS LIQUID GLASS SHEETS: GLOSSARY, SETTINGS & ACCOUNT */}
