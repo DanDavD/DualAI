@@ -921,3 +921,83 @@ Eliminate idle and self-voice Soniox token waste, preserve OS-wide call hold mut
   6. Applied non-destructive lexical language reconciliation (`sonioxStreamAssembler.ts`, preserving raw stream continuity across sticky frames), shared mid-draft + commit-time `directionFlipped` slot reset + stale draft clearing (`sonioxLiveGeminiTranslator.ts`, `SessionContext.tsx`), and partner-aware Spanish diacritic/stopword scoring + arrow-free compact history (`geminiStreamProxy.ts`).
   7. Converted `Header.tsx` to symmetric `px-3` + 3-column CSS Grid (`grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]`, `>= 600px` macOS / `>= 1080px` Windows) with OS window-control clearance nested inside outer columns and progressive label compaction in `Header.tsx`, `QuotaGauge.tsx`, and `AudioSourcePopover.tsx`, aligning `English ⇄ Español` strictly to the true 50% window center across windowed and fullscreen sizes.
 * **Result:** `npm run typecheck`, `npm run build`, `npm run build:gateway`, `npm run security:gate` (0 secrets across 158 index files + 7 bundles), `test_card16_typography_personalization.ts` (4/4), `test_soniox_unified_engine.ts` (5/5 including sticky-tag multi-frame Spanglish & commit-time `directionFlipped` regression tests), `test_soniox_zero_word_loss.ts` (6/6), and `test_openrouter_translation.ts` (4/4) all passed 100%, verified under Peer-Pair UX Review and Peer-Pair Code Review / AI Agent DoD Audit (`DUALAI-GOV-2026-V1`).
+
+
+---
+
+### INCIDENT 040: OpenRouter Translation Tail-Latency Spikes Under 1200ms Hedge Delay
+
+* **Date:** 2026-12-08
+* **Severity:** High (Live Translation P99 Responsiveness)
+* **Situation:** With `OPENROUTER_HEDGE_DELAY_MS` defaulting to `1200ms`, sporadic OpenRouter regional stalls on `meta-llama/llama-4-scout` delayed parallel Gemini hedging past 1.2 seconds, causing noticeable sight-reading pauses during live interpretation. Additionally, an empty/whitespace `OPENROUTER_HEDGE_DELAY_MS` environment value coerced via `Number('') === 0` could unintentionally disable hedging.
+* **Task:** Calibrate the default OpenRouter hedge delay to balance `meta-llama/llama-4-scout` primary win rate against worst-case tail latency, harden environment variable parsing, and add automated regression coverage without introducing extra cost on healthy sub-750ms translations.
+* **Action:**
+  1. Updated `loadGatewayConfig()` in `server/src/config.ts` to default `openRouterHedgeDelayMs` to `750` (down from `1200`) and validate non-empty trimmed finite strings before numeric conversion.
+  2. Synchronized the hedged-router documentation/comments in `server/src/proxy/geminiStreamProxy.ts` (`<750ms` healthy path / `>750ms` parallel Gemini hedge).
+  3. Added unit assertions in `scripts/test_openrouter_translation.ts` verifying the `750ms` default, explicit numeric overrides (`950`), explicit disable (`0`), whitespace fallback (`'   '` -> `750`), and non-numeric fallback (`'invalid'` -> `750`).
+* **Result:** `scripts/test_openrouter_translation.ts` (4/4) and `scripts/test_gateway_scalability_resilience.ts` (11/11) passed 100% (`exit 0`), reducing worst-case hedged failover wait by 450ms while preserving 0 Gemini calls on healthy `<750ms` OpenRouter responses.
+
+
+---
+
+### INCIDENT 041: Rapid Stop -> Start `4003 CONCURRENCY_LIMIT` WebSocket Slot Race
+
+* **Date:** 2026-12-08
+* **Severity:** High (Live Session Start/Restart Reliability)
+* **Situation:** When an interpreter triggered a rapid Stop -> Start or mid-session language/mode switch, the new `/v1/stt` WebSocket upgrade could race the previous socket's TCP teardown or asynchronous `getOrCreateUserQuota` lookup. Because the gateway only tracked one post-acquisition socket per user (`activeWebSocketsByUserId`), the new socket could receive `4003 CONCURRENCY_LIMIT` or be evicted by an older in-flight socket finishing later. Meanwhile, `GatewaySttClient` reset `allowConcurrencyRetryOnce = false` inside `socket.onopen` (HTTP 101) before the post-upgrade `4003` close frame arrived, causing immediate user-facing errors.
+* **Task:** Eliminate false `4003 CONCURRENCY_LIMIT` failures on rapid same-session Stop -> Start and mid-session switches across both Soniox and Deepgram proxies without relaxing cross-device concurrency enforcement.
+* **Action:**
+  1. Upgraded `server/src/index.ts` from `activeWebSocketsByUserId` to generation-tagged `trackedSocketsByUserId` (`Map<string, Set<TrackedUserSocketEntry>>`, monotonic `nextWsConnectionGen`), immediately superseding strictly older same-`sessionId` sockets on `replace=1` and releasing lingering `CLOSING`/`CLOSED` sockets.
+  2. Propagated `isConnectionSuperseded` into `server/src/proxy/sonioxWsProxy.ts` and `server/src/proxy/deepgramWsProxy.ts` so superseded sockets abort cleanly right after async quota lookup without acquiring slots or evicting newer generations.
+  3. Updated `src/renderer/src/audio/stt/GatewaySttClient.ts` and `src/renderer/src/audio/stt/StreamingSttManager.ts` to send `replace=1` on intentional starts/switches, defer clearing `shouldSendReplaceParam` and `concurrencyRetriesRemaining` (`[250ms, 500ms]`) until the authoritative `dualai_quota` handshake arrives, and deduplicate `4003` callbacks per socket.
+  4. Guarded `startAudioEngine` in `src/renderer/src/context/SessionContext.tsx` with `audioLifecycleGenRef` and `isStartingAudioRef` to prevent overlapping starts.
+  5. Added end-to-end regression steps (Steps 8-10) in `scripts/test_single_active_device_session.ts` covering 5x rapid Stop -> Start with `replace=1`, strict `4003` without `replace=1`, in-flight `getOrCreateUserQuota` race resolution, and `GatewaySttClient` retry/exhaustion behavior.
+* **Result:** `scripts/test_single_active_device_session.ts` (10/10), `scripts/test_deepgram_pipeline.ts` (5/5), and `scripts/test_token_cost_optimization.ts` (5/5) all passed 100% (`exit 0`), eliminating rapid Stop -> Start `4003` errors while preserving strict multi-device isolation.
+
+
+---
+
+### INCIDENT 042: Startup ~1-Second "Signed out" UI Flash During Keychain Session Hydration
+
+* **Date:** 2026-12-08
+* **Severity:** Medium (Startup UX Fidelity & Early-Start Interaction)
+* **Situation:** On desktop launch, `SessionContext` waited asynchronously for Electron `safeStorage` Keychain decryption before populating `authSession`. During that ~1-second window, `QuotaGauge`, `AccountPlanModal`, and `SettingsModal` rendered unauthenticated `"Sign In"` / `"Not signed in"` states for already signed-in users, and clicking Start immediately after launch could trigger the sign-in modal prematurely.
+* **Task:** Eliminate the frame-0 `"Signed out"` flicker and early-Start race while strictly adhering to the Zero-Trust mandate that zero tokens, JWTs, or secrets may ever be stored in `localStorage`.
+* **Action:**
+  1. Added non-sensitive `AuthDisplayHint` (`userId`, `email`) plus cached `quota` and `subscription` synchronous frame-0 pre-hydration from `STORAGE_KEY_ACCOUNT_CACHE` in `src/renderer/src/context/SessionContext.tsx`, paired with explicit `isAuthHydrating` state and `bootHydrationPromiseRef` gating inside `startAudioEngine`.
+  2. Updated `src/renderer/src/components/Header/QuotaGauge.tsx`, `src/renderer/src/components/Modals/AccountPlanModal.tsx`, and `src/renderer/src/components/Modals/SettingsModal.tsx` to display the cached identity (or neutral `"Checking session..."` / `"Restoring account session..."` ARIA status when uncached) until authoritative Keychain hydration settles, clearing stale hints immediately on logout or invalid session.
+* **Result:** `pnpm run typecheck`, `pnpm run build`, `pnpm run build:gateway`, and `pnpm run security:gate` (0 secrets across 158 index files and 7 compiled bundles) all passed (`exit 0`), verified under Peer-Pair Code & UX Review and AI Agent Auditor (`DUALAI-GOV-2026-V1`).
+
+
+---
+
+### INCIDENT 043: LLM Translation Meta-Commentary & Context-Hallucination Runaway Loop on Proper Names and Spelled-Out Utterances
+
+* **Date:** 2026-12-09
+* **Severity:** High (Live Interpretation Output Fidelity & Runaway Token Cost)
+* **Situation:** During live bilingual interpretation, submitting a proper-name and spelled-out utterance (`"Kathleen, K-A-T-H-L-E-E-N, J-U-N-G."`) caused the LLM to enter a self-contradiction loop driven by conflicting prompt rules ("preserve names/spellings verbatim" vs. "NEVER reply in the source language"). The stream degenerated into repeated meta-commentary prefixes and echoed dialogue history: `"Kathleen, K-A-T-H-L-E-E-N, J-U-N-G. Se traduce como: Kathleen, K-A-T-H-L-E-E-N, J-U-N-G. La traducción es: ... La llamada está siendo conectada. Se mantiene: ..."`, polluting the interpreter transcript until exhausting the fixed `256`-token output budget.
+* **Task:** Eliminate meta-commentary prefixes, context-echo hallucinations, and runaway repetition loops across OpenRouter and Gemini streams at `+0.00ms` overhead on healthy translations, while guaranteeing zero false truncations on legitimate clinical/legal colon sentences, parallel medical dosage lists, single-letter spoken words, and non-Latin target scripts.
+* **Action:**
+  1. Resolved the prompt contradiction in `STT_REPAIR_GUIDANCE`, `COMPACT_DOMAIN_INSTRUCTIONS`, and `buildGeminiTranslationPrompt` (`server/src/proxy/geminiStreamProxy.ts`), instructing models to output name/spelling/number-only inputs verbatim once and stop immediately while forbidding meta-labels and context echoes, and exempted capitalized proper-noun-only turns (`isCapitalizedProperNounOnly`) from `isLikelyUntranslatedSameLanguage` retries.
+  2. Added the 0ms `isPureNonTranslatableUtterance` fast-path in `handleGeminiTranslateStream` with non-ASCII and isolated single-letter spoken word guards (`"¿Y?"`, `"É?"`, `"È."`, `"I?"` remain LLM-routed; `"K-A-T-H-L-E-E-N, J-U-N-G."` and phone/code strings return verbatim with 0 upstream LLM hits).
+  3. Implemented proportional `computeDynamicMaxTokens(sourceText, compactPrompt, targetLang)` across OpenRouter and Gemini streaming/corrective paths (tight Latin cap starting at 48 tokens; generous `NON_LATIN_TARGET_LANGS` and non-Latin source headroom starting at 64 tokens with `2.0x + 48` scaling) plus `frequency_penalty: 0.2` on OpenRouter requests.
+  4. Implemented colon-safe `sanitizeTranslationOutput` (splitting strict vs. ambiguous sentence-bounded meta-labels with `doesFollowingEchoPreceding` verification) and `O(N)` `isExactRepeatingCycle` repetition detection, wired into `checkMidStreamDegeneration` across both `streamOpenRouterChat` and `streamGeminiCandidateChain` so runaway streams abort upstream immediately without tripping fallback chains or the circuit breaker and reconcile cleanly via `event: replace` before `event: done`.
+  5. Added comprehensive unit and live SSE regression coverage (Tests 5-7) in `scripts/test_openrouter_translation.ts` covering the exact `"Kathleen, K-A-T-H-L-E-E-N, J-U-N-G."` production payload, clinical colon safety, parallel medication lists, single-letter spoken words, non-Latin `targetLang` headroom (`hi`/`ar`/`ja`), 0ms fast-path (0 LLM hits), and mid-stream runaway abort (`3` chunks before upstream cancel, `0` fallbacks, circuit closed).
+* **Result:** `scripts/test_openrouter_translation.ts` (7/7), `scripts/test_gateway_scalability_resilience.ts` (11/11), `scripts/test_deepgram_pipeline.ts` (5/5), `scripts/test_soniox_unified_engine.ts` (5/5), `scripts/test_single_active_device_session.ts` (10/10), `pnpm run typecheck`, `pnpm run build`, `pnpm run build:gateway`, and `pnpm run security:gate` all passed 100% (`exit 0`), certified under AI Code Reviewer (`VERDICT: PASS`) and AI Agent Auditor (`DUALAI-GOV-2026-V1`).
+
+
+---
+
+### INCIDENT 044: Fragmented 3-Word Live Clause Chunking & Literal Word-for-Word EN->ES Calque Translations
+
+* **Date:** 2026-12-09
+* **Severity:** High (Live Bilingual Interpretation Accuracy & Sight-Reading Idiomatic Quality)
+* **Situation:** During live English-to-Spanish calls using `SonioxLiveGeminiTranslator` in `live_stream` mode (`runOnChunkWords: 3`, `breathPauseMs: 120`, `activeInterimBreathMs: 240`), unpunctuated clauses were sliced every 3 words regardless of grammatical boundaries and dispatched without visibility into still-streaming prior chunks. Auxiliaries, modals, and phrasal expressions split across separate LLM calls produced severe literal calques in live interpreter output: `"I have informed"` rendered as `"Tengo informó"`, `"I will be contacting that office back"` rendered as `"Yo seré poniendo en contacto a esa oficina atrás"`, and `"I just wanted to let you know"` rendered as `"Quería solo dejar sabes"`.
+* **Task:** Eliminate dangling mid-phrase clause splits and word-for-word literal calques across live Soniox-to-LLM streaming while keeping latency overhead strictly within `<= 10%` of the 3-word baseline, maintaining zero regressions across all pipelines, and enforcing strict memory/cancellation hygiene.
+* **Action:**
+  1. Implemented `findSafeSyntacticCutIndex` with EN/ES `DANGLING_END_WORDS`, `FILLER_WORDS`, `CLAUSE_BREAK_BEFORE_WORDS` (plus `"to make sure"` lookahead), soft-comma filler/dangling guards, and bounded active-interim breath deferral (`deferredDanglingBreathSinceMs`) in `src/renderer/src/translation/sonioxLiveGeminiTranslator.ts`.
+  2. Upgraded `buildPriorClausesHistory` to supply in-flight (`status === 'streaming'`) prior slots at `+0ms` cost, and updated `formatDialogueHistory` in `server/src/proxy/geminiStreamProxy.ts` to sanitize CR/LF newlines and emit `In-flight prior words: "<srcSnippet>"` for in-flight clauses alongside idiomatic continuation instructions in `STT_REPAIR_GUIDANCE` and `buildGeminiTranslationPrompt`.
+  3. Added non-blocking `SentencePolishJob` orchestration in `SonioxLiveGeminiTranslator` (dispatching full non-compact polish passes only for `>= 2`-slot completed/trailing sentences, never blocking `isFullySettled`, aborting overlapping jobs on BPE mutation or extended commit, silently falling back to live slots on error, enforcing a `60s` stale committed-turn safety valve in `pruneSettledTurns`, and calling `reset()` on sign-out in `SessionContext.tsx`).
+  4. Calibrated `SessionContext.tsx` to `runOnChunkWords: 4`, `breathPauseMs: 130`, `activeInterimBreathMs: 260`, `enableSentencePolish: true`, and `compactPrompt: !req.isSentencePolish`.
+  5. Added comprehensive regression and empirical A/B speed benchmark suites (Tests 6-8 in `scripts/test_soniox_unified_engine.ts` and Test 2b in `scripts/test_openrouter_translation.ts`).
+* **Result:** All verification gates passed 100% (`exit 0`), with Test 8 empirical A/B benchmarking confirming `+8.71%` Mean TTFT (`775.0ms -> 842.5ms`), `+1.94%` Mean Commit-to-Settled (`310.0ms -> 316.0ms`), and `-25.7%` total translation requests (`70 -> 52`; 47 live + 5 polish vs. 70 live baseline), strictly under the `<= 10%` latency budget while eliminating dangling splits and literal calques across all 3 real call transcripts.

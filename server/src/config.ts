@@ -199,9 +199,11 @@ export function loadGatewayConfig(overrides?: Partial<GatewayConfig>): GatewayCo
       'https://openrouter.ai/api/v1',
     openRouterHedgeDelayMs: Math.max(
       0,
-      Number.isFinite(Number(process.env.OPENROUTER_HEDGE_DELAY_MS))
+      process.env.OPENROUTER_HEDGE_DELAY_MS !== undefined &&
+        process.env.OPENROUTER_HEDGE_DELAY_MS.trim() !== '' &&
+        Number.isFinite(Number(process.env.OPENROUTER_HEDGE_DELAY_MS))
         ? Number(process.env.OPENROUTER_HEDGE_DELAY_MS)
-        : 1200
+        : 750
     ),
     geminiApiKey: normalizeSecret(process.env.GEMINI_API_KEY),
     geminiModel: (() => {

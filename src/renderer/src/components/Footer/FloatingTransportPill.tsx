@@ -12,6 +12,7 @@ import {
   Trash2
 } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
+import { useI18n } from '../../i18n'
 import { GlassTooltip } from '../UI/GlassTooltip'
 import { formatPlatformShortcut } from '../../utils/platform'
 
@@ -41,6 +42,7 @@ function cleanDeviceLabel(rawLabel: string, fallback: string): string {
  * Call Listening Pause + Output Device selector, Clear Screen, Mini View toggle, and Start/Stop CTA.
  */
 export const FloatingTransportPill: React.FC = () => {
+  const { t } = useI18n()
   const {
     isAudioActive,
     isInitializingAudio,
@@ -179,9 +181,10 @@ export const FloatingTransportPill: React.FC = () => {
   const activeOutputLabel =
     selectedOutputDeviceId === 'default'
       ? defaultOutputName
-        ? `System Default (${defaultOutputName})`
-        : 'System Default Output'
-      : outputDevices.find((d) => d.deviceId === selectedOutputDeviceId)?.label || 'Custom Output'
+        ? `${t('audio.systemDefault')} (${defaultOutputName})`
+        : t('audio.systemDefault')
+      : outputDevices.find((d) => d.deviceId === selectedOutputDeviceId)?.label ||
+        t('audio.outputDevice')
 
   const hasClearableContent =
     utterances.length > 0 || Boolean(interimTranscriptA) || Boolean(interimTranscriptB)
@@ -200,28 +203,29 @@ export const FloatingTransportPill: React.FC = () => {
 
         {isAudioActive && workspaceDisplaySettings.showShortcutHints && (
           <div
-            aria-label="Common keyboard shortcuts"
+            role="group"
+            aria-label={t('settings.shortcutsTitle')}
             className="animate-glass-pop-up pointer-events-none hidden xl:flex items-center space-x-3 rounded-full glass-capsule-subtle px-3 py-1 text-[10px] text-white/45 select-none"
           >
             <span className="flex items-center space-x-1">
               <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
                 SPACE
               </kbd>
-              <span>Mute Mic</span>
+              <span>{t('toolbar.muteMic')}</span>
             </span>
             <span className="h-2.5 w-px bg-white/[0.08]" />
             <span className="flex items-center space-x-1">
               <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
                 {formatPlatformShortcut('CommandOrControl+Shift+S')}
               </kbd>
-              <span>Swap</span>
+              <span>{t('language.swapShort')}</span>
             </span>
             <span className="h-2.5 w-px bg-white/[0.08]" />
             <span className="flex items-center space-x-1">
               <kbd className="rounded border border-white/[0.1] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
                 {formatPlatformShortcut('CommandOrControl+Shift+H')}
               </kbd>
-              <span>Mini View</span>
+              <span>{t('toolbar.miniView')}</span>
             </span>
           </div>
         )}
@@ -262,15 +266,15 @@ export const FloatingTransportPill: React.FC = () => {
             }}
             className="glass-sheet animate-glass-pop-up absolute bottom-full right-0 mb-2.5 z-50 w-[290px] max-w-[calc(100vw-32px)] rounded-[20px] p-2 text-left text-xs text-text-primary"
           >
-            <div className="flex items-center justify-between px-2.5 py-1.5">
-              <div className="flex items-center space-x-1.5">
-                <Headphones className="h-3.5 w-3.5 text-accent-steel" strokeWidth={1.75} />
-                <span className="text-[11px] font-semibold tracking-tight text-white">
-                  Output Device
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+              <div className="flex items-center space-x-1.5 min-w-0">
+                <Headphones className="h-3.5 w-3.5 text-accent-steel shrink-0" strokeWidth={1.75} />
+                <span className="text-[11px] font-semibold tracking-tight text-white truncate">
+                  {t('audio.outputDevice')}
                 </span>
               </div>
-              <span className="text-[10px] text-white/40">
-                {`${outputDevices.length + 1} available`}
+              <span className="text-[10px] text-white/40 shrink-0">
+                {t('audio.availableCount', { count: outputDevices.length + 1 })}
               </span>
             </div>
 
@@ -290,7 +294,9 @@ export const FloatingTransportPill: React.FC = () => {
                 }`}
               >
                 <div className="min-w-0 pr-2">
-                  <div className="truncate text-[11px] leading-tight">System Default</div>
+                  <div className="truncate text-[11px] leading-tight">
+                    {t('audio.systemDefault')}
+                  </div>
                   {defaultOutputName && (
                     <div className="mt-0.5 truncate text-[10px] font-normal text-white/45">
                       {defaultOutputName}
@@ -341,8 +347,10 @@ export const FloatingTransportPill: React.FC = () => {
             className="flex h-9 items-center rounded-full border border-white/[0.08] bg-white/[0.045] p-0.5"
           >
             <GlassTooltip
-              label={isCoughMuted ? 'Unmute System Microphone' : 'Mute System Microphone'}
-              description="Mutes your mic across Zoom, Teams & all calls — DualAI never listens to your mic"
+              label={
+                isCoughMuted ? t('toolbar.unmuteSystemMic') : t('toolbar.muteSystemMic')
+              }
+              description={t('settings.audioDesc')}
               shortcut="SPACE"
               placement="top"
               align="left"
@@ -356,9 +364,7 @@ export const FloatingTransportPill: React.FC = () => {
                 }}
                 aria-pressed={isCoughMuted}
                 aria-label={
-                  isCoughMuted
-                    ? 'Unmute system microphone across calls (Spacebar)'
-                    : 'Mute system microphone across calls (Spacebar)'
+                  isCoughMuted ? t('toolbar.unmuteSystemMic') : t('toolbar.muteSystemMic')
                 }
                 className={`glass-control-hover flex h-8 w-8 items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
                   isCoughMuted ? 'bg-accent-crimson/20' : ''
@@ -389,8 +395,10 @@ export const FloatingTransportPill: React.FC = () => {
             className="flex h-9 items-center rounded-full border border-white/[0.08] bg-white/[0.045] p-0.5"
           >
             <GlassTooltip
-              label={isSystemAudioMuted ? 'Resume DualAI Listening' : 'Pause DualAI Listening'}
-              description="Pauses live translation of incoming call audio without muting your speakers"
+              label={
+                isSystemAudioMuted ? t('toolbar.resumeListening') : t('toolbar.pauseListening')
+              }
+              description={t('audio.listenOnly')}
               placement="top"
               align="center"
               disabled={openMenu !== null}
@@ -403,9 +411,7 @@ export const FloatingTransportPill: React.FC = () => {
                 }}
                 aria-pressed={isSystemAudioMuted}
                 aria-label={
-                  isSystemAudioMuted
-                    ? 'Resume DualAI live call translation'
-                    : 'Pause DualAI live call translation'
+                  isSystemAudioMuted ? t('toolbar.resumeListening') : t('toolbar.pauseListening')
                 }
                 className={`glass-control-hover flex h-8 w-8 items-center justify-center rounded-l-full focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
                   isSystemAudioMuted ? 'bg-accent-crimson/20' : ''
@@ -432,7 +438,7 @@ export const FloatingTransportPill: React.FC = () => {
             <span className="h-4 w-px bg-white/[0.09]" />
 
             <GlassTooltip
-              label="Output Device"
+              label={t('audio.outputDevice')}
               description={activeOutputLabel}
               placement="top"
               align="center"
@@ -447,7 +453,7 @@ export const FloatingTransportPill: React.FC = () => {
                 }}
                 aria-expanded={openMenu === 'output'}
                 aria-haspopup="menu"
-                aria-label="Choose output audio device"
+                aria-label={t('audio.outputDevice')}
                 className={`glass-control-hover flex h-8 w-5 items-center justify-center rounded-r-full focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
                   openMenu === 'output'
                     ? 'bg-white/[0.15] text-white'
@@ -467,10 +473,7 @@ export const FloatingTransportPill: React.FC = () => {
           {/* 3. Clear Transcripts (Trash) */}
           <div data-tour-id="clear" className="inline-flex">
             <GlassTooltip
-              label="Clear Screen"
-              description={
-                hasClearableContent ? 'Clear all transcripts from view' : 'Transcript feed is empty'
-              }
+              label={t('toolbar.clearScreen')}
               shortcut="Cmd+Shift+K"
               placement="top"
               align="center"
@@ -483,7 +486,7 @@ export const FloatingTransportPill: React.FC = () => {
                   if (e.detail !== 0) e.currentTarget.blur()
                   clearTranscripts()
                 }}
-                aria-label="Clear transcript history"
+                aria-label={t('toolbar.clearScreen')}
                 className="glass-control-hover flex h-9 w-9 items-center justify-center rounded-full text-white/65 hover:text-accent-crimson focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 disabled:opacity-30 disabled:pointer-events-none"
               >
                 <Trash2 className="h-4 w-4" strokeWidth={1.75} />
@@ -494,12 +497,8 @@ export const FloatingTransportPill: React.FC = () => {
           {/* 4. Mini View — Shrink into Compact Floating Window Above Calls */}
           <div data-tour-id="mini-view" className="inline-flex">
             <GlassTooltip
-              label={isHudOpen ? 'Close Mini View' : 'Mini View'}
-              description={
-                isHudOpen
-                  ? 'Hide the compact floating window'
-                  : 'Shrink into a compact floating overlay above Zoom, Teams & Meet'
-              }
+              label={isHudOpen ? t('toolbar.closeMiniView') : t('toolbar.miniView')}
+              description={t('settings.floatingTeleprompter')}
               shortcut="Cmd+Shift+H"
               placement="top"
               align="right"
@@ -512,7 +511,7 @@ export const FloatingTransportPill: React.FC = () => {
                   void toggleHud()
                 }}
                 aria-pressed={isHudOpen}
-                aria-label={isHudOpen ? 'Close Mini View' : 'Open compact Mini View overlay'}
+                aria-label={isHudOpen ? t('toolbar.closeMiniView') : t('toolbar.miniView')}
                 className={`glass-control-hover flex h-9 items-center space-x-1.5 rounded-full px-3 text-xs font-medium whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
                   isHudOpen
                     ? 'bg-accent-steel/22 text-accent-steel border border-accent-steel/45'
@@ -520,7 +519,9 @@ export const FloatingTransportPill: React.FC = () => {
                 }`}
               >
                 <PictureInPicture2 className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                <span className="hidden sm:inline">Mini View</span>
+                <span className="hidden sm:inline max-w-[104px] truncate">
+                  {t('toolbar.miniView')}
+                </span>
               </button>
             </GlassTooltip>
           </div>
@@ -528,10 +529,7 @@ export const FloatingTransportPill: React.FC = () => {
           {/* 5. High-Contrast Apple CTA Pill (White Start / Apple Red Stop) */}
           <div data-tour-id="start-stop" className="inline-flex">
             <GlassTooltip
-              label={isAudioActive ? 'Stop Translation' : 'Start Translation'}
-              description={
-                isAudioActive ? 'End the active live session' : 'Begin real-time translation'
-              }
+              label={isAudioActive ? t('toolbar.stop') : t('toolbar.start')}
               placement="top"
               align="right"
               disabled={openMenu !== null}
@@ -548,7 +546,7 @@ export const FloatingTransportPill: React.FC = () => {
                   }
                 }}
                 aria-pressed={isAudioActive}
-                aria-label={isAudioActive ? 'Stop Translation Session' : 'Start Translation Session'}
+                aria-label={isAudioActive ? t('toolbar.stop') : t('toolbar.start')}
                 className={`flex h-9 items-center justify-center space-x-2 rounded-full px-4 sm:px-5 text-xs font-semibold tracking-tight whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 disabled:opacity-60 ${
                   isAudioActive ? 'glass-cta-stop' : 'glass-cta-start'
                 }`}
@@ -556,7 +554,7 @@ export const FloatingTransportPill: React.FC = () => {
                 {isAudioActive ? (
                   <>
                     <Square className="h-3 w-3 fill-current shrink-0" strokeWidth={1.75} />
-                    <span>Stop</span>
+                    <span className="max-w-[96px] truncate">{t('toolbar.stop')}</span>
                     <span className="font-mono text-[11px] font-medium tabular-nums text-white/90 pl-0.5">
                       {formatElapsed(elapsedSeconds)}
                     </span>
@@ -564,7 +562,9 @@ export const FloatingTransportPill: React.FC = () => {
                 ) : (
                   <>
                     <Play className="h-3.5 w-3.5 fill-current shrink-0" strokeWidth={1.75} />
-                    <span>{isInitializingAudio ? 'Starting...' : 'Start'}</span>
+                    <span className="max-w-[112px] truncate">
+                      {isInitializingAudio ? t('toolbar.starting') : t('toolbar.start')}
+                    </span>
                   </>
                 )}
               </button>

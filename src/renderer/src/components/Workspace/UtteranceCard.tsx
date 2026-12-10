@@ -13,6 +13,7 @@ import {
   WorkspaceDisplaySettings
 } from '../../../../types/settings'
 import { highlightCriticalEntities } from '../../utils/entityHighlighter'
+import { useI18n } from '../../i18n'
 import {
   resolveFontFamilyCss,
   resolveLineSpacingMetrics
@@ -45,6 +46,7 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
   displaySettings = DEFAULT_WORKSPACE_DISPLAY_SETTINGS,
   onUpdateSpeakerLabel
 }) => {
+  const { t } = useI18n()
   const [isEditingSpeaker, setIsEditingSpeaker] = useState(false)
   const [speakerDraft, setSpeakerDraft] = useState(utterance.speakerLabel)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -139,7 +141,8 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
                   type="button"
                   onClick={handleSaveSpeaker}
                   className="p-0.5 text-accent-emerald hover:text-emerald-300"
-                  title="Save speaker label"
+                  title={t('common.save')}
+                  aria-label={t('common.save')}
                 >
                   <Check className="h-3 w-3" />
                 </button>
@@ -150,7 +153,8 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
                     setIsEditingSpeaker(false)
                   }}
                   className="p-0.5 text-text-muted hover:text-text-primary"
-                  title="Cancel"
+                  title={t('common.cancel')}
+                  aria-label={t('common.cancel')}
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -160,7 +164,7 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
                 type="button"
                 onClick={() => setIsEditingSpeaker(true)}
                 className="flex items-center space-x-1 text-text-muted hover:text-text-primary"
-                title="Click to rename speaker"
+                title={t('common.change')}
               >
                 <span>{utterance.speakerLabel}</span>
                 <Edit2 className="h-2.5 w-2.5" />
@@ -170,7 +174,7 @@ export const UtteranceCard: React.FC<UtteranceCardProps> = React.memo(({
             {isFlagged && (
               <span className="flex items-center space-x-1 text-[10px] font-semibold text-accent-amber">
                 <AlertTriangle className="h-3 w-3" />
-                <span>Flagged</span>
+                <span>{t('workspace.flagged')}</span>
               </span>
             )}
           </div>

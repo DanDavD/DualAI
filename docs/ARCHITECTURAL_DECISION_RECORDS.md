@@ -953,3 +953,131 @@ Live interpretation sessions surfaced five UI/UX friction points plus a recurrin
 ### Consequences
 * **Positive:** Interpreters can choose top-anchored or bottom-anchored paragraph flow (persisted across restarts), long streaming paragraphs stay smoothly glued to the active edge with zero clipping, translations stream progressively alongside Soniox source words at full crisp opacity from character one, and the Audio Settings menu is cleaner and focused.
 * **Negative:** Switching `SonioxLiveGeminiTranslator` to `live_stream` with `runOnChunkWords: 3` increases per-clause request cadence on long unpunctuated monologues compared to `7`-word atomic batching, bounded by `O(N)` zero-retranslation semantics and `DualTranslationBulkhead` admission limits.
+
+
+---
+
+## ADR-036: Calibrated 750ms OpenRouter Hedge Delay, Generation-Tagged WebSocket Session Replacement & Zero-Trust Frame-0 Auth Display Hydration
+
+### Status
+Accepted (Peer-Pair Code & UX Reviewed, Agent Auditor Verified under DUALAI-GOV-2026-V1)
+
+### Context
+Live production sessions surfaced three reliability and perceived-startup-speed regressions requiring targeted architectural hardening:
+1. **OpenRouter Tail-Latency Window (`1200ms` Default Hedge):** While ADR-033 introduced hedged OpenRouter-to-Gemini streaming with a `1200ms` default `OPENROUTER_HEDGE_DELAY_MS`, worst-case regional tail spikes on `meta-llama/llama-4-scout` forced interpreters to wait over 1.2s before racing the parallel Gemini hedge, creating perceptible sight-reading pauses. Additionally, whitespace-only env strings evaluated via `Number('') === 0` could inadvertently disable hedging.
+2. **Rapid Stop -> Start `4003 CONCURRENCY_LIMIT` Race:** Tracking only a single post-acquisition WebSocket per user (`activeWebSocketsByUserId`) left a race window during async quota lookup (`getOrCreateUserQuota`) and TCP teardown: a rapid Stop -> Start or mid-session reconnect could either collide with a lingering socket and fail with `4003 CONCURRENCY_LIMIT`, or have a slower earlier connection finish quota lookup and overwrite/evict the newer connection. On the client, `GatewaySttClient` cleared its single retry flag inside `onopen` (HTTP 101) before the gateway's post-upgrade `4003` close frame could arrive.
+3. **Startup ~1s "Signed out" UI Flash:** On application boot, `SessionContext` initialized with `authSession = null` while Electron `safeStorage` asynchronously decrypted the persisted session token. Returning signed-in users briefly saw `"Sign In"` / `"Not signed in"` across `QuotaGauge`, `AccountPlanModal`, and `SettingsModal`, and clicking Start within the first second could open the sign-in modal prematurely.
+
+### Decision
+1. **Calibrated 750ms OpenRouter Hedge Delay (`server/src/config.ts`, `server/src/proxy/geminiStreamProxy.ts`, `scripts/test_openrouter_translation.ts`):**
+   - Lowered the default `openRouterHedgeDelayMs` from `1200ms` to `750ms` via `OPENROUTER_HEDGE_DELAY_MS`, adding explicit non-empty trimmed string and `Number.isFinite` validation so blank/invalid env values safely fall back to `750ms` while explicit `0` still disables hedging.
+   - Preserves high `meta-llama/llama-4-scout` win rates (+0ms overhead and 0 Gemini calls whenever primary TTFT is under `750ms`) while cutting worst-case tail latency by 450ms when OpenRouter stalls.
+2. **Generation-Tagged Per-User WebSocket Tracking & `dualai_quota`-Gated Client Replacement (`server/src/index.ts`, `server/src/proxy/sonioxWsProxy.ts`, `server/src/proxy/deepgramWsProxy.ts`, `src/renderer/src/audio/stt/GatewaySttClient.ts`, `src/renderer/src/audio/stt/StreamingSttManager.ts`, `src/renderer/src/context/SessionContext.tsx`):**
+   - Replaced `activeWebSocketsByUserId` with `trackedSocketsByUserId` (`Map<string, Set<TrackedUserSocketEntry>>`) tagged with a monotonic connection generation (`nextWsConnectionGen`) and exposed `isConnectionSuperseded` to both `sonioxWsProxy` and `deepgramWsProxy`.
+   - Enforced strict same-`sessionId` `replace=1` atomic eviction of strictly older generations (`prev.gen < entry.gen && prev.sessionId === user.sessionId`) plus automatic cleanup of lingering `CLOSING`/`CLOSED` sockets, while preserving strict `4003 CONCURRENCY_LIMIT` and `4009 SESSION_SUPERSEDED` enforcement across distinct sessions or requests without `replace=1`.
+   - Updated `StreamingSttManager` and `GatewaySttClient` to pass `replace=1` on intentional starts/switches, retain `shouldSendReplaceParam` and `concurrencyRetriesRemaining` (`[250ms, 500ms]`) across HTTP 101 `onopen` until the authoritative `dualai_quota` handshake arrives, deduplicate `4003` errors per socket, and guard `startAudioEngine` against concurrent/stale launches via `audioLifecycleGenRef` and `isStartingAudioRef`.
+3. **Zero-Trust Frame-0 Non-Sensitive Auth Display Hint & `isAuthHydrating` Boundary (`src/renderer/src/context/SessionContext.tsx`, `src/renderer/src/components/Header/QuotaGauge.tsx`, `src/renderer/src/components/Modals/AccountPlanModal.tsx`, `src/renderer/src/components/Modals/SettingsModal.tsx`):**
+   - Extended `STORAGE_KEY_ACCOUNT_CACHE` with strictly non-sensitive display metadata (`userId`, `email`, `quota`, `subscription`) read synchronously on frame 0 into `authDisplayHint`, `accountQuota`, and `accountSubscription` alongside an explicit `isAuthHydrating` boundary and `bootHydrationPromiseRef`. Zero tokens, JWTs, refresh tokens, or secrets are stored in `localStorage`.
+   - Updated `QuotaGauge`, `AccountPlanModal`, and `SettingsModal` to render the cached display identity (or neutral `"Checking session..."` / `"Restoring account session..."` status when uncached) while `isAuthHydrating` is true, and awaited `bootHydrationPromiseRef` inside `startAudioEngine` so early Start triggers wait for Keychain hydration before checking `authSession`.
+
+### Consequences
+* **Positive:** Bounds OpenRouter tail spikes 450ms tighter without sacrificing primary Scout efficiency on healthy calls, eliminates rapid Stop -> Start `4003` errors and in-flight quota-lookup races across both Soniox and Deepgram proxies, and removes the ~1s startup `"Signed out"` flicker while maintaining strict Zero-Trust token isolation inside Electron `safeStorage`.
+* **Negative:** Slightly more parallel Gemini hedge launches occur during moderate 750ms-1200ms OpenRouter slowdowns; losing hedge streams are aborted immediately upon first valid token to cap incremental token spend.
+
+
+---
+
+## ADR-037: 5-Layer LLM Translation Anti-Degeneration, Meta-Commentary & Runaway Loop Defense
+
+### Status
+Accepted (AI Code Reviewer VERDICT: PASS, AI Agent Auditor Verified under DUALAI-GOV-2026-V1)
+
+### Context
+Live interpretation calls exposed a severe LLM degeneration failure mode on proper-name and spelled-out utterances (e.g., `"Kathleen, K-A-T-H-L-E-E-N, J-U-N-G."` with preceding dialogue context). Because system/user prompts simultaneously instructed the model to preserve proper names/spellings verbatim AND "NEVER reply in the source language", fast low-temperature models (`meta-llama/llama-4-scout` and fallback LLMs) could enter a self-contradiction loop emitting meta-commentary labels (`"Se traduce como:"`, `"La traducción es:"`, `"Se convierte en:"`, `"Se mantiene:"`), repeating the name indefinitely, and hallucinating snippets from `RECENT DIALOGUE CONTEXT` (such as `"La llamada está siendo conectada."`) until hitting the fixed 256/512-token output cap.
+
+### Decision
+Implemented a deterministic 5-layer defense-in-depth architecture in `server/src/proxy/geminiStreamProxy.ts` (certified by `scripts/test_openrouter_translation.ts`):
+1. **Prompt Contradiction Resolution & Proper-Noun Anti-Echo Exemption (`STT_REPAIR_GUIDANCE`, `COMPACT_DOMAIN_INSTRUCTIONS`, `buildGeminiTranslationPrompt`, `isCapitalizedProperNounOnly`):**
+   - Explicitly resolved the instruction conflict across full, compact, and ambiguous two-way prompts: translate all translatable words, but if an utterance consists solely of proper names, spelled-out letters, numbers, or codes, output it verbatim ONCE and stop immediately; forbid meta-commentary labels (`"Se traduce como:"`, `"La traducción es:"`, `"Translates as:"`, `"Final answer:"`) and forbid echoing `CONTEXT` / `RECENT DIALOGUE CONTEXT`.
+   - Added `isCapitalizedProperNounOnly` inside `isLikelyUntranslatedSameLanguage` so multi-word capitalized proper names (e.g., `"Kathleen Maria Jung Perez"`) do not falsely trigger anti-echo retries while genuine untranslated prose sentences continue to self-heal.
+2. **0ms Pure Non-Translatable Fast-Path with Single-Letter Spoken Word Guard (`isPureNonTranslatableUtterance`):**
+   - Utterances composed strictly of numbers, hyphenated or spaced spelled-out letter sequences, alphanumeric codes, and punctuation (zero translatable prose words, zero non-Latin script) bypass upstream LLM inference in 0ms inside `handleGeminiTranslateStream`, streaming verbatim via `provider: 'passthrough-fastpath'` (`model: 'verbatim-non-translatable'`).
+   - Rejects non-ASCII single-letter words (e.g., `"É?"`, `"È."`) and isolated single-letter spoken utterances without digits or hyphenated spellings (e.g., `"¿Y?"`, `"I?"`) so genuine one-letter words in Spanish/French/English still route to the LLM.
+3. **Proportional Latin & Non-Latin Output Token Ceiling (`computeDynamicMaxTokens(sourceText, compactPrompt, targetLang)`):**
+   - Replaced flat `256`/`512` `max_tokens` / `maxOutputTokens` budgets with a proportional cap across OpenRouter streaming, OpenRouter corrective retries, and Gemini primary/hedged/corrective calls.
+   - Latin source and target pairs use `floor: 48`, `Math.ceil(len * 0.75) + 32` (bounded at `256` compact / `512` full), preventing 256-token runaway loops on short utterances. Non-Latin source text or any target in `NON_LATIN_TARGET_LANGS` (25 scripts including Arabic, Hindi, Japanese, Chinese, Korean, Russian, Thai, Greek, Hebrew, etc.) automatically receives `floor: 64`, `Math.ceil(len * 2.0) + 48` headroom.
+4. **OpenRouter Gentle Repetition Damping (`frequency_penalty: 0.2`):**
+   - Added `frequency_penalty: 0.2` to both streaming (`streamOpenRouterChat`) and non-streaming corrective (`callOpenRouterChatOnce`) OpenRouter payloads to discourage token-loop lock-in without degrading terminology fidelity.
+5. **Colon-Safe & Exact-Cycle Mid-Stream Degeneration Abort + Post-Stream Sanitizer (`checkMidStreamDegeneration`, `sanitizeTranslationOutput`):**
+   - **Colon-safe meta-commentary filtering:** Splits markers into `STRICT_META_COMMENTARY_CORE` (unambiguous LLM labels such as `"Se traduce como:"`, `"La traducción es:"`, `"Translates as:"`) and `AMBIGUOUS_META_COMMENTARY_CORE` (`"La respuesta es:"`, `"Se mantiene:"`, `"Se conserva:"`, `"Final answer:"`). Trailing markers must follow an explicit sentence/line boundary (`[.!?\n;]`), and ambiguous markers truncate ONLY when `sourceText` contains no `:` AND `doesFollowingEchoPreceding` confirms token overlap with prior text—protecting legitimate clinical/legal colon sentences (`"El diagnóstico se mantiene: hipertensión."`, `"La respuesta es: sí, tómelo cada 8 horas."`).
+   - **Exact-cycle repetition & length-runaway guard (`O(N)`, zero regex backtracking):** `detectAndTrimRepetition` detects repeated sentences and unpunctuated n-gram loops via `isExactRepeatingCycle` and source-aware repetition thresholds so parallel medical instructions (`"Tome pastilla mañana, tome pastilla tarde, tome pastilla noche."`) are never falsely truncated while genuine cycles abort cleanly.
+   - **Mid-stream upstream abort & clean SSE replacement:** Both `streamOpenRouterChat` and `streamGeminiCandidateChain` evaluate `shouldAbortStreamOnDegeneration` on each streamed chunk, immediately cancelling the upstream runaway stream without triggering fallback chains or opening the OpenRouter circuit breaker, and emitting a single clean `event: replace` before `event: done`.
+
+### Consequences
+* **Positive:** Eliminates meta-commentary and context-hallucination repetition loops on proper names and spelled-out utterances at zero added latency on healthy streams, reduces latency and token cost to 0ms/$0 on pure spelled-out/numeric inputs, preserves clinical/legal colon prose and parallel dosing lists with zero false truncations, and protects upstream token budgets by aborting runaway streams within a few chunks.
+* **Negative:** Mid-stream degeneration aborts emit a final `event: replace` frame to reconcile the few tokens emitted before the trailing meta-label completed; clients already handle `event: replace` atomically prior to `event: done`.
+
+
+---
+
+## ADR-038: Hybrid Live Clause Streaming with Syntactic Boundary Guard, In-Flight Prior Context, Non-Blocking Sentence Polish & Idiomatic Server Prompt (Option 1)
+
+### Status
+Accepted (AI Code Reviewer VERDICT: PASS, AI Agent Auditor Verified under DUALAI-GOV-2026-V1)
+
+### Context
+Following ADR-035's switch of `SonioxLiveGeminiTranslator` to `revealMode: 'live_stream'` with `runOnChunkWords: 3`, `breathPauseMs: 120`, and `activeInterimBreathMs: 240`, real-world English-to-Spanish interpretation calls revealed degraded translation quality on unpunctuated multi-word verb phrases and idioms. Fixed 3-word cuts routinely severed auxiliary/modal/preposition phrases before their governing verb or object (e.g., `"I have"` / `"informed"`, `"I will be"` / `"contacting that office back"`, `"I just wanted"` / `"to let"` / `"you know"`), and concurrent chunks dispatched without in-flight source awareness produced literal word-for-word calques (`"Tengo informó"`, `"Yo seré poniendo en contacto a esa oficina atrás"`, `"Quería solo dejar sabes"`). The Chief Architect mandated eliminating literal fragmented clause translations while enforcing a strict `<= 10%` latency degradation ceiling relative to the 3-word live-stream baseline.
+
+### Decision
+Adopted **Option 1 (Hybrid Live Clause + Syntactic Boundary Guard + In-Flight Context + Non-Blocking Sentence Polish + Idiomatic Server Prompt)** across `src/renderer/src/translation/sonioxLiveGeminiTranslator.ts`, `src/renderer/src/context/SessionContext.tsx`, and `server/src/proxy/geminiStreamProxy.ts`:
+1. **Syntactic Boundary Guard & Bounded Deferral (`findSafeSyntacticCutIndex`, `DANGLING_END_WORDS`, `FILLER_WORDS`, `CLAUSE_BREAK_BEFORE_WORDS`):**
+   - Added exported `findSafeSyntacticCutIndex(unclaimed, runOnChunkWords, hasLiveInterim)` enforcing EN/ES dangling-word protection (auxiliaries, modals, prepositions, articles, pronouns, determiners, and fillers), natural conjunction lookahead (preferring cuts immediately before `and`/`but`/`so`/`because`/`that`/`which`/`while`/`when`/`where`/`y`/`pero`/`porque`/`que`/`para`/`cuando` and `"to make sure"`), and a hard ceiling of `runOnChunkWords + 2` words so speech is never starved.
+   - Guarded Trigger A soft punctuation (`,;:`) against terminating on dangling or filler tokens (`"um,"`, `"uh,"`, `"And,"`), while always honoring sentence-ending punctuation (`.!?`).
+   - Added bounded deferral on the active-interim breath timer (`deferredDanglingBreathSinceMs`, `perWordStallMs = Math.max(520, activeInterimBreathMs * 2)`, `maxTotalDeferralMs = Math.max(1600, activeInterimBreathMs * 6)`): when a clean content word arrives after `>= activeInterimBreathMs` of deferral, the clause dispatches immediately with zero double-wait.
+2. **In-Flight Prior Source Context (`buildPriorClausesHistory` & CR/LF-Sanitized `In-flight prior words`):**
+   - Updated `buildPriorClausesHistory(entry, beforeSlotIdx)` to include preceding non-error slots even while `status === 'streaming'`, passing their `sourceText` and any partial `streamedText` at `+0ms` latency cost.
+   - Updated `formatDialogueHistory` in `server/src/proxy/geminiStreamProxy.ts` to sanitize CR/LF newlines (`replace(/[\r\n]+/g, ' ')`) and render in-flight turns lacking a completed translation as `In-flight prior words: "<srcSnippet>"` so parallel chunks retain subject, tense, and verb-phrase continuity.
+3. **Non-Blocking Background Sentence Polish (`SentencePolishJob`, Overlap Abort, `pruneSettledTurns` Safety Valve & Sign-Out `reset()`):**
+   - When `enableSentencePolish: true` (default in `live_stream` mode), `scheduleCompletedSentencePolishes` dispatches a background full-sentence pass (`isSentencePolish: true`, full non-compact idiomatic prompt) only for completed or trailing committed sentences spanning `>= 2` live slots (`0` extra requests on single-slot utterances).
+   - `isFullySettled` strictly checks `entry.isCommitted && entry.inFlightClauseIds.size === 0` so polish never delays commit settlement; on completion, `assembleTranslatedText` atomically swaps the covered `[startSlotIdx..endSlotIdx]` span, and on error polish silently falls back to the live slots without surfacing errors.
+   - Overlapping polish jobs (e.g., on BPE boundary mutation or extended commit) are immediately cancelled via `abortPolishJob`; `pruneSettledTurns` adds a `STALE_COMMITTED_TURN_MS` (`60_000ms`) / `MAX_TRACKED_TURNS * 2` force-eviction safety valve; `SessionContext` invokes `sonioxLiveTranslatorRef.current?.reset()` on sign-out to clear all timers and in-flight polish jobs.
+4. **Calibrated `SessionContext` Live-Stream Profile & Idiomatic Server Prompt:**
+   - Updated `SonioxLiveGeminiTranslator` instantiation in `src/renderer/src/context/SessionContext.tsx` to `revealMode: 'live_stream'`, `runOnChunkWords: 4`, `breathPauseMs: 130`, `activeInterimBreathMs: 260`, `enableSentencePolish: true`, routing live clauses with `compactPrompt: !req.isSentencePolish` and sentence polish with the full idiomatic prompt.
+   - Strengthened `STT_REPAIR_GUIDANCE` and `buildGeminiTranslationPrompt` (both compact and full branches) in `server/src/proxy/geminiStreamProxy.ts` to render natural idiomatic meaning rather than literal word-for-word calques, omit spoken filler disfluencies (`um`/`uh`/`er`) unless clinically/legally meaningful, and continue seamlessly from `CONTEXT` / `RECENT DIALOGUE CONTEXT` without repeating prior clauses.
+
+### Consequences
+* **Positive:** Eliminates fragmented auxiliary/preposition cuts and literal EN->ES calques across live interpretation calls while satisfying the strict `<= 10%` speed budget (`scripts/test_soniox_unified_engine.ts` Test 8 empirical A/B benchmark at 160 WPM / 280ms TTFT: Mean TTFT `775.0ms -> 842.5ms` [`+8.71%`], Mean Commit-to-Settled `310.0ms -> 316.0ms` [`+1.94%`], and total API requests reduced `-25.7%` from `70` [70 live, 0 polish] to `52` [47 live, 5 polish], cutting net LLM request volume and cost).
+* **Negative:** Multi-slot sentences undergo a single calm in-place text refinement when the non-blocking background `SentencePolishJob` completes; `onToken` updates during polish are intentionally suppressed so live text remains visually stable until the full polished sentence is ready.
+
+
+---
+
+## ADR-039: 60-Language Lazy-Loaded Typed Desktop UI Localization Engine, Cross-Window HUD Sync & Verbose-Language Overflow Hardening
+
+### Status
+Accepted (AI Code Reviewer VERDICT: PASS, AI UX Reviewer VERDICT: PASS, AI Agent Auditor Verified under DUALAI-GOV-2026-V1)
+
+### Context
+While DualAI already supported 60 ISO 639-1 speech-to-text and translation languages via Soniox `stt-rt-v6` (ADR-034), the desktop application chrome (Header, Popovers, Workspace states, Bottom Transport Dock, Settings Modal, Account & Billing Modal, Glossary Modal, Floating Teleprompter HUD, and Interactive Onboarding Tour) remained hardcoded in English. Eagerly bundling 60 full UI translation catalogs into the initial renderer chunk would inflate startup parse cost unnecessarily, whereas naive global `dir="rtl"` document flipping for Arabic, Hebrew, Persian, and Urdu would invert the physical Left=Source / Right=Target dual-pane sight-reading geometry interpreters rely on. Additionally, verbose European and agglutinative locales (German, Finnish, Russian, Turkish, Greek) risked overflowing compact glass segmented controls, top-bar capsules, and fixed-width popovers.
+
+### Decision
+1. **Zero-Any Typed i18n Core & 59 Lazy `import.meta.glob` Locale Chunks (`src/renderer/src/i18n/`):**
+   - Established `EN_MESSAGES` (`src/renderer/src/i18n/en.ts`, 218 canonical UI message keys) as the single compile-time source of truth, deriving `UiMessageKey = keyof typeof EN_MESSAGES`, `UiDictionary`, `PartialUiDictionary`, and `InterpolationParams` (`src/renderer/src/i18n/types.ts`) with strict zero `any` types.
+   - Shipped all 59 non-English ISO 639-1 catalogs (`src/renderer/src/i18n/locales/*.json`) with 100% key parity (218/218 keys, 13,080 total localized strings), 100% `{{placeholder}}` parity, and strict zero-emoji compliance.
+   - Implemented `I18nProvider` and `useI18n` (`src/renderer/src/i18n/I18nContext.tsx`) using Vite `import.meta.glob<RawLocaleModule>('./locales/*.json')` so only the active non-English locale chunk is fetched on demand, backed by a module-level `localeDictionaryCache`, monotonic `loadRequestIdRef` race guard, instant canonical English fallback on missing keys or load errors, BCP-47 tag normalization (`resolveSupportedUiLanguage`), and prototype-safe interpolation (`interpolateMessage` using `Object.prototype.hasOwnProperty.call`).
+2. **Cross-Window Main <-> Teleprompter HUD Synchronization & RTL-Safe Fixed Dual-Pane Geometry (`src/renderer/src/main.tsx`, `I18nContext.tsx`):**
+   - Wrapped both the Main Window `<App />` and the detached `<TeleprompterHud />` window in `<I18nProvider>` at `src/renderer/src/main.tsx`.
+   - Persisted UI language selection under `STORAGE_KEY_UI_LANGUAGE = 'dualai_ui_language_v1'` and attached a `window.addEventListener('storage', ...)` listener so changing App Language in Settings immediately updates an open Teleprompter HUD window with zero IPC overhead.
+   - Updated `<html lang={uiLanguage}>` and exposed `isRtl` (`RTL_LANGUAGE_CODES = {'ar', 'he', 'fa', 'ur'}`) without mutating global `document.documentElement.dir`, preserving fixed Left=Source / Right=Target dual-pane geometry across all 60 languages.
+3. **Compact Searchable Settings Language Tab with WAI-ARIA 1.2 Roving `tabIndex` (`SettingsModal.tsx`, `Header.tsx`):**
+   - Added a dedicated `Language` tab (`language.appLanguage`) inside `SettingsModal.tsx` featuring an active-language summary badge, instant search filtering across native name, English display name, and ISO code, and a compact 2-column `role="listbox"` / `role="option"` grid with full WAI-ARIA 1.2 roving `tabIndex` keyboard navigation (`ArrowRight`, `ArrowLeft`, `ArrowDown`, `ArrowUp`, `Home`, `End`).
+   - Kept `Header.tsx` strictly dedicated to live interpretation session controls (zero UI language switcher or `setUiLanguage` clutter in the top command bar).
+4. **20 Localized UI Components & Verbose-Language Overflow Hardening (`GlassSegmentedControl.tsx`, Header/SubHeader Popovers, Modals, Workspace, Footer, HUD, Onboarding):**
+   - Localized all 20 desktop UI components (`Header`, `AudioSourcePopover`, `ModeTopicPopover`, `QuotaGauge`, `LanguageSelector`, `WorkspaceLayoutPopover`, `TextPersonalizationPopover`, `DualPaneWorkspace`, `UtteranceCard`, `TranslationCard`, `StickyNotePad`, `FloatingTransportPill`, `MasterToolbar`, `SettingsModal`, `AccountPlanModal`, `PaymentMethodSelector`, `GlossaryModal`, `TeleprompterHud`, `InteractiveTourOverlay`, and `GlassSegmentedControl`).
+   - Hardened `GlassSegmentedControl.tsx` with `max-w-full min-w-0 overflow-hidden`, `truncate` labels, and `labelsSignature`-triggered `ResizeObserver` thumb re-measurement so switching to verbose locales instantaneously glides and fits the frosted glass indicator without clipping or horizontal overflow across popovers and modals.
+5. **Automated 60-Language Verification Suite (`scripts/test_i18n_60_languages.ts`):**
+   - Added automated CI-ready verification asserting 60/60 `SUPPORTED_LANGUAGES` coverage, 218/218 key parity, 100% `{{placeholder}}` parity, strict Zero Emojis across all 13,080 strings, unit tests for `resolveSupportedUiLanguage` and `interpolateMessage`, and structural checks on `SettingsModal.tsx` and `Header.tsx`.
+
+### Consequences
+* **Positive:** Native 60-language desktop interface parity matching DualAI's 60-language Soniox STT/translation engine, zero initial-bundle bloat from unused languages (59 separate lazy Vite JSON chunks), instant Main Window <-> Mini View synchronization, preserved Left/Right sight-reading muscle memory for RTL locales, and overflow-safe glass controls across verbose scripts.
+* **Negative:** Adding a new UI string requires adding the canonical key to `src/renderer/src/i18n/en.ts` and propagating translations to all 59 JSON files under `src/renderer/src/i18n/locales/`, enforced automatically by `scripts/test_i18n_60_languages.ts`.

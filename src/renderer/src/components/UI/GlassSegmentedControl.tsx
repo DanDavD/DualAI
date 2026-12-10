@@ -41,6 +41,7 @@ export function GlassSegmentedControl<T extends string>({
     0,
     options.findIndex((opt) => opt.id === value)
   )
+  const labelsSignature = options.map((opt) => opt.label).join('|')
 
   useLayoutEffect(() => {
     const updateThumb = (): void => {
@@ -60,7 +61,7 @@ export function GlassSegmentedControl<T extends string>({
     const observer = new ResizeObserver(updateThumb)
     observer.observe(container)
     return () => observer.disconnect()
-  }, [activeIndex, options.length])
+  }, [activeIndex, options.length, labelsSignature])
 
   const handleKeyDown = (e: React.KeyboardEvent, idx: number): void => {
     if (e.key === 'ArrowRight') {
@@ -81,8 +82,8 @@ export function GlassSegmentedControl<T extends string>({
       ref={containerRef}
       role="radiogroup"
       aria-label={ariaLabel}
-      className={`relative inline-flex items-center shrink-0 rounded-full bg-white/[0.06] p-0.5 border border-white/[0.08] select-none ${
-        fullWidth ? 'w-full' : ''
+      className={`relative inline-flex max-w-full min-w-0 overflow-hidden items-center rounded-full bg-white/[0.06] p-0.5 border border-white/[0.08] select-none ${
+        fullWidth ? 'w-full' : 'shrink'
       }`}
     >
       {/* GPU-Accelerated Sliding Liquid Glass Thumb */}
@@ -114,9 +115,9 @@ export function GlassSegmentedControl<T extends string>({
             title={opt.title}
             onClick={() => onChange(opt.id)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`relative z-10 flex items-center justify-center space-x-1.5 rounded-full font-medium whitespace-nowrap shrink-0 transition-colors duration-150 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30 ${
-              fullWidth ? 'flex-1' : ''
-            } ${size === 'md' ? 'h-8 px-4 text-xs' : 'h-7 px-3.5 text-[11px]'} ${
+            className={`relative z-10 flex min-w-0 items-center justify-center space-x-1.5 rounded-full font-medium whitespace-nowrap transition-colors duration-150 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30 ${
+              fullWidth ? 'flex-1' : 'shrink'
+            } ${size === 'md' ? 'h-8 px-3.5 text-xs' : 'h-7 px-3 text-[11px]'} ${
               isActive ? 'text-white' : 'text-white/55 hover:text-white/85'
             }`}
           >
@@ -126,7 +127,7 @@ export function GlassSegmentedControl<T extends string>({
                 strokeWidth={1.75}
               />
             )}
-            <span className="whitespace-nowrap">{opt.label}</span>
+            <span className="truncate">{opt.label}</span>
           </button>
         )
       })}

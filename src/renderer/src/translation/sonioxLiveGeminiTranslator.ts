@@ -30,6 +30,8 @@ export interface SonioxLiveClauseRequest {
   sourceClauseText: string
   priorClausesHistory: DialogueTurn[]
   timestampMs: number
+  /** True when this request is a non-blocking background full-sentence polish pass spanning >= 2 live slots. */
+  isSentencePolish?: boolean
   onToken: (accumulatedClauseText: string) => void
   onComplete: (result: TranslationResult) => void
   onError: (error: Error) => void
@@ -76,6 +78,17 @@ export interface SonioxLiveTranslatorConfig {
   maxPriorContextClauses?: number
   /** Maximum automatic retries per failed clause before surfacing error (default 1). */
   maxSlotRetries?: number
+  /**
+   * When true (default in live_stream mode), dispatches a non-blocking background full-sentence
+   * polish pass for completed sentences spanning >= 2 live slots, seamlessly replacing fragmented
+   * clauses on completion without delaying commit settlement.
+   */
+  enableSentencePolish?: boolean
+  /**
+   * When true (default), protects unpunctuated clause boundaries against dangling auxiliaries,
+   * prepositions, articles, pronouns, and filler commas. Primarily exposed for A/B benchmarking.
+   */
+  enableSyntacticGuard?: boolean
 }
 
 interface LiveClauseSlot {
@@ -90,6 +103,17 @@ interface LiveClauseSlot {
   finalText: string | null
   status: 'streaming' | 'complete' | 'error'
   retries: number
+}
+
+interface SentencePolishJob {
+  polishId: string
+  activeRequestId: string | null
+  attemptId: number
+  startSlotIdx: number
+  endSlotIdx: number
+  sourceText: string
+  polishedText: string | null
+  status: 'streaming' | 'complete' | 'error'
 }
 
 interface SonioxTurnState {
@@ -107,14 +131,18 @@ interface SonioxTurnState {
   claimedWordCount: number
   lastObservedFinalizedCount: number
   lastHasLiveInterim: boolean
+  deferredDanglingBreathSinceMs: number | null
   slots: LiveClauseSlot[]
   inFlightClauseIds: Set<string>
+  polishJobs: SentencePolishJob[]
+  inFlightPolishIds: Set<string>
   breathTimer: ReturnType<typeof setTimeout> | null
   pauseRevealTimer: ReturnType<typeof setTimeout> | null
   pauseRevealSlot: LiveClauseSlot | null
   hasRevealedInPlace: boolean
   lastRevealedText: string
   isCommitted: boolean
+  committedAtMs: number | null
   committedUtterance: TranscriptUtterance | null
   lastTimeToFirstTokenMs: number
   lastTotalDurationMs: number
@@ -132,9 +160,127 @@ const DEFAULT_LIVE_ACTIVE_INTERIM_BREATH_MS = 450
 const DEFAULT_MAX_PRIOR_CONTEXT_CLAUSES = 2
 const DEFAULT_MAX_SLOT_RETRIES = 1
 const MAX_TRACKED_TURNS = 40
+const STALE_COMMITTED_TURN_MS = 60_000
 
 const CLAUSE_PUNCT_REGEX = /[.!?。？！,;:]["”'»)]*$/
 const SENTENCE_END_PUNCT_REGEX = /[.!?。？！]["”'»)]*$/
+
+const FILLER_WORDS = new Set<string>(['um', 'uh', 'er', 'eh', 'em'])
+
+const DANGLING_END_WORDS = new Set<string>([
+  // English auxiliaries, modals, prepositions, articles, conjunctions, pronouns, determiners, fillers
+  'i', 'you', 'he', 'she', 'we', 'they',
+  'a', 'an', 'the', 'this', 'these', 'those', 'my', 'your', 'his', 'her', 'our', 'their', 'its',
+  'to', 'of', 'in', 'on', 'at', 'for', 'with', 'by', 'from', 'about', 'into', 'as', 'than',
+  'that', 'which', 'who', 'and', 'or', 'but', 'so', 'if', 'because', 'when', 'where', 'while',
+  'have', 'has', 'had', 'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'will', 'would', 'shall', 'should', 'can', 'could', 'may', 'might', 'must',
+  'do', 'does', 'did',
+  'dont', 'doesnt', 'didnt', 'wont', 'wouldnt', 'cant', 'couldnt', 'shouldnt',
+  'ive', 'youve', 'weve', 'theyve', 'im', 'youre', 'hes', 'shes', 'theyre',
+  'gonna', 'wanna', 'gotta',
+  'just', 'very', 'really', 'not', 'no', 'let', 'make', 'get',
+  'um', 'uh', 'er',
+  // Spanish equivalents
+  'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas',
+  'de', 'del', 'al', 'a', 'en', 'con', 'por', 'para', 'sin', 'sobre', 'entre',
+  'que', 'y', 'o', 'pero', 'porque', 'si', 'como',
+  'me', 'te', 'se', 'le', 'les', 'nos', 'lo',
+  'he', 'has', 'ha', 'hemos', 'han', 'habia', 'había',
+  'estoy', 'esta', 'está', 'estan', 'están',
+  'voy', 'va', 'van', 'quiero', 'quiere', 'puedo', 'puede', 'ser', 'estar',
+  'muy', 'tan', 'eh', 'em',
+  'mi', 'tu', 'su', 'sus', 'mis', 'tus', 'este', 'estos', 'estas', 'ese', 'esa', 'esos', 'esas'
+])
+
+const CLAUSE_BREAK_BEFORE_WORDS = new Set<string>([
+  'and', 'but', 'so', 'because', 'that', 'which', 'while', 'when', 'where',
+  'y', 'pero', 'porque', 'que', 'para', 'cuando'
+])
+
+function normalizeGuardWord(word: string): string {
+  return word
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+}
+
+function isDanglingWord(word: string): boolean {
+  const norm = normalizeGuardWord(word)
+  return norm.length > 0 && DANGLING_END_WORDS.has(norm)
+}
+
+function isFillerWord(word: string): boolean {
+  const norm = normalizeGuardWord(word)
+  return norm.length > 0 && FILLER_WORDS.has(norm)
+}
+
+function isClauseBreakStart(words: string[], idx: number): boolean {
+  if (idx < 0 || idx >= words.length) return false
+  const norm = normalizeGuardWord(words[idx])
+  if (CLAUSE_BREAK_BEFORE_WORDS.has(norm)) return true
+  if (
+    norm === 'to' &&
+    idx + 2 < words.length &&
+    normalizeGuardWord(words[idx + 1]) === 'make' &&
+    normalizeGuardWord(words[idx + 2]) === 'sure'
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Selects a syntactically safe exclusive cut index (`takeCount`) for `unclaimed.slice(0, takeCount)`
+ * during Trigger B (unpunctuated run-on speech), or returns `-1` to defer claiming by at most
+ * 1-2 words (strictly bounded by `hardCap = runOnChunkWords + 2`) when the candidate ending word
+ * is a dangling auxiliary, modal, preposition, article, pronoun, or filler.
+ */
+export function findSafeSyntacticCutIndex(
+  unclaimed: string[],
+  runOnChunkWords: number,
+  hasLiveInterim: boolean
+): number {
+  const safeRunOn = Math.max(3, runOnChunkWords)
+  const effectiveThreshold = hasLiveInterim ? safeRunOn + 1 : safeRunOn
+  if (unclaimed.length < effectiveThreshold) {
+    return -1
+  }
+
+  const maxTake = hasLiveInterim ? unclaimed.length - 1 : unclaimed.length
+  const hardCap = safeRunOn + 2
+  const searchMax = Math.min(maxTake, hardCap)
+  const minTake = Math.max(3, safeRunOn - 1)
+
+  // 1. Prefer a natural clause break right before a conjunction or "to make sure" within [minTake .. searchMax]
+  for (let cut = minTake; cut <= searchMax; cut++) {
+    if (isClauseBreakStart(unclaimed, cut) && !isDanglingWord(unclaimed[cut - 1])) {
+      return cut
+    }
+  }
+
+  // 2. Check the preferred candidate cut (up to hardCap when a multi-word batch arrived)
+  const preferred = Math.min(maxTake, hardCap)
+  if (!isDanglingWord(unclaimed[preferred - 1])) {
+    return preferred
+  }
+
+  // 3. Candidate ending word is dangling:
+  //    If below hardCap (runOnChunkWords + 2), defer 1-2 words so the next content word finishes the phrase.
+  if (maxTake < hardCap) {
+    return -1
+  }
+
+  // 4. Hard cap reached: never hold beyond runOnChunkWords + 2 words.
+  //    Walk backward inside [minTake .. hardCap] to land on the nearest clean content word.
+  for (let cut = searchMax; cut >= minTake; cut--) {
+    if (!isDanglingWord(unclaimed[cut - 1])) {
+      return cut
+    }
+  }
+
+  return searchMax
+}
 
 function splitWords(text: string): string[] {
   const trimmed = text.trim()
@@ -175,6 +321,8 @@ export class SonioxLiveGeminiTranslator {
   private activeInterimBreathMs: number
   private maxPriorContextClauses: number
   private maxSlotRetries: number
+  private enableSentencePolish: boolean
+  private enableSyntacticGuard: boolean
   private turns: Map<string, SonioxTurnState> = new Map()
   private activeDraftTurnByChannel: Map<ChannelId, string> = new Map()
   private clauseSeq: number = 0
@@ -205,6 +353,9 @@ export class SonioxLiveGeminiTranslator {
       config?.maxPriorContextClauses ?? DEFAULT_MAX_PRIOR_CONTEXT_CLAUSES
     )
     this.maxSlotRetries = Math.max(0, config?.maxSlotRetries ?? DEFAULT_MAX_SLOT_RETRIES)
+    this.enableSentencePolish =
+      config?.enableSentencePolish ?? (this.revealMode === 'live_stream')
+    this.enableSyntacticGuard = config?.enableSyntacticGuard ?? true
   }
 
   public getCurrentTranslation(turnId: string): TranslationResult | null {
@@ -236,6 +387,7 @@ export class SonioxLiveGeminiTranslator {
     if (!entry || entry.isCommitted) return
     this.clearBreathTimer(entry)
     this.clearPauseRevealTimer(entry)
+    this.abortTurnPolishes(entry)
     for (const slot of entry.slots) {
       this.abortSlot(slot)
     }
@@ -346,12 +498,22 @@ export class SonioxLiveGeminiTranslator {
       const unclaimed = finalizedWords.slice(entry.claimedWordCount)
 
       // Trigger A (0ms): Clause or sentence punctuation boundary
+      // Always honor sentence-ending punctuation (.!?); when syntactic guard is enabled, skip
+      // dangling/filler words on soft commas (,;:) so chunks never terminate on "um," / "uh," / "And,".
       const minSoftPunctWords = this.revealMode === 'atomic_on_commit' ? 3 : 2
       let punctCutIdx = -1
       for (let i = unclaimed.length - 1; i >= 0; i--) {
         if (CLAUSE_PUNCT_REGEX.test(unclaimed[i])) {
           const isSentenceEnd = SENTENCE_END_PUNCT_REGEX.test(unclaimed[i])
-          if (i + 1 >= minSoftPunctWords || isSentenceEnd) {
+          if (isSentenceEnd) {
+            punctCutIdx = i
+            break
+          }
+          if (
+            i + 1 >= minSoftPunctWords &&
+            (!this.enableSyntacticGuard ||
+              (!isFillerWord(unclaimed[i]) && !isDanglingWord(unclaimed[i])))
+          ) {
             punctCutIdx = i
             break
           }
@@ -362,22 +524,32 @@ export class SonioxLiveGeminiTranslator {
         const startIdx = entry.claimedWordCount
         const chunkWords = unclaimed.slice(0, punctCutIdx + 1)
         entry.claimedWordCount = startIdx + chunkWords.length
+        entry.deferredDanglingBreathSinceMs = null
         this.promoteOrDispatchSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
         continue
       }
 
-      // Trigger B (0ms): Long unpunctuated run-on speech (>= runOnChunkWords)
-      // When live interim speech is still streaming, hold back the final word as a BPE boundary guard
-      // unless unclaimed exceeds runOnChunkWords so we never split an unfinished medical dosage/term.
-      const effectiveRunOnThreshold = hasLiveInterim
-        ? this.runOnChunkWords + 1
-        : this.runOnChunkWords
-      if (unclaimed.length >= effectiveRunOnThreshold) {
+      // Trigger B (0ms): Long unpunctuated run-on speech (>= runOnChunkWords) with syntactic boundary guard
+      let safeCutCount = -1
+      if (this.enableSyntacticGuard) {
+        safeCutCount = findSafeSyntacticCutIndex(unclaimed, this.runOnChunkWords, hasLiveInterim)
+      } else {
+        const effectiveRunOnThreshold = hasLiveInterim
+          ? this.runOnChunkWords + 1
+          : this.runOnChunkWords
+        if (unclaimed.length >= effectiveRunOnThreshold) {
+          const maxTake = hasLiveInterim ? unclaimed.length - 1 : unclaimed.length
+          safeCutCount = Math.max(
+            this.runOnChunkWords,
+            Math.min(maxTake, this.runOnChunkWords + 2)
+          )
+        }
+      }
+      if (safeCutCount > 0) {
         const startIdx = entry.claimedWordCount
-        const maxTake = hasLiveInterim ? unclaimed.length - 1 : unclaimed.length
-        const takeCount = Math.max(this.runOnChunkWords, Math.min(maxTake, this.runOnChunkWords + 2))
-        const chunkWords = unclaimed.slice(0, takeCount)
+        const chunkWords = unclaimed.slice(0, safeCutCount)
         entry.claimedWordCount = startIdx + chunkWords.length
+        entry.deferredDanglingBreathSinceMs = null
         this.promoteOrDispatchSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
         continue
       }
@@ -398,6 +570,57 @@ export class SonioxLiveGeminiTranslator {
           (unclaimed.length === 1 && unclaimed[0].replace(/[^\p{L}\p{N}]/gu, '').length >= 2)
 
       if (isMeaningfulShortPhrase) {
+        const lastWord = unclaimed[unclaimed.length - 1]
+        const endsOnDangling = this.enableSyntacticGuard && isDanglingWord(lastWord)
+        const now = Date.now()
+
+        // While live interim speech is still active, never fire the short activeInterimBreathMs timer
+        // on a dangling function word ("I have", "I will be", "to let", "wouldn't"). Instead defer
+        // until the next content word arrives; once a clean content word arrives after >= activeInterimBreathMs
+        // elapsed since deferral, dispatch immediately with zero double-wait!
+        if (this.enableSyntacticGuard && hasLiveInterim && endsOnDangling) {
+          if (entry.deferredDanglingBreathSinceMs === null) {
+            entry.deferredDanglingBreathSinceMs = now
+          }
+          const perWordStallMs = Math.max(520, this.activeInterimBreathMs * 2)
+          const maxTotalDeferralMs = Math.max(1600, this.activeInterimBreathMs * 6)
+          const remainingFallbackMs = Math.min(
+            perWordStallMs,
+            Math.max(0, maxTotalDeferralMs - (now - entry.deferredDanglingBreathSinceMs))
+          )
+          const snapshotStartIdx = entry.claimedWordCount
+          const snapshotEndIdx = finalizedWords.length
+          const pendingWords = [...unclaimed]
+          entry.breathTimer = setTimeout(() => {
+            entry.breathTimer = null
+            if (this.turns.get(entry.turnId) !== entry || entry.isCommitted) return
+            if (entry.claimedWordCount >= snapshotEndIdx) return
+            const sliceOffset = entry.claimedWordCount - snapshotStartIdx
+            const sliceToSend = pendingWords.slice(Math.max(0, sliceOffset))
+            if (sliceToSend.length === 0) return
+            const actualStart = entry.claimedWordCount
+            entry.claimedWordCount = actualStart + sliceToSend.length
+            entry.deferredDanglingBreathSinceMs = null
+            this.dispatchNewSlot(entry, actualStart, entry.claimedWordCount, sliceToSend)
+          }, remainingFallbackMs)
+          break
+        }
+
+        if (
+          this.enableSyntacticGuard &&
+          hasLiveInterim &&
+          !endsOnDangling &&
+          entry.deferredDanglingBreathSinceMs !== null &&
+          now - entry.deferredDanglingBreathSinceMs >= this.activeInterimBreathMs
+        ) {
+          const startIdx = entry.claimedWordCount
+          const chunkWords = [...unclaimed]
+          entry.claimedWordCount = startIdx + chunkWords.length
+          entry.deferredDanglingBreathSinceMs = null
+          this.dispatchNewSlot(entry, startIdx, entry.claimedWordCount, chunkWords)
+          continue
+        }
+
         const timerDelayMs = hasLiveInterim ? this.activeInterimBreathMs : this.breathPauseMs
         const snapshotStartIdx = entry.claimedWordCount
         const snapshotEndIdx = finalizedWords.length
@@ -411,6 +634,7 @@ export class SonioxLiveGeminiTranslator {
           if (sliceToSend.length === 0) return
           const actualStart = entry.claimedWordCount
           entry.claimedWordCount = actualStart + sliceToSend.length
+          entry.deferredDanglingBreathSinceMs = null
           this.dispatchNewSlot(entry, actualStart, entry.claimedWordCount, sliceToSend)
         }, timerDelayMs)
       }
@@ -450,6 +674,9 @@ export class SonioxLiveGeminiTranslator {
       entry.sourceLang !== sourceLang || entry.targetLang !== targetLang
 
     entry.isCommitted = true
+    if (entry.committedAtMs === null) {
+      entry.committedAtMs = Date.now()
+    }
     entry.committedUtterance = utterance
     entry.latestFullSourceText = utterance.text
     entry.lastObservedFullText = utterance.text.trim()
@@ -481,11 +708,16 @@ export class SonioxLiveGeminiTranslator {
       const startIdx = entry.claimedWordCount
       const tailWords = committedWords.slice(startIdx)
       entry.claimedWordCount = committedWords.length
+      entry.deferredDanglingBreathSinceMs = null
       this.promoteOrDispatchSlot(entry, startIdx, entry.claimedWordCount, tailWords)
     } else if (entry.pauseRevealSlot) {
       this.abortSlot(entry.pauseRevealSlot)
       entry.pauseRevealSlot = null
     }
+
+    // 4. Schedule non-blocking sentence polish for any multi-slot completed/trailing sentence
+    //    (NEVER blocks isFullySettled so commit settlement latency stays +0ms!)
+    this.scheduleCompletedSentencePolishes(entry, true)
 
     this.emitUpdate(entry)
     this.pruneSettledTurns()
@@ -496,6 +728,7 @@ export class SonioxLiveGeminiTranslator {
       if (entry.isCommitted) continue
       this.clearBreathTimer(entry)
       this.clearPauseRevealTimer(entry)
+      this.abortTurnPolishes(entry)
       for (const slot of entry.slots) {
         this.abortSlot(slot)
       }
@@ -512,6 +745,7 @@ export class SonioxLiveGeminiTranslator {
     for (const entry of this.turns.values()) {
       this.clearBreathTimer(entry)
       this.clearPauseRevealTimer(entry)
+      this.abortTurnPolishes(entry)
       for (const slot of entry.slots) {
         this.abortSlot(slot)
       }
@@ -550,14 +784,18 @@ export class SonioxLiveGeminiTranslator {
       claimedWordCount: 0,
       lastObservedFinalizedCount: 0,
       lastHasLiveInterim: false,
+      deferredDanglingBreathSinceMs: null,
       slots: [],
       inFlightClauseIds: new Set(),
+      polishJobs: [],
+      inFlightPolishIds: new Set(),
       breathTimer: null,
       pauseRevealTimer: null,
       pauseRevealSlot: null,
       hasRevealedInPlace: false,
       lastRevealedText: '',
       isCommitted: false,
+      committedAtMs: null,
       committedUtterance: null,
       lastTimeToFirstTokenMs: 0,
       lastTotalDurationMs: 0,
@@ -595,6 +833,9 @@ export class SonioxLiveGeminiTranslator {
       if (pr.status === 'streaming') {
         entry.inFlightClauseIds.add(pr.clauseId)
       }
+      if (!entry.isCommitted) {
+        this.scheduleCompletedSentencePolishes(entry, false)
+      }
       return
     }
     this.invalidateSupersededPauseReveal(entry)
@@ -608,17 +849,32 @@ export class SonioxLiveGeminiTranslator {
    */
   private reconcileLastSlotMutation(entry: SonioxTurnState, currentFinalizedWords: string[]): void {
     if (entry.slots.length === 0) return
-    const lastSlot = entry.slots[entry.slots.length - 1]
+    const lastSlotIdx = entry.slots.length - 1
+    const lastSlot = entry.slots[lastSlotIdx]
     if (currentFinalizedWords.length < lastSlot.endWordIdx) return
 
     const latestSpan = currentFinalizedWords.slice(lastSlot.startWordIdx, lastSlot.endWordIdx)
     if (wordsEqual(latestSpan, lastSlot.sourceWords)) return
+
+    // Cancel and drop only any polish job whose range includes this mutated slot
+    const remainingPolishes: SentencePolishJob[] = []
+    for (const job of entry.polishJobs) {
+      if (lastSlotIdx >= job.startSlotIdx && lastSlotIdx <= job.endSlotIdx) {
+        this.abortPolishJob(entry, job)
+      } else {
+        remainingPolishes.push(job)
+      }
+    }
+    entry.polishJobs = remainingPolishes
 
     this.abortSlot(lastSlot)
     lastSlot.retries = 0
     lastSlot.sourceWords = latestSpan
     lastSlot.sourceText = latestSpan.join(' ')
     this.executeSlotRequest(entry, lastSlot)
+    if (!entry.isCommitted) {
+      this.scheduleCompletedSentencePolishes(entry, false)
+    }
   }
 
   private dispatchNewSlot(
@@ -647,6 +903,33 @@ export class SonioxLiveGeminiTranslator {
 
     entry.slots.push(slot)
     this.executeSlotRequest(entry, slot)
+    if (!entry.isCommitted) {
+      this.scheduleCompletedSentencePolishes(entry, false)
+    }
+  }
+
+  private buildPriorClausesHistory(entry: SonioxTurnState, beforeSlotIdx: number): DialogueTurn[] {
+    const sliceEnd = beforeSlotIdx >= 0 ? beforeSlotIdx : entry.slots.length
+    return entry.slots
+      .slice(0, sliceEnd)
+      .filter(
+        (s) =>
+          s.status !== 'error' &&
+          Boolean(s.sourceText.trim()) &&
+          (s.status === 'streaming' || Boolean(s.finalText?.trim()))
+      )
+      .slice(-this.maxPriorContextClauses)
+      .map((s) => ({
+        id: `ctx-${s.clauseId}`,
+        channelId: entry.channelId,
+        speakerLabel: entry.speakerLabel,
+        sourceLang: entry.sourceLang,
+        targetLang: entry.targetLang,
+        sourceText: s.sourceText,
+        translatedText: s.status === 'complete' ? s.finalText || '' : s.streamedText.trim(),
+        domainId: entry.domainId,
+        timestampMs: entry.timestampMs
+      }))
   }
 
   private executeSlotRequest(entry: SonioxTurnState, slot: LiveClauseSlot): void {
@@ -666,23 +949,10 @@ export class SonioxLiveGeminiTranslator {
     slot.finalText = null
     entry.inFlightClauseIds.add(slot.clauseId)
 
-    // Compact prior-clause context: only completed slots strictly before this slot
+    // In-flight prior-clause context: include immediately preceding non-error slots even while
+    // still streaming so parallel chunks see prior grammatical subject/verb tense at +0ms cost.
     const slotIdx = entry.slots.indexOf(slot)
-    const priorClausesHistory: DialogueTurn[] = entry.slots
-      .slice(0, slotIdx >= 0 ? slotIdx : entry.slots.length)
-      .filter((s) => s.status === 'complete' && Boolean(s.finalText?.trim()))
-      .slice(-this.maxPriorContextClauses)
-      .map((s) => ({
-        id: `ctx-${s.clauseId}`,
-        channelId: entry.channelId,
-        speakerLabel: entry.speakerLabel,
-        sourceLang: entry.sourceLang,
-        targetLang: entry.targetLang,
-        sourceText: s.sourceText,
-        translatedText: s.finalText || '',
-        domainId: entry.domainId,
-        timestampMs: entry.timestampMs
-      }))
+    const priorClausesHistory = this.buildPriorClausesHistory(entry, slotIdx)
 
     this.callbacks.dispatchClause({
       turnId: entry.turnId,
@@ -865,20 +1135,7 @@ export class SonioxLiveGeminiTranslator {
     slot.streamedText = ''
     slot.finalText = null
 
-    const priorClausesHistory: DialogueTurn[] = entry.slots
-      .filter((s) => s.status === 'complete' && Boolean(s.finalText?.trim()))
-      .slice(-this.maxPriorContextClauses)
-      .map((s) => ({
-        id: `ctx-${s.clauseId}`,
-        channelId: entry.channelId,
-        speakerLabel: entry.speakerLabel,
-        sourceLang: entry.sourceLang,
-        targetLang: entry.targetLang,
-        sourceText: s.sourceText,
-        translatedText: s.finalText || '',
-        domainId: entry.domainId,
-        timestampMs: entry.timestampMs
-      }))
+    const priorClausesHistory = this.buildPriorClausesHistory(entry, entry.slots.length)
 
     this.callbacks.dispatchClause({
       turnId: entry.turnId,
@@ -967,18 +1224,189 @@ export class SonioxLiveGeminiTranslator {
     })
   }
 
+  private scheduleCompletedSentencePolishes(
+    entry: SonioxTurnState,
+    includeTrailingUnpunctuated: boolean
+  ): void {
+    if (!this.enableSentencePolish) return
+    if (entry.slots.length < 2) return
+
+    let sentenceStart = 0
+    for (let i = 0; i < entry.slots.length; i++) {
+      const slot = entry.slots[i]
+      const isSentenceEnd = SENTENCE_END_PUNCT_REGEX.test(slot.sourceText)
+      const isTrailingCommitSentence = includeTrailingUnpunctuated && i === entry.slots.length - 1
+      if (!isSentenceEnd && !isTrailingCommitSentence) {
+        continue
+      }
+
+      const spanLen = i - sentenceStart + 1
+      if (spanLen >= 2) {
+        const alreadyTracked = entry.polishJobs.some(
+          (job) => job.startSlotIdx === sentenceStart && job.endSlotIdx === i
+        )
+        if (!alreadyTracked) {
+          // Abort and remove any superseded polish job whose slot range overlaps [sentenceStart..i]
+          // (e.g. a second ingestCommit extending an unpunctuated trailing sentence).
+          const nonOverlapping: SentencePolishJob[] = []
+          for (const existingJob of entry.polishJobs) {
+            if (existingJob.startSlotIdx <= i && existingJob.endSlotIdx >= sentenceStart) {
+              this.abortPolishJob(entry, existingJob)
+            } else {
+              nonOverlapping.push(existingJob)
+            }
+          }
+          entry.polishJobs = nonOverlapping
+
+          const fullSentenceSource = entry.slots
+            .slice(sentenceStart, i + 1)
+            .map((s) => s.sourceText)
+            .join(' ')
+            .trim()
+          if (fullSentenceSource) {
+            this.clauseSeq += 1
+            const polishJob: SentencePolishJob = {
+              polishId: `${entry.turnId}-polish-${this.clauseSeq}`,
+              activeRequestId: null,
+              attemptId: 0,
+              startSlotIdx: sentenceStart,
+              endSlotIdx: i,
+              sourceText: fullSentenceSource,
+              polishedText: null,
+              status: 'streaming'
+            }
+            entry.polishJobs.push(polishJob)
+            this.executePolishJob(entry, polishJob)
+          }
+        }
+      }
+      sentenceStart = i + 1
+    }
+  }
+
+  private executePolishJob(entry: SonioxTurnState, job: SentencePolishJob): void {
+    if (job.activeRequestId) {
+      const prevReqId = job.activeRequestId
+      job.activeRequestId = null
+      this.callbacks.cancelClause?.(prevReqId)
+    }
+    job.attemptId += 1
+    const activeAttempt = job.attemptId
+    const requestId = activeAttempt === 1 ? job.polishId : `${job.polishId}-r${activeAttempt}`
+    job.activeRequestId = requestId
+    job.status = 'streaming'
+    job.polishedText = null
+    entry.inFlightPolishIds.add(job.polishId)
+
+    const priorClausesHistory = this.buildPriorClausesHistory(entry, job.startSlotIdx)
+
+    this.callbacks.dispatchClause({
+      turnId: entry.turnId,
+      clauseId: requestId,
+      channelId: entry.channelId,
+      speakerId: entry.speakerId,
+      speakerLabel: entry.speakerLabel,
+      sourceLang: entry.sourceLang,
+      targetLang: entry.targetLang,
+      operatingMode: entry.operatingMode,
+      domainId: entry.domainId,
+      sourceClauseText: job.sourceText,
+      priorClausesHistory,
+      timestampMs: entry.timestampMs,
+      isSentencePolish: true,
+      onToken: () => {
+        // Keep already-visible live slot translations calm on screen until the full polish finishes
+      },
+      onComplete: (result) => {
+        if (this.turns.get(entry.turnId) !== entry) return
+        if (job.attemptId !== activeAttempt) return
+        job.activeRequestId = null
+        entry.inFlightPolishIds.delete(job.polishId)
+
+        const polished = result.translatedText.trim()
+        if (polished) {
+          job.polishedText = polished
+          job.status = 'complete'
+          if (
+            this.revealMode === 'live_stream' ||
+            (entry.isCommitted && entry.inFlightClauseIds.size === 0)
+          ) {
+            this.emitUpdate(entry)
+          }
+        } else {
+          job.status = 'error'
+        }
+        this.pruneSettledTurns()
+      },
+      onError: () => {
+        if (this.turns.get(entry.turnId) !== entry) return
+        if (job.attemptId !== activeAttempt) return
+        job.activeRequestId = null
+        job.status = 'error'
+        entry.inFlightPolishIds.delete(job.polishId)
+        // Silently fall back to live slot translations; optional polish must never surface errors
+        this.pruneSettledTurns()
+      }
+    })
+  }
+
+  private abortPolishJob(entry: SonioxTurnState, job: SentencePolishJob): void {
+    job.attemptId += 1
+    if (job.activeRequestId) {
+      const reqId = job.activeRequestId
+      job.activeRequestId = null
+      this.callbacks.cancelClause?.(reqId)
+    }
+    entry.inFlightPolishIds.delete(job.polishId)
+  }
+
+  private abortTurnPolishes(entry: SonioxTurnState): void {
+    for (const job of entry.polishJobs) {
+      this.abortPolishJob(entry, job)
+    }
+    entry.polishJobs = []
+    entry.inFlightPolishIds.clear()
+  }
+
   private hasFailedSlot(entry: SonioxTurnState): boolean {
-    return entry.slots.some((s) => s.status === 'error')
+    return entry.slots.some((s, idx) => {
+      if (s.status !== 'error') return false
+      return !entry.polishJobs.some(
+        (j) =>
+          j.status === 'complete' &&
+          Boolean(j.polishedText) &&
+          idx >= j.startSlotIdx &&
+          idx <= j.endSlotIdx
+      )
+    })
   }
 
   /**
    * Assembles translated clauses strictly in source order.
+   * Any completed SentencePolishJob seamlessly replaces its covered live slot span [start..end].
    * Never includes errored slots, and while streaming waits to reveal slot i+1 until slot i
    * has emitted at least its first token so text always flows monotonically left-to-right.
    */
   private assembleTranslatedText(entry: SonioxTurnState): string {
+    const completedPolishByStart = new Map<number, SentencePolishJob>()
+    for (const job of entry.polishJobs) {
+      if (job.status === 'complete' && job.polishedText) {
+        completedPolishByStart.set(job.startSlotIdx, job)
+      }
+    }
+
     const parts: string[] = []
-    for (const slot of entry.slots) {
+    let i = 0
+    while (i < entry.slots.length) {
+      const polishJob = completedPolishByStart.get(i)
+      if (polishJob && polishJob.endSlotIdx < entry.slots.length && polishJob.polishedText) {
+        parts.push(polishJob.polishedText)
+        i = polishJob.endSlotIdx + 1
+        continue
+      }
+
+      const slot = entry.slots[i]
+      i += 1
       if (slot.status === 'error') continue
       const txt = (slot.finalText !== null ? slot.finalText : slot.streamedText).trim()
       if (!txt) {
@@ -1105,6 +1533,7 @@ export class SonioxLiveGeminiTranslator {
   private resetTurnSlotsForDirectionFlip(entry: SonioxTurnState): void {
     this.clearBreathTimer(entry)
     this.clearPauseRevealTimer(entry)
+    this.abortTurnPolishes(entry)
     for (const slot of entry.slots) {
       this.abortSlot(slot)
     }
@@ -1115,6 +1544,7 @@ export class SonioxLiveGeminiTranslator {
     }
     entry.inFlightClauseIds.clear()
     entry.claimedWordCount = 0
+    entry.deferredDanglingBreathSinceMs = null
     entry.lastRevealedText = ''
     entry.hasRevealedInPlace = false
   }
@@ -1133,14 +1563,46 @@ export class SonioxLiveGeminiTranslator {
     }
   }
 
+  private evictTurnEntry(id: string, entry: SonioxTurnState, abortActiveRequests: boolean): void {
+    this.clearBreathTimer(entry)
+    this.clearPauseRevealTimer(entry)
+    if (abortActiveRequests) {
+      this.abortTurnPolishes(entry)
+      for (const slot of entry.slots) {
+        this.abortSlot(slot)
+      }
+      if (entry.pauseRevealSlot) {
+        this.abortSlot(entry.pauseRevealSlot)
+        entry.pauseRevealSlot = null
+      }
+      entry.inFlightClauseIds.clear()
+    }
+    this.turns.delete(id)
+  }
+
   private pruneSettledTurns(): void {
     if (this.turns.size <= MAX_TRACKED_TURNS) return
     for (const [id, entry] of this.turns.entries()) {
-      if (entry.isCommitted && entry.inFlightClauseIds.size === 0) {
-        this.clearBreathTimer(entry)
-        this.clearPauseRevealTimer(entry)
-        this.turns.delete(id)
-        if (this.turns.size <= MAX_TRACKED_TURNS) break
+      if (
+        entry.isCommitted &&
+        entry.inFlightClauseIds.size === 0 &&
+        entry.inFlightPolishIds.size === 0
+      ) {
+        this.evictTurnEntry(id, entry, false)
+        if (this.turns.size <= MAX_TRACKED_TURNS) return
+      }
+    }
+
+    // Stale-entry safety valve: if external stream cancellation dropped callbacks without settling
+    // in-flight sets, force-abort and evict committed turns older than 60s (or oldest committed turns
+    // if total tracked turns exceed MAX_TRACKED_TURNS * 2).
+    const now = Date.now()
+    for (const [id, entry] of this.turns.entries()) {
+      if (!entry.isCommitted) continue
+      const ageMs = now - (entry.committedAtMs ?? entry.timestampMs)
+      if (ageMs >= STALE_COMMITTED_TURN_MS || this.turns.size > MAX_TRACKED_TURNS * 2) {
+        this.evictTurnEntry(id, entry, true)
+        if (this.turns.size <= MAX_TRACKED_TURNS) return
       }
     }
   }

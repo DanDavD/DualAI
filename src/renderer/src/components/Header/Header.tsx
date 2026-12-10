@@ -7,6 +7,8 @@ import {
   StickyNote
 } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
+import { useI18n, UiMessageKey } from '../../i18n'
+import { SystemPipelineState } from '../../../../types/settings'
 import { LanguageSelector } from '../SubHeader/LanguageSelector'
 import { WorkspaceLayoutPopover } from '../SubHeader/WorkspaceLayoutPopover'
 import { TextPersonalizationPopover } from '../SubHeader/TextPersonalizationPopover'
@@ -15,6 +17,7 @@ import { ModeTopicPopover } from './ModeTopicPopover'
 import { QuotaGauge } from './QuotaGauge'
 import { AcousticPulse } from '../UI/AcousticPulse'
 import { AppleSwitch } from '../UI/AppleSwitch'
+import { DualAiLogoMark } from '../UI/DualAiLogoMark'
 import { GlassTooltip } from '../UI/GlassTooltip'
 import { isMac, isWindows } from '../../utils/platform'
 
@@ -23,7 +26,19 @@ import { isMac, isWindows } from '../../utils/platform'
  * Clean top navigation bar with live status on the left, unified language pair in the center,
  * and single-purpose tool capsules on the right (while Start/Stop & Mute sit cleanly in the dedicated bottom dock).
  */
+const PIPELINE_STATUS_KEYS: Record<SystemPipelineState, UiMessageKey> = {
+  idle: 'status.idle',
+  initializing: 'status.initializing',
+  listening: 'status.listening',
+  transcribing: 'status.transcribing',
+  translating: 'status.translating',
+  muted: 'status.muted',
+  reconnecting: 'status.reconnecting',
+  error: 'status.error'
+}
+
 export const Header: React.FC = () => {
+  const { t } = useI18n()
   const {
     isAudioActive,
     isSystemAudioMuted,
@@ -106,6 +121,7 @@ export const Header: React.FC = () => {
     (pipelineState.state === 'listening' ||
       pipelineState.state === 'transcribing' ||
       pipelineState.state === 'translating')
+  const localizedStatusLabel = t(PIPELINE_STATUS_KEYS[pipelineState.state])
 
   return (
     <header
@@ -125,19 +141,18 @@ export const Header: React.FC = () => {
           isMac ? 'pl-[64px]' : ''
         }`}
       >
-        <span className="hidden xl:inline text-[13px] font-semibold tracking-tight text-white/85 shrink-0">
-          DualAI
-        </span>
+        <div className="hidden xl:inline-flex items-center space-x-1.5 shrink-0 pr-0.5">
+          <DualAiLogoMark className="h-5 w-5 shrink-0" />
+          <span className="text-[13px] font-semibold tracking-tight text-white/90">
+            Dual<span className="text-[#38bdf8]">AI</span>
+          </span>
+        </div>
 
         {/* Compact Top-Left Interpreter Sticky Note Toggle */}
         <div className="flex items-center shrink-0" data-tour-id="quick-notes">
           <GlassTooltip
-            label="Quick Notes"
-            description={
-              isStickyNoteOpen
-                ? 'Hide quick notes scratchpad'
-                : 'Jot down addresses, phone numbers & codes'
-            }
+            label={t('header.quickNotes')}
+            description={t('notes.savedLocally')}
             shortcut="Cmd+B"
             align="left"
           >
@@ -146,7 +161,7 @@ export const Header: React.FC = () => {
               data-toolbar-item="true"
               onClick={toggleStickyNote}
               aria-pressed={isStickyNoteOpen}
-              aria-label={isStickyNoteOpen ? 'Hide Quick Notes' : 'Show Quick Notes'}
+              aria-label={t('header.quickNotes')}
               className={`glass-control-hover relative flex h-7 items-center space-x-1.5 rounded-full px-2 text-[11px] font-medium focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-amber/60 ${
                 isStickyNoteOpen
                   ? 'bg-accent-amber/15 text-accent-amber border border-accent-amber/35'
@@ -155,8 +170,8 @@ export const Header: React.FC = () => {
                     : 'text-white/60 border border-transparent hover:text-white'
               }`}
             >
-              <StickyNote className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="hidden 2xl:inline">Notes</span>
+              <StickyNote className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+              <span className="hidden 2xl:inline max-w-[72px] truncate">{t('header.notes')}</span>
               {hasStickyNoteContent && !isStickyNoteOpen && (
                 <span
                   aria-hidden="true"
@@ -171,7 +186,7 @@ export const Header: React.FC = () => {
         <div
           role="status"
           aria-live="polite"
-          title={`${pipelineState.label} | Latency: ${endToEndLatencyMs > 0 ? `${endToEndLatencyMs}ms` : '--'}`}
+          title={`${localizedStatusLabel} | ${endToEndLatencyMs > 0 ? `${endToEndLatencyMs}ms` : '--'}`}
           className={`flex items-center space-x-1.5 rounded-full py-1 text-[11px] font-medium transition-all duration-200 min-w-0 ${
             isAudioActive
               ? 'bg-white/[0.07] border border-white/[0.1] px-2 min-[820px]:px-2.5 text-white/90'
@@ -180,7 +195,7 @@ export const Header: React.FC = () => {
         >
           <AcousticPulse active={isLivePulsing} tone={pipelineState.accentToken} />
           <span className="hidden min-[820px]:inline truncate max-w-[88px] lg:max-w-[96px]">
-            {pipelineState.label}
+            {localizedStatusLabel}
           </span>
         </div>
       </div>
@@ -192,17 +207,17 @@ export const Header: React.FC = () => {
       >
         <div className="glass-capsule flex h-9 items-center space-x-0.5 rounded-full px-1 shrink-0">
           <LanguageSelector
-            label="Source Language"
+            label={t('language.source')}
             selectedCode={sourceLang}
             onSelectLanguage={setSourceLang}
           />
 
-          <GlassTooltip label="Swap Languages" shortcut="Cmd+Shift+S">
+          <GlassTooltip label={t('language.swap')} shortcut="Cmd+Shift+S">
             <button
               type="button"
               data-toolbar-item="true"
               onClick={handleSwapClick}
-              aria-label="Swap Source and Target Languages"
+              aria-label={t('language.swap')}
               className="glass-control-hover flex h-7 w-7 items-center justify-center rounded-full text-white/60 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
             >
               <ArrowRightLeft
@@ -217,7 +232,7 @@ export const Header: React.FC = () => {
           </GlassTooltip>
 
           <LanguageSelector
-            label="Target Language"
+            label={t('language.target')}
             selectedCode={targetLang}
             onSelectLanguage={setTargetLang}
           />
@@ -251,10 +266,8 @@ export const Header: React.FC = () => {
           {/* 5. Unified Mini View Floating Overlay Control */}
           <div ref={hudPopoverRef} className="relative flex items-center" data-tour-id="teleprompter">
             <GlassTooltip
-              label="Mini View Settings"
-              description={
-                isHudOpen ? 'Active above your calls — tune opacity, size & lines' : 'Open or configure compact floating overlay'
-              }
+              label={t('hud.settingsTitle')}
+              description={t('settings.floatingTeleprompter')}
               shortcut="Cmd+Shift+H"
               align="right"
               disabled={showHudPopover}
@@ -265,7 +278,7 @@ export const Header: React.FC = () => {
                 onClick={() => setShowHudPopover((prev) => !prev)}
                 aria-expanded={showHudPopover}
                 aria-haspopup="dialog"
-                aria-label="Mini View Floating Overlay Controls"
+                aria-label={t('hud.settingsTitle')}
                 className={`glass-control-hover relative flex h-7 items-center space-x-1.5 rounded-full px-2 text-[11px] font-medium focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30 ${
                   isHudOpen
                     ? 'bg-accent-emerald/20 text-accent-emerald border border-accent-emerald/40'
@@ -284,34 +297,36 @@ export const Header: React.FC = () => {
             {showHudPopover && (
               <div
                 role="dialog"
-                aria-label="Mini View Quick Settings"
+                aria-label={t('hud.settingsTitle')}
                 className="glass-sheet animate-glass-pop absolute right-0 top-10 z-50 w-72 rounded-[22px] p-4 space-y-3.5 text-xs"
               >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-[13px] font-semibold text-white">Mini View</div>
-                    <div className="text-[10px] text-white/45">
-                      {isHudOpen ? 'Floating above your video call' : 'Compact floating overlay'}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-white truncate">
+                      {t('toolbar.miniView')}
+                    </div>
+                    <div className="text-[10px] text-white/45 truncate">
+                      {t('settings.floatingTeleprompter')}
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => void toggleHud()}
-                    className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                    className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold transition ${
                       isHudOpen
                         ? 'bg-accent-crimson/20 text-accent-crimson border border-accent-crimson/40 hover:bg-accent-crimson/30'
                         : 'glass-cta-start'
                     }`}
                   >
-                    {isHudOpen ? 'Close' : 'Open'}
+                    {isHudOpen ? t('common.close') : t('common.open')}
                   </button>
                 </div>
 
                 <div className="glass-grouped-card rounded-2xl p-3 space-y-3">
                   <div className="space-y-1.5">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-white/70">Glass Opacity</span>
-                      <span className="font-mono tabular-nums text-white">
+                    <div className="flex justify-between gap-2 text-[11px]">
+                      <span className="text-white/70 truncate">{t('hud.glassOpacity')}</span>
+                      <span className="font-mono tabular-nums text-white shrink-0">
                         {Math.round(hudSettings.opacity * 100)}%
                       </span>
                     </div>
@@ -322,14 +337,15 @@ export const Header: React.FC = () => {
                       step="0.05"
                       value={hudSettings.opacity}
                       onChange={(e) => updateHudSettings({ opacity: parseFloat(e.target.value) })}
+                      aria-label={t('hud.glassOpacity')}
                       className="apple-slider w-full"
                     />
                   </div>
 
                   <div className="space-y-1.5">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-white/70">Text Size</span>
-                      <span className="font-mono tabular-nums text-white">
+                    <div className="flex justify-between gap-2 text-[11px]">
+                      <span className="text-white/70 truncate">{t('workspace.textSize')}</span>
+                      <span className="font-mono tabular-nums text-white shrink-0">
                         {hudSettings.fontSizePx}px
                       </span>
                     </div>
@@ -342,13 +358,16 @@ export const Header: React.FC = () => {
                       onChange={(e) =>
                         updateHudSettings({ fontSizePx: parseInt(e.target.value, 10) })
                       }
+                      aria-label={t('workspace.textSize')}
                       className="apple-slider w-full"
                     />
                   </div>
 
-                  <div className="flex items-center justify-between pt-0.5">
-                    <span className="text-[11px] text-white/70">Visible Lines</span>
-                    <div className="flex items-center space-x-1 rounded-full bg-white/[0.06] p-0.5">
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] text-white/70 truncate">
+                      {t('hud.visibleLines')}
+                    </span>
+                    <div className="flex items-center space-x-1 rounded-full bg-white/[0.06] p-0.5 shrink-0">
                       {([2, 4, 6] as const).map((limit) => (
                         <button
                           key={limit}
@@ -367,18 +386,25 @@ export const Header: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="glass-grouped-card flex items-center justify-between rounded-2xl px-3 py-2.5">
-                  <div className="flex items-center space-x-2">
-                    <MousePointerClick className="h-3.5 w-3.5 text-white/60" strokeWidth={1.75} />
-                    <div>
-                      <div className="text-[11px] font-medium text-white/85">Click-Through</div>
-                      <div className="text-[10px] text-white/40">Click apps behind HUD</div>
+                <div className="glass-grouped-card flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5">
+                  <div className="flex items-center space-x-2 min-w-0">
+                    <MousePointerClick
+                      className="h-3.5 w-3.5 shrink-0 text-white/60"
+                      strokeWidth={1.75}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-white/85 truncate">
+                        {t('hud.clickThrough')}
+                      </div>
+                      <div className="text-[10px] text-white/40 truncate">
+                        {hudSettings.isClickThrough ? t('hud.passThrough') : t('hud.interactive')}
+                      </div>
                     </div>
                   </div>
                   <AppleSwitch
                     checked={hudSettings.isClickThrough}
                     onChange={(next) => updateHudSettings({ isClickThrough: next })}
-                    ariaLabel="Toggle Teleprompter Click-Through"
+                    ariaLabel={t('hud.clickThrough')}
                   />
                 </div>
               </div>
@@ -392,8 +418,8 @@ export const Header: React.FC = () => {
 
           <div data-tour-id="settings" className="inline-flex">
             <GlassTooltip
-              label="Settings"
-              description="Audio devices, reading & shortcuts"
+              label={t('header.settings')}
+              description={t('header.settingsDesc')}
               shortcut="Cmd+,"
               align="right"
             >
@@ -401,7 +427,7 @@ export const Header: React.FC = () => {
                 type="button"
                 data-toolbar-item="true"
                 onClick={openSettingsModal}
-                aria-label="Open Settings"
+                aria-label={t('header.settings')}
                 className="glass-control-hover flex h-7 w-7 items-center justify-center rounded-full text-white/70 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
               >
                 <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />

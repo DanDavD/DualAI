@@ -168,14 +168,53 @@ export async function createGatewayServer(
     silentConsole: config.nodeEnv === 'test' && !onSecurityEvent
   })
 
-  interface ActiveUserSocketEntry {
+  interface TrackedUserSocketEntry {
+    gen: number
     ws: WebSocket
     sessionId?: string
-    release: () => void
+    superseded: boolean
+    acquired: boolean
+    release: (() => void) | null
   }
 
-  const activeWebSocketsByUserId = new Map<string, ActiveUserSocketEntry>()
+  const trackedSocketsByUserId = new Map<string, Set<TrackedUserSocketEntry>>()
+  let nextWsConnectionGen = 0
   let isClosing = false
+
+  const removeTrackedUserSocket = (userId: string, entry: TrackedUserSocketEntry): void => {
+    const entries = trackedSocketsByUserId.get(userId)
+    if (!entries) return
+    entries.delete(entry)
+    if (entries.size === 0) {
+      trackedSocketsByUserId.delete(userId)
+    }
+  }
+
+  const supersedeTrackedUserSocket = (
+    userId: string,
+    prev: TrackedUserSocketEntry,
+    reason: string
+  ): void => {
+    prev.superseded = true
+    removeTrackedUserSocket(userId, prev)
+    if (prev.release) {
+      const releaseFn = prev.release
+      prev.release = null
+      try {
+        releaseFn()
+      } catch {
+        // ignore release error
+      }
+      return
+    }
+    if (prev.ws.readyState === WebSocket.OPEN || prev.ws.readyState === WebSocket.CONNECTING) {
+      try {
+        prev.ws.close(1000, reason)
+      } catch {
+        prev.ws.terminate()
+      }
+    }
+  }
 
   authVerifier.setOnSessionSuperseded((userId) => {
     securityLogger.log({
@@ -186,23 +225,31 @@ export async function createGatewayServer(
       actorId: userId,
       reason: 'User session claimed on newer device; superseded previous session'
     })
-    const existing = activeWebSocketsByUserId.get(userId)
-    if (existing) {
-      try {
-        if (existing.ws.readyState === WebSocket.OPEN) {
-          existing.ws.send(
-            JSON.stringify({
-              type: 'dualai_error',
-              code: 'SESSION_SUPERSEDED',
-              message: 'Your session has been closed because you logged in from another device.'
-            })
-          )
+    const existingEntries = trackedSocketsByUserId.get(userId)
+    if (existingEntries) {
+      trackedSocketsByUserId.delete(userId)
+      for (const existing of Array.from(existingEntries)) {
+        existing.superseded = true
+        try {
+          if (existing.ws.readyState === WebSocket.OPEN) {
+            existing.ws.send(
+              JSON.stringify({
+                type: 'dualai_error',
+                code: 'SESSION_SUPERSEDED',
+                message: 'Your session has been closed because you logged in from another device.'
+              })
+            )
+          }
+          if (
+            existing.ws.readyState === WebSocket.OPEN ||
+            existing.ws.readyState === WebSocket.CONNECTING
+          ) {
+            existing.ws.close(4009, 'SESSION_SUPERSEDED')
+          }
+        } catch {
+          // ignore close error
         }
-        existing.ws.close(4009, 'SESSION_SUPERSEDED')
-      } catch {
-        // ignore close error
       }
-      activeWebSocketsByUserId.delete(userId)
     }
     rateLimiter.releaseAllUserSessions(userId)
   })
@@ -1275,36 +1322,90 @@ export async function createGatewayServer(
       })
 
       const wantsSessionReplace = parsedUrl.searchParams.get('replace') === '1'
+      const entry: TrackedUserSocketEntry = {
+        gen: ++nextWsConnectionGen,
+        ws,
+        sessionId: user.sessionId,
+        superseded: false,
+        acquired: false,
+        release: null
+      }
+
+      const existingUserEntries = trackedSocketsByUserId.get(user.userId)
+      if (wantsSessionReplace && user.sessionId && existingUserEntries) {
+        // Immediately supersede any earlier in-flight or active socket from the SAME authenticated
+        // device session so rapid Stop -> Start or mid-live switches never collide with stale slots.
+        for (const prev of Array.from(existingUserEntries)) {
+          if (prev.gen < entry.gen && prev.sessionId === user.sessionId) {
+            supersedeTrackedUserSocket(
+              user.userId,
+              prev,
+              'Replaced by newer connection from same session'
+            )
+          }
+        }
+      }
+
+      let currentUserEntries = trackedSocketsByUserId.get(user.userId)
+      if (!currentUserEntries) {
+        currentUserEntries = new Set<TrackedUserSocketEntry>()
+        trackedSocketsByUserId.set(user.userId, currentUserEntries)
+      }
+      currentUserEntries.add(entry)
+
+      ws.once('close', () => {
+        removeTrackedUserSocket(user.userId, entry)
+      })
+
+      const isConnectionSuperseded = (): boolean => entry.superseded
+
       const replaceSameSessionSocket = (): boolean => {
-        if (!wantsSessionReplace) return false
-        const prev = activeWebSocketsByUserId.get(user.userId)
-        if (!prev || prev.ws === ws) return false
-        // Only auto-replace when client explicitly requests replacement from the SAME authenticated
-        // device session (e.g. mid-live Translate <-> Two-Way Conversation switch or Wi-Fi recovery).
-        if (!user.sessionId || !prev.sessionId || prev.sessionId !== user.sessionId) {
-          return false
+        const entries = trackedSocketsByUserId.get(user.userId)
+        if (!entries) return false
+        let releasedAny = false
+        for (const prev of Array.from(entries)) {
+          if (prev === entry) continue
+          // Always release lingering CLOSING/CLOSED sockets so TCP teardown frames never cause false 4003.
+          if (prev.ws.readyState === WebSocket.CLOSING || prev.ws.readyState === WebSocket.CLOSED) {
+            supersedeTrackedUserSocket(user.userId, prev, 'Releasing closing socket')
+            releasedAny = true
+            continue
+          }
+          // Only auto-replace OPEN/CONNECTING sockets when client explicitly requests replacement
+          // from the SAME non-empty authenticated device session and for an older generation.
+          if (
+            wantsSessionReplace &&
+            user.sessionId &&
+            prev.sessionId === user.sessionId &&
+            prev.gen < entry.gen
+          ) {
+            supersedeTrackedUserSocket(
+              user.userId,
+              prev,
+              'Replaced by newer connection from same session'
+            )
+            releasedAny = true
+          }
         }
-        activeWebSocketsByUserId.delete(user.userId)
-        try {
-          prev.release()
-        } catch {
-          // ignore release error
-        }
-        return true
+        return releasedAny
       }
 
       const onSessionAcquired = (releaseCallback: () => void): void => {
-        activeWebSocketsByUserId.set(user.userId, {
-          ws,
-          sessionId: user.sessionId,
-          release: releaseCallback
-        })
-        ws.once('close', () => {
-          const current = activeWebSocketsByUserId.get(user.userId)
-          if (current && current.ws === ws) {
-            activeWebSocketsByUserId.delete(user.userId)
+        if (
+          entry.superseded ||
+          ws.readyState === WebSocket.CLOSING ||
+          ws.readyState === WebSocket.CLOSED
+        ) {
+          removeTrackedUserSocket(user.userId, entry)
+          try {
+            releaseCallback()
+          } catch {
+            // ignore release error
           }
-        })
+          return
+        }
+        entry.acquired = true
+        entry.release = releaseCallback
       }
 
       const activeStt = resolveActiveSttProvider(config)
@@ -1316,6 +1417,7 @@ export async function createGatewayServer(
           config,
           quotaStore,
           rateLimiter,
+          isConnectionSuperseded,
           replaceSameSessionSocket,
           onSessionAcquired
         }).catch((err) => {
@@ -1339,6 +1441,7 @@ export async function createGatewayServer(
           config,
           quotaStore,
           rateLimiter,
+          isConnectionSuperseded,
           replaceSameSessionSocket,
           onSessionAcquired
         }).catch((err) => {

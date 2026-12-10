@@ -116,9 +116,30 @@ function hardenBrowserWindow(win: BrowserWindow): void {
   }
 }
 
+function resolveMacDockIconPath(): string | undefined {
+  const candidates = [
+    join(__dirname, '../renderer/icon.png'),
+    join(app.getAppPath(), 'build/icon.png'),
+    join(process.cwd(), 'build/icon.png')
+  ]
+  return candidates.find((p) => fs.existsSync(p))
+}
+
+function resolveWindowIconPath(): string | undefined {
+  if (process.platform === 'darwin') return undefined
+  const candidates = [
+    join(__dirname, '../renderer/icon.ico'),
+    join(__dirname, '../renderer/icon.png'),
+    join(app.getAppPath(), 'build/icon.ico'),
+    join(app.getAppPath(), 'build/icon.png')
+  ]
+  return candidates.find((p) => fs.existsSync(p))
+}
+
 function createMainWindow(): void {
   const isMac = process.platform === 'darwin'
   const isWin = process.platform === 'win32'
+  const windowIcon = resolveWindowIconPath()
 
   mainWindow = new BrowserWindow({
     width: 1180,
@@ -129,6 +150,7 @@ function createMainWindow(): void {
     autoHideMenuBar: true,
     title: 'DualAI - Professional Interpretation Engine',
     backgroundColor: isMac ? '#00000000' : '#111114',
+    ...(windowIcon ? { icon: windowIcon } : {}),
     ...(isMac
       ? {
           titleBarStyle: 'hiddenInset' as const,
@@ -1141,7 +1163,12 @@ function schedulePackagedUpdateCheck(): void {
 }
 
   app.whenReady().then(() => {
-    if (process.platform !== 'darwin') {
+    if (process.platform === 'darwin') {
+      const dockIcon = resolveMacDockIconPath()
+      if (dockIcon && app.dock?.setIcon) {
+        app.dock.setIcon(dockIcon)
+      }
+    } else {
       Menu.setApplicationMenu(null)
     }
     registerAppProtocol()

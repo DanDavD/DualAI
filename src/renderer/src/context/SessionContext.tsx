@@ -146,28 +146,40 @@ export function upsertTranslationChronological(
   return next.length > 1000 ? next.slice(-1000) : next
 }
 
+export interface AuthDisplayHint {
+  userId: string
+  email: string
+}
+
 interface AccountDisplayCache {
   userId: string
+  email?: string
   quota: AccountQuota
   subscription: AccountSubscriptionSummary | null
   cachedAtMs: number
 }
 
-function readAccountDisplayCache(userId: string): AccountDisplayCache | null {
+function readInitialAccountDisplayCache(): AccountDisplayCache | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_ACCOUNT_CACHE)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<AccountDisplayCache>
     if (
-      parsed.userId !== userId ||
+      typeof parsed.userId !== 'string' ||
+      !parsed.userId.trim() ||
       !parsed.quota ||
       typeof parsed.quota.remainingSeconds !== 'number' ||
       typeof parsed.quota.totalAllocatedSeconds !== 'number'
     ) {
       return null
     }
+    const cleanEmail =
+      typeof parsed.email === 'string' && parsed.email.trim().length > 0
+        ? parsed.email.trim()
+        : undefined
     return {
-      userId: parsed.userId,
+      userId: parsed.userId.trim(),
+      ...(cleanEmail ? { email: cleanEmail } : {}),
       quota: parsed.quota,
       subscription: parsed.subscription ?? null,
       cachedAtMs: typeof parsed.cachedAtMs === 'number' ? parsed.cachedAtMs : Date.now()
@@ -177,14 +189,24 @@ function readAccountDisplayCache(userId: string): AccountDisplayCache | null {
   }
 }
 
+function readAccountDisplayCache(userId: string): AccountDisplayCache | null {
+  const cached = readInitialAccountDisplayCache()
+  if (!cached || cached.userId !== userId) return null
+  return cached
+}
+
 function writeAccountDisplayCache(
   userId: string,
   quota: AccountQuota,
-  subscription: AccountSubscriptionSummary | null
+  subscription: AccountSubscriptionSummary | null,
+  email?: string
 ): void {
   try {
+    const cleanEmail =
+      typeof email === 'string' && email.trim().length > 0 ? email.trim() : undefined
     const payload: AccountDisplayCache = {
       userId,
+      ...(cleanEmail ? { email: cleanEmail } : {}),
       quota,
       subscription,
       cachedAtMs: Date.now()
@@ -300,6 +322,8 @@ export interface SessionState {
   shortcutBindings: ShortcutBinding[]
 
   // Zero-Trust SaaS Authentication, Quota & Billing State
+  isAuthHydrating: boolean
+  authDisplayHint: AuthDisplayHint | null
   authSession: AuthenticatedSession | null
   accountQuota: AccountQuota | null
   accountSubscription: AccountSubscriptionSummary | null
@@ -418,6 +442,8 @@ export interface SessionState {
   ) => Promise<{ verified: boolean; error?: string }>
 }
 
+export type SessionContextValue = SessionState
+
 const SessionContext = createContext<SessionState | null>(null)
 
 export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -444,10 +470,25 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const tourAutoTriggeredRef = useRef<boolean>(false)
 
   // Zero-Trust SaaS Account & Authoritative Quota State
+  // Synchronously pre-populate non-sensitive display hints (email/userId/quota/subscription) from
+  // STORAGE_KEY_ACCOUNT_CACHE on frame 0 so returning signed-in users never see a ~1s "Signed out" flash
+  // while Electron safeStorage decrypts the session token in the background. Zero tokens/secrets are cached.
+  const [isAuthHydrating, setIsAuthHydrating] = useState<boolean>(true)
+  const [authDisplayHint, setAuthDisplayHint] = useState<AuthDisplayHint | null>(() => {
+    const cached = readInitialAccountDisplayCache()
+    if (!cached || !cached.email) return null
+    return { userId: cached.userId, email: cached.email }
+  })
   const [authSession, setAuthSession] = useState<AuthenticatedSession | null>(null)
-  const [accountQuota, setAccountQuota] = useState<AccountQuota | null>(null)
+  const [accountQuota, setAccountQuota] = useState<AccountQuota | null>(() => {
+    const cached = readInitialAccountDisplayCache()
+    return cached ? cached.quota : null
+  })
   const [accountSubscription, setAccountSubscription] =
-    useState<AccountSubscriptionSummary | null>(null)
+    useState<AccountSubscriptionSummary | null>(() => {
+      const cached = readInitialAccountDisplayCache()
+      return cached ? cached.subscription : null
+    })
   const [availablePlans, setAvailablePlans] = useState<BillingPlan[]>(DEFAULT_SAAS_PLANS)
 
   const quotaTotalHours = accountQuota ? accountQuota.totalAllocatedSeconds / 3600 : 1.0
@@ -663,6 +704,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const stopAudioEngineRef = useRef<() => void>(() => {})
   const authSessionRef = useRef<AuthenticatedSession | null>(authSession)
   authSessionRef.current = authSession
+  const isAuthHydratingRef = useRef<boolean>(isAuthHydrating)
+  isAuthHydratingRef.current = isAuthHydrating
+  const bootHydrationPromiseRef = useRef<Promise<AuthenticatedSession | null> | null>(null)
+  const audioLifecycleGenRef = useRef<number>(0)
+  const isStartingAudioRef = useRef<boolean>(false)
+  const inFlightEngineStartPromiseRef = useRef<Promise<void> | null>(null)
   const refreshTokenInFlightRef = useRef<Promise<string | null> | null>(null)
   const streamDownsamplerBRef = useRef<StatefulPcmDownsampler>(new StatefulPcmDownsampler())
   const silentLoopbackSinceMsRef = useRef<number | null>(null)
@@ -1746,7 +1793,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           sourceLangOverride: req.sourceLang,
           extraContextTurns: req.priorClausesHistory,
           trustSourceLang: true,
-          compactPrompt: true,
+          compactPrompt: !req.isSentencePolish,
           onToken: (_token, accumulatedText) => {
             req.onToken(accumulatedText)
           },
@@ -1889,9 +1936,10 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       },
       {
         revealMode: 'live_stream',
-        runOnChunkWords: 3,
-        breathPauseMs: 120,
-        activeInterimBreathMs: 240
+        runOnChunkWords: 4,
+        breathPauseMs: 130,
+        activeInterimBreathMs: 260,
+        enableSentencePolish: true
       }
     )
     sonioxLiveTranslatorRef.current = sonioxLiveTranslator
@@ -2422,18 +2470,33 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Start Audio Ingestion & Zero-Trust Gateway STT Pipeline
   const startAudioEngine = useCallback(async () => {
     if (!engineRef.current) return
+    if (isStartingAudioRef.current || isAudioActiveRef.current) return
+
+    const startGen = ++audioLifecycleGenRef.current
+    isStartingAudioRef.current = true
+    setIsInitializingAudio(true)
     setHasPipelineError(false)
     setPipelineErrorMessage(null)
 
-    // Pre-flight Zero-Trust Session & Gateway verification (catches unauthenticated users, unverified emails, expired tokens, canceled subscriptions, or 0h balance)
-    if (!authSession) {
-      setPipelineErrorMessage('Sign in to start your 1-hour free trial.')
-      setIsAccountModalOpen(true)
-      return
-    }
+    try {
+      // Wait for boot Keychain session hydration if Start is clicked in the first second after launch
+      let activeSession = authSessionRef.current
+      if (!activeSession && isAuthHydratingRef.current && bootHydrationPromiseRef.current) {
+        const hydrated = await bootHydrationPromiseRef.current.catch(() => null)
+        if (audioLifecycleGenRef.current !== startGen) {
+          return
+        }
+        activeSession = authSessionRef.current ?? hydrated
+      }
 
-    if (authSession) {
-      if (authSession.user.emailVerified === false) {
+      // Pre-flight Zero-Trust Session & Gateway verification (catches unauthenticated users, unverified emails, expired tokens, canceled subscriptions, or 0h balance)
+      if (!activeSession) {
+        setPipelineErrorMessage('Sign in to start your 1-hour free trial.')
+        setIsAccountModalOpen(true)
+        return
+      }
+
+      if (activeSession.user.emailVerified === false) {
         setPipelineErrorMessage(
           'Please verify your email address before activating your 1-hour free tier.'
         )
@@ -2441,18 +2504,29 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return
       }
 
-      let activeSession = authSession
       if (activeSession.expiresAtMs <= Date.now() + 60_000) {
         const refreshed = await refreshSessionToken(activeSession)
+        if (audioLifecycleGenRef.current !== startGen) {
+          return
+        }
         if (refreshed) {
           activeSession = refreshed
+          authSessionRef.current = refreshed
           setAuthSession(refreshed)
+          setAuthDisplayHint({
+            userId: refreshed.user.userId,
+            email: refreshed.user.email
+          })
           sttManagerRef.current?.setAccessToken(refreshed.accessToken, { silentRefresh: true })
           translationManagerRef.current?.setAccessToken(refreshed.accessToken)
         } else if (activeSession.expiresAtMs <= Date.now()) {
           await clearEncryptedSession()
+          clearAccountDisplayCache()
+          authSessionRef.current = null
+          setAuthDisplayHint(null)
           setAuthSession(null)
           setAccountQuota(null)
+          setAccountSubscription(null)
           sttManagerRef.current?.setAccessToken(null)
           translationManagerRef.current?.setAccessToken(null)
           setPipelineErrorMessage('Your session expired. Please sign in again to continue.')
@@ -2460,11 +2534,21 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return
         }
       }
+
       try {
         const snapshot = await fetchAuthoritativeQuota(activeSession.accessToken)
+        if (audioLifecycleGenRef.current !== startGen) {
+          return
+        }
         setAccountQuota(snapshot.quota)
         setAccountSubscription(snapshot.subscription)
         setAvailablePlans(snapshot.plans)
+        writeAccountDisplayCache(
+          activeSession.user.userId,
+          snapshot.quota,
+          snapshot.subscription,
+          activeSession.user.email
+        )
         if (snapshot.quota.subscriptionStatus === 'canceled') {
           setPipelineErrorMessage('Your subscription has ended. Upgrade your plan to continue.')
           setIsAccountModalOpen(true)
@@ -2480,6 +2564,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return
         }
       } catch (authErr) {
+        if (audioLifecycleGenRef.current !== startGen) {
+          return
+        }
         const errObj = authErr as Error & { code?: string; status?: number }
         const msg = authErr instanceof Error ? authErr.message : String(authErr)
         if (errObj.code === 'SESSION_SUPERSEDED' || msg.includes('SESSION_SUPERSEDED')) {
@@ -2499,12 +2586,19 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         )
         return
       }
-    }
 
-    setIsInitializingAudio(true)
-    const activeRouting = routingDecisionRef.current
-    try {
-      await engineRef.current.start({
+      // Serialize against any prior mid-flight hardware engine start so rapid Stop -> Start
+      // never overlaps two AudioIngestionEngine.start() calls or leaks an orphan STT socket.
+      if (inFlightEngineStartPromiseRef.current) {
+        await inFlightEngineStartPromiseRef.current.catch(() => undefined)
+        if (audioLifecycleGenRef.current !== startGen) {
+          return
+        }
+      }
+
+      if (!engineRef.current) return
+      const activeRouting = routingDecisionRef.current
+      const engineStartPromise = engineRef.current.start({
         noiseSuppression,
         echoCancellation,
         gainA: gainChannelA,
@@ -2515,6 +2609,22 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         captureChannelA: activeRouting.captureChannelA,
         captureChannelB: activeRouting.captureChannelB
       })
+      inFlightEngineStartPromiseRef.current = engineStartPromise
+      try {
+        await engineStartPromise
+      } finally {
+        if (inFlightEngineStartPromiseRef.current === engineStartPromise) {
+          inFlightEngineStartPromiseRef.current = null
+        }
+      }
+
+      if (audioLifecycleGenRef.current !== startGen) {
+        // stopAudioEngine() ran while hardware start was in flight: immediately tear down
+        // hardware capture and abort before opening any STT WebSocket.
+        engineRef.current?.stop()
+        return
+      }
+
       sttManagerRef.current?.updateRouting({
         languageA: activeRouting.sttLangA,
         languageB: activeRouting.sttLangB,
@@ -2528,6 +2638,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       })
       sttManagerRef.current?.resetTokenTelemetry()
       sttManagerRef.current?.start()
+      isAudioActiveRef.current = true
       setIsAudioActive(true)
 
       const nowMs = Date.now()
@@ -2571,15 +2682,20 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         })
       }, 15_000)
     } catch (err) {
-      console.error('[DUALAI] Failed to start audio engine:', err)
-      setHasPipelineError(true)
-      setPipelineErrorMessage(err instanceof Error ? err.message : String(err))
-      setIsAudioActive(false)
+      if (audioLifecycleGenRef.current === startGen) {
+        console.error('[DUALAI] Failed to start audio engine:', err)
+        setHasPipelineError(true)
+        setPipelineErrorMessage(err instanceof Error ? err.message : String(err))
+        isAudioActiveRef.current = false
+        setIsAudioActive(false)
+      }
     } finally {
-      setIsInitializingAudio(false)
+      if (audioLifecycleGenRef.current === startGen) {
+        isStartingAudioRef.current = false
+        setIsInitializingAudio(false)
+      }
     }
   }, [
-    authSession,
     operatingMode,
     noiseSuppression,
     echoCancellation,
@@ -2593,6 +2709,9 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Stop Audio Ingestion & Terminate Sockets cleanly
   const stopAudioEngine = useCallback(() => {
+    audioLifecycleGenRef.current += 1
+    isStartingAudioRef.current = false
+    isAudioActiveRef.current = false
     if (engineRef.current) {
       engineRef.current.stop()
       setIsAudioActive(false)
@@ -2642,7 +2761,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       return next
     })
-  }, [clearDraftTimers, emitHudDiscard])
+  }, [clearDraftTimers, emitHudDiscard, flushAndStopClientTelemetry])
   stopAudioEngineRef.current = stopAudioEngine
 
   const handleSessionSuperseded = useCallback(
@@ -2652,11 +2771,15 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       console.warn('[DUALAI] Session superseded on another device. Shutting down gracefully.')
       stopAudioEngine()
       await clearEncryptedSession()
+      clearAccountDisplayCache()
+      authSessionRef.current = null
+      setAuthDisplayHint(null)
       setAuthSession(null)
       setAccountQuota(null)
       setAccountSubscription(null)
       sttManagerRef.current?.setAccessToken(null)
       translationManagerRef.current?.setAccessToken(null)
+      sonioxLiveTranslatorRef.current?.reset()
       setPipelineErrorMessage(reason)
       setIsAccountModalOpen(true)
     },
@@ -3098,49 +3221,104 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Restore encrypted session from OS Keychain (Electron safeStorage) on boot
   useEffect(() => {
     let active = true
-    void (async () => {
-      const saved = await loadEncryptedSession()
-      if (!active || !saved) return
+    const hydrateTask = (async (): Promise<AuthenticatedSession | null> => {
+      let saved: AuthenticatedSession | null = null
+      try {
+        saved = await loadEncryptedSession()
+      } catch {
+        saved = null
+      }
+      if (!active) return saved
+
+      if (!saved) {
+        // Genuinely signed out or Keychain cleared: wipe any stale display cache immediately
+        clearAccountDisplayCache()
+        authSessionRef.current = null
+        setAuthDisplayHint(null)
+        setAuthSession(null)
+        setAccountQuota(null)
+        setAccountSubscription(null)
+        isAuthHydratingRef.current = false
+        setIsAuthHydrating(false)
+        return null
+      }
+
       // Hydrate last-known non-sensitive display quota immediately in the same render batch (zero 1h flash)
       const cached = readAccountDisplayCache(saved.user.userId)
+      authSessionRef.current = saved
       setAuthSession(saved)
+      setAuthDisplayHint({
+        userId: saved.user.userId,
+        email: saved.user.email
+      })
       if (cached) {
         setAccountQuota(cached.quota)
         setAccountSubscription(cached.subscription)
+      } else {
+        setAccountQuota(null)
+        setAccountSubscription(null)
       }
       sttManagerRef.current?.setAccessToken(saved.accessToken)
       translationManagerRef.current?.setAccessToken(saved.accessToken)
       setSttProvider('soniox-stt')
       setTranslationProvider('gemini-2.0-flash')
-      try {
-        await claimGatewaySession(saved.accessToken).catch(() => undefined)
-        const snapshot = await fetchAuthoritativeQuota(saved.accessToken)
-        if (!active) return
-        setAccountQuota(snapshot.quota)
-        setAccountSubscription(snapshot.subscription)
-        setAvailablePlans(snapshot.plans)
-        writeAccountDisplayCache(saved.user.userId, snapshot.quota, snapshot.subscription)
-      } catch (bootErr) {
-        const errObj = bootErr as Error & { code?: string; status?: number }
-        if (errObj.code === 'SESSION_SUPERSEDED') {
-          void handleSessionSuperseded(
-            'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+      isAuthHydratingRef.current = false
+      setIsAuthHydrating(false)
+
+      // Background network sync (does not block boot auth hydration or Start button)
+      void (async () => {
+        try {
+          await claimGatewaySession(saved.accessToken).catch(() => undefined)
+          if (!active || authSessionRef.current?.user.userId !== saved.user.userId) return
+          const snapshot = await fetchAuthoritativeQuota(saved.accessToken)
+          if (!active || authSessionRef.current?.user.userId !== saved.user.userId) return
+          setAccountQuota(snapshot.quota)
+          setAccountSubscription(snapshot.subscription)
+          setAvailablePlans(snapshot.plans)
+          writeAccountDisplayCache(
+            saved.user.userId,
+            snapshot.quota,
+            snapshot.subscription,
+            saved.user.email
           )
+        } catch (bootErr) {
+          if (!active || authSessionRef.current?.user.userId !== saved.user.userId) return
+          const errObj = bootErr as Error & { code?: string; status?: number }
+          if (errObj.code === 'SESSION_SUPERSEDED') {
+            void handleSessionSupersededRef.current(
+              'Tu sesión se cerró porque iniciaste sesión en otro dispositivo. Solo se permite una sesión activa por cuenta.'
+            )
+          }
+          // Gateway may be offline during local cold start; keep cached encrypted session
         }
-        // Gateway may be offline during local cold start; keep cached encrypted session
+      })()
+
+      return saved
+    })().finally(() => {
+      if (active) {
+        isAuthHydratingRef.current = false
+        setIsAuthHydrating(false)
       }
-    })()
+    })
+
+    bootHydrationPromiseRef.current = hydrateTask
+
     return () => {
       active = false
     }
   }, [])
 
-  // Keep display-only quota/subscription cache synced (including live session metering)
+  // Keep display-only quota/subscription/email cache synced (including live session metering)
   useEffect(() => {
     if (authSession?.user?.userId && accountQuota) {
-      writeAccountDisplayCache(authSession.user.userId, accountQuota, accountSubscription)
+      writeAccountDisplayCache(
+        authSession.user.userId,
+        accountQuota,
+        accountSubscription,
+        authSession.user.email
+      )
     }
-  }, [authSession?.user?.userId, accountQuota, accountSubscription])
+  }, [authSession?.user?.userId, authSession?.user?.email, accountQuota, accountSubscription])
 
   // Automatic Silent JWT Refresh loop with retry backoff & focus/online wake recovery (P0-6)
   useEffect(() => {
@@ -3208,11 +3386,23 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           message: result.message
         }
       }
+      authSessionRef.current = result.session
+      isAuthHydratingRef.current = false
+      setIsAuthHydrating(false)
       setAuthSession(result.session)
+      setAuthDisplayHint({
+        userId: result.session.user.userId,
+        email: result.session.user.email
+      })
       setAccountQuota(result.quota)
       setAccountSubscription(result.subscription)
       setAvailablePlans(result.plans)
-      writeAccountDisplayCache(result.session.user.userId, result.quota, result.subscription)
+      writeAccountDisplayCache(
+        result.session.user.userId,
+        result.quota,
+        result.subscription,
+        result.session.user.email
+      )
       sttManagerRef.current?.setAccessToken(result.session.accessToken)
       translationManagerRef.current?.setAccessToken(result.session.accessToken)
       setSttProvider('soniox-stt')
@@ -3234,11 +3424,23 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
           message: result.message
         }
       }
+      authSessionRef.current = result.session
+      isAuthHydratingRef.current = false
+      setIsAuthHydrating(false)
       setAuthSession(result.session)
+      setAuthDisplayHint({
+        userId: result.session.user.userId,
+        email: result.session.user.email
+      })
       setAccountQuota(result.quota)
       setAccountSubscription(result.subscription)
       setAvailablePlans(result.plans)
-      writeAccountDisplayCache(result.session.user.userId, result.quota, result.subscription)
+      writeAccountDisplayCache(
+        result.session.user.userId,
+        result.quota,
+        result.subscription,
+        result.session.user.email
+      )
       sttManagerRef.current?.setAccessToken(result.session.accessToken)
       translationManagerRef.current?.setAccessToken(result.session.accessToken)
       setSttProvider('soniox-stt')
@@ -3255,11 +3457,14 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await revokeServerSession(tokenToRevoke)
     await clearEncryptedSession()
     clearAccountDisplayCache()
+    authSessionRef.current = null
+    setAuthDisplayHint(null)
     setAuthSession(null)
     setAccountQuota(null)
     setAccountSubscription(null)
     sttManagerRef.current?.setAccessToken(null)
     translationManagerRef.current?.setAccessToken(null)
+    sonioxLiveTranslatorRef.current?.reset()
     setSttProvider('simulated-stt')
     setTranslationProvider('simulated-gemini')
   }, [authSession, stopAudioEngine])
@@ -3279,7 +3484,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setAccountQuota(snapshot.quota)
       setAccountSubscription(snapshot.subscription)
       setAvailablePlans(snapshot.plans)
-      writeAccountDisplayCache(authSession.user.userId, snapshot.quota, snapshot.subscription)
+      writeAccountDisplayCache(
+        authSession.user.userId,
+        snapshot.quota,
+        snapshot.subscription,
+        authSession.user.email
+      )
     },
     [authSession]
   )
@@ -3298,7 +3508,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (res.subscription) {
       setAccountSubscription(res.subscription)
       if (accountQuota) {
-        writeAccountDisplayCache(authSession.user.userId, accountQuota, res.subscription)
+        writeAccountDisplayCache(
+          authSession.user.userId,
+          accountQuota,
+          res.subscription,
+          authSession.user.email
+        )
       }
     }
     if (res.ok) {
@@ -3334,7 +3549,12 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (res.subscription) {
       setAccountSubscription(res.subscription)
       if (accountQuota) {
-        writeAccountDisplayCache(authSession.user.userId, accountQuota, res.subscription)
+        writeAccountDisplayCache(
+          authSession.user.userId,
+          accountQuota,
+          res.subscription,
+          authSession.user.email
+        )
       }
     }
     if (res.ok) {
@@ -3516,7 +3736,7 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (window.electronAPI.onShortcutPttToggle) {
         cleanups.push(
           window.electronAPI.onShortcutPttToggle(() => {
-            if (isAudioActiveRef.current) {
+            if (isAudioActiveRef.current || isStartingAudioRef.current) {
               stopAudioEngine()
             } else {
               void startAudioEngine()
@@ -3698,6 +3918,8 @@ export const SessionProvider: React.FC<{ children: React.ReactNode }> = ({ child
         workspaceDisplaySettings,
         customGlossaryEntries,
         shortcutBindings,
+        isAuthHydrating,
+        authDisplayHint,
         authSession,
         accountQuota,
         accountSubscription,

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { StickyNote, Copy, Check, Trash2, X, RotateCcw } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
+import { useI18n } from '../../i18n'
 import { MAX_STICKY_NOTE_CHARS } from '../../utils/stickyNoteStorage'
 
 const COPY_FEEDBACK_MS = 1600
@@ -12,6 +13,7 @@ const UNDO_WINDOW_MS = 4500
  * the dual-pane live transcript and translation workspace.
  */
 export const StickyNotePad: React.FC = () => {
+  const { t } = useI18n()
   const {
     isStickyNoteOpen,
     stickyNoteText,
@@ -166,7 +168,7 @@ export const StickyNotePad: React.FC = () => {
   return (
     <aside
       ref={asideRef}
-      aria-label="Interpreter Quick Notes"
+      aria-label={t('header.quickNotes')}
       aria-hidden={!isStickyNoteOpen}
       onKeyDown={handleContainerKeyDown}
       className={`sticky-note-rail shrink-0 overflow-hidden select-none ${
@@ -180,27 +182,27 @@ export const StickyNotePad: React.FC = () => {
       >
         <div className="sticky-note-surface flex h-[296px] max-h-[calc(100vh-148px)] flex-col rounded-[16px] overflow-hidden">
           {/* Compact Top Bar */}
-          <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.07] px-3">
+          <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-white/[0.07] px-3">
             <div className="flex items-center space-x-1.5 min-w-0">
               <StickyNote className="h-3.5 w-3.5 shrink-0 text-accent-amber/90" strokeWidth={1.8} />
-              <span className="text-[11px] font-semibold tracking-wide text-white/85 uppercase">
-                Quick Notes
+              <span className="text-[11px] font-semibold tracking-wide text-white/85 uppercase truncate">
+                {t('header.quickNotes')}
               </span>
               {hasStickyNoteContent && (
-                <span className="text-[10px] tabular-nums text-white/35">
+                <span className="text-[10px] tabular-nums text-white/35 shrink-0">
                   {stickyNoteText.length}
                 </span>
               )}
             </div>
 
-            <div className="flex items-center space-x-0.5">
+            <div className="flex items-center space-x-0.5 shrink-0">
               <button
                 type="button"
                 tabIndex={interactiveTabIndex}
                 disabled={!hasStickyNoteContent}
                 onClick={() => void handleCopy()}
-                aria-label={copied ? 'Notes copied to clipboard' : 'Copy all notes'}
-                title={copied ? 'Copied' : 'Copy all notes'}
+                aria-label={copied ? t('common.copied') : t('notes.copyAll')}
+                title={copied ? t('common.copied') : t('notes.copyAll')}
                 className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/55 hover:text-white disabled:opacity-30 disabled:pointer-events-none focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-amber/60"
               >
                 {copied ? (
@@ -215,8 +217,8 @@ export const StickyNotePad: React.FC = () => {
                 tabIndex={interactiveTabIndex}
                 disabled={!hasStickyNoteContent}
                 onClick={handleClear}
-                aria-label="Clear all notes"
-                title="Clear notes"
+                aria-label={t('common.clear')}
+                title={t('common.clear')}
                 className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/55 hover:text-accent-crimson disabled:opacity-30 disabled:pointer-events-none focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-crimson/60"
               >
                 <Trash2 className="h-3 w-3" strokeWidth={1.8} />
@@ -226,8 +228,8 @@ export const StickyNotePad: React.FC = () => {
                 type="button"
                 tabIndex={interactiveTabIndex}
                 onClick={() => setStickyNoteOpen(false)}
-                aria-label="Hide quick notes"
-                title="Hide (Esc)"
+                aria-label={t('common.close')}
+                title={t('notes.escToHide')}
                 className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/55 hover:text-white focus:outline-none focus-visible:ring-1 focus-visible:ring-white/40"
               >
                 <X className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -243,30 +245,32 @@ export const StickyNotePad: React.FC = () => {
             onChange={handleChange}
             maxLength={MAX_STICKY_NOTE_CHARS}
             spellCheck={false}
-            aria-label="Quick notes text area"
-            placeholder={'Addresses, phone numbers,\nDOBs, confirmation codes...'}
+            aria-label={t('header.quickNotes')}
+            placeholder={t('notes.placeholder')}
             className="sticky-note-textarea flex-1 w-full resize-none bg-transparent px-3 py-2.5 text-[13px] leading-[1.55] tabular-nums text-white/92 placeholder:text-white/28 select-text focus:outline-none"
           />
 
           {/* Whisper-Quiet Status & Undo Footer */}
           <div
             aria-live="polite"
-            className="flex h-7 shrink-0 items-center justify-between border-t border-white/[0.06] px-3 text-[10px] text-white/38"
+            className="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-white/[0.06] px-3 text-[10px] text-white/38"
           >
             {undoSnapshot !== null ? (
               <button
                 type="button"
                 tabIndex={interactiveTabIndex}
                 onClick={handleUndoClear}
-                className="inline-flex items-center space-x-1 rounded-full bg-accent-amber/15 px-2 py-0.5 text-[10px] font-medium text-accent-amber hover:bg-accent-amber/25 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-amber/60"
+                className="inline-flex min-w-0 items-center space-x-1 rounded-full bg-accent-amber/15 px-2 py-0.5 text-[10px] font-medium text-accent-amber hover:bg-accent-amber/25 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-amber/60"
               >
-                <RotateCcw className="h-2.5 w-2.5" strokeWidth={2} />
-                <span>Cleared — Undo</span>
+                <RotateCcw className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+                <span className="truncate">{t('notes.clearedUndo')}</span>
               </button>
             ) : (
-              <span>Saved locally</span>
+              <span className="truncate">{t('notes.savedLocally')}</span>
             )}
-            <span className="font-mono text-[9.5px] text-white/30">Esc to hide</span>
+            <span className="font-mono text-[9.5px] text-white/30 shrink-0">
+              {t('notes.escToHide')}
+            </span>
           </div>
         </div>
       </div>

@@ -53,6 +53,7 @@ export class StreamingSttManager {
   private clientB: SttClientInstance | null = null
   private callbacks: SttManagerCallbacks
   private isRunning: boolean = false
+  private lastStopAtMs: number = 0
   private accessToken: string | null = null
   private languageA: string = 'en'
   private languageB: string = 'es'
@@ -195,7 +196,6 @@ export class StreamingSttManager {
         this.callbacks.onConnectionChange('channel_a', 'disconnected')
       }
     } else {
-      const hadExisting = Boolean(this.clientB)
       if (this.clientB) {
         if (this.clientB instanceof GatewaySttClient) {
           this.clientB.disconnect({ flushActiveTurn: true })
@@ -207,7 +207,7 @@ export class StreamingSttManager {
       if (enabled) {
         this.clientB = this.createClient('channel_b', this.languageB)
         if (this.clientB instanceof GatewaySttClient) {
-          this.clientB.connect({ isReplacingSession: hadExisting })
+          this.clientB.connect({ isReplacingSession: true })
         } else {
           this.clientB.connect()
         }
@@ -236,20 +236,32 @@ export class StreamingSttManager {
     this.glossaryTerms = terms.slice(0, 40)
   }
 
+  public getLastStopAtMs(): number {
+    return this.lastStopAtMs
+  }
+
   public start(): void {
     if (this.isRunning) return
     this.isRunning = true
 
     if (this.enableChannelA) {
       this.clientA = this.createClient('channel_a', this.languageA)
-      this.clientA.connect()
+      if (this.clientA instanceof GatewaySttClient) {
+        this.clientA.connect({ isReplacingSession: true })
+      } else {
+        this.clientA.connect()
+      }
     } else {
       this.callbacks.onConnectionChange('channel_a', 'disconnected')
     }
 
     if (this.enableChannelB) {
       this.clientB = this.createClient('channel_b', this.languageB)
-      this.clientB.connect()
+      if (this.clientB instanceof GatewaySttClient) {
+        this.clientB.connect({ isReplacingSession: true })
+      } else {
+        this.clientB.connect()
+      }
     } else {
       this.callbacks.onConnectionChange('channel_b', 'disconnected')
     }
@@ -324,6 +336,7 @@ export class StreamingSttManager {
 
   public stop(): void {
     this.isRunning = false
+    this.lastStopAtMs = Date.now()
 
     if (this.clientA) {
       this.clientA.disconnect({ flushActiveTurn: true })

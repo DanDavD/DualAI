@@ -13,6 +13,7 @@ import {
   WorkspaceDisplaySettings
 } from '../../../../types/settings'
 import { highlightCriticalEntities } from '../../utils/entityHighlighter'
+import { useI18n } from '../../i18n'
 import {
   resolveFontFamilyCss,
   resolveLineSpacingMetrics
@@ -43,6 +44,7 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
   onToggleFlag,
   onAddToGlossary
 }) => {
+  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const [showGlossaryInput, setShowGlossaryInput] = useState(false)
   const [sourceTerm, setSourceTerm] = useState('')
@@ -90,11 +92,11 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
             className={`glass-control-hover flex items-center space-x-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
               copied ? 'text-accent-emerald' : 'text-white/75 hover:text-white'
             }`}
-            title="Copy translation"
-            aria-label="Copy translation"
+            title={copied ? t('common.copied') : t('common.copy')}
+            aria-label={copied ? t('common.copied') : t('common.copy')}
           >
             {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
+            <span>{copied ? t('common.copied') : t('common.copy')}</span>
           </button>
 
           <button
@@ -103,11 +105,11 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
             className={`glass-control-hover flex items-center space-x-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
               isFlagged ? 'text-accent-amber' : 'text-white/65 hover:text-white'
             }`}
-            title="Flag translation for review"
-            aria-label="Flag translation"
+            title={t('workspace.flagged')}
+            aria-label={t('workspace.flagged')}
           >
             <AlertTriangle className="h-3 w-3" />
-            {isFlagged && <span>Flagged</span>}
+            {isFlagged && <span>{t('workspace.flagged')}</span>}
           </button>
 
           <button
@@ -116,8 +118,8 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
             className={`glass-control-hover flex items-center justify-center rounded-full p-1 ${
               showGlossaryInput ? 'text-accent-steel bg-white/[0.1]' : 'text-white/65 hover:text-white'
             }`}
-            title="Add custom terminology to glossary"
-            aria-label="Add terminology to glossary"
+            title={t('glossary.title')}
+            aria-label={t('glossary.title')}
           >
             <BookmarkPlus className="h-3 w-3" />
           </button>
@@ -139,11 +141,15 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
         {translation?.translatedText ? (
           highlightCriticalEntities(translation.translatedText)
         ) : isWaitingForPause ? (
-          <span className="font-normal text-text-muted text-xs italic">Listening...</span>
+          <span className="font-normal text-text-muted text-xs italic">
+            {t('status.listening')}...
+          </span>
         ) : isStreaming || isDraft ? (
-          <span className="font-normal text-text-muted text-xs">Translating...</span>
+          <span className="font-normal text-text-muted text-xs">{t('status.translating')}...</span>
         ) : (
-          <span className="font-normal text-text-muted text-xs italic">Translation unavailable</span>
+          <span className="font-normal text-text-muted text-xs italic">
+            {t('workspace.translationUnavailable')}
+          </span>
         )}
       </div>
 
@@ -152,34 +158,34 @@ export const TranslationCard: React.FC<TranslationCardProps> = React.memo(({
         <div className="glass-grouped-card animate-glass-pop mt-2 flex items-center space-x-1.5 rounded-2xl p-2 text-xs">
           <input
             type="text"
-            placeholder="Source term"
+            placeholder={t('workspace.sourceTerm')}
             value={sourceTerm}
             onChange={(e) => setSourceTerm(e.target.value)}
-            className="flex-1 rounded-full border border-white/[0.1] bg-white/[0.06] px-3 py-1 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-accent-steel/70"
+            className="flex-1 min-w-0 rounded-full border border-white/[0.1] bg-white/[0.06] px-3 py-1 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-accent-steel/70"
           />
-          <span className="text-white/40 text-[11px]">{'->'}</span>
+          <span className="text-white/40 text-[11px] shrink-0">{'->'}</span>
           <input
             type="text"
-            placeholder="Target term"
+            placeholder={t('workspace.targetTerm')}
             value={targetTerm}
             onChange={(e) => setTargetTerm(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') handleSaveGlossaryTerm()
             }}
-            className="flex-1 rounded-full border border-white/[0.1] bg-white/[0.06] px-3 py-1 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-accent-steel/70"
+            className="flex-1 min-w-0 rounded-full border border-white/[0.1] bg-white/[0.06] px-3 py-1 text-[11px] text-white placeholder:text-white/35 outline-none focus:border-accent-steel/70"
           />
           <button
             type="button"
             onClick={handleSaveGlossaryTerm}
-            className="glass-control-hover rounded-full bg-white px-3 py-1 text-[10px] font-semibold text-zinc-950"
+            className="glass-control-hover shrink-0 rounded-full bg-white px-3 py-1 text-[10px] font-semibold text-zinc-950"
           >
-            Save
+            {t('common.save')}
           </button>
           <button
             type="button"
             onClick={() => setShowGlossaryInput(false)}
-            className="glass-control-hover rounded-full p-1 text-white/50 hover:text-white"
-            aria-label="Close glossary quick add"
+            className="glass-control-hover shrink-0 rounded-full p-1 text-white/50 hover:text-white"
+            aria-label={t('common.close')}
           >
             <X className="h-3 w-3" />
           </button>

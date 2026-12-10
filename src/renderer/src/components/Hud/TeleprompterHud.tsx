@@ -35,7 +35,9 @@ import {
 } from '../../utils/typographyPreferences'
 import { highlightCriticalEntities } from '../../utils/entityHighlighter'
 import { AppleSwitch } from '../UI/AppleSwitch'
+import { DualAiLogoMark } from '../UI/DualAiLogoMark'
 import { formatPlatformShortcut, isWindows } from '../../utils/platform'
+import { useI18n, UiMessageKey } from '../../i18n'
 
 const STORAGE_KEY_HUD = 'dualai_hud_settings'
 const MAX_HUD_HISTORY_LINES = 1000
@@ -48,10 +50,10 @@ const SHORT_FONT_LABELS: Record<string, string> = {
   high_legibility: 'Serif'
 }
 
-const SHORT_SPACING_LABELS: Record<WorkspaceLineSpacing, string> = {
-  compact: 'Tight',
-  standard: 'Std',
-  relaxed: 'Wide'
+const SPACING_KEY_MAP: Record<WorkspaceLineSpacing, UiMessageKey> = {
+  compact: 'workspace.spacingCompact',
+  standard: 'workspace.spacingStandard',
+  relaxed: 'workspace.spacingRelaxed'
 }
 
 function loadHudSettings(): HudSettings {
@@ -112,6 +114,7 @@ function payloadToHudLine(payload: TranscriptPayload, prevItem?: HudLine): HudLi
 }
 
 export const TeleprompterHud: React.FC = () => {
+  const { t } = useI18n()
   const [settings, setSettings] = useState<HudSettings>(loadHudSettings)
   const [showControls, setShowControls] = useState<boolean>(false)
   const [lines, setLines] = useState<HudLine[]>([])
@@ -486,8 +489,9 @@ export const TeleprompterHud: React.FC = () => {
           }}
         >
           <GripHorizontal className="h-3.5 w-3.5 text-white/45 shrink-0" />
+          <DualAiLogoMark className="h-4 w-4 shrink-0" />
           <span className="font-semibold tracking-tight text-white/90 whitespace-nowrap">
-            DualAI
+            Dual<span className="text-[#38bdf8]">AI</span>
           </span>
           {lines.length > 0 && (
             <span
@@ -520,11 +524,9 @@ export const TeleprompterHud: React.FC = () => {
               updateSettings({ isClickThrough: !settings.isClickThrough })
             }}
             title={
-              settings.isClickThrough
-                ? 'Click-through ON (clicks pass behind)'
-                : 'Click-through OFF (interactive)'
+              settings.isClickThrough ? t('hud.passThrough') : t('hud.interactive')
             }
-            aria-label="Toggle Click-Through Mode"
+            aria-label={t('hud.clickThrough')}
             className={`glass-control-hover flex h-6 items-center space-x-1 rounded-full px-2 text-[10px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
               settings.isClickThrough
                 ? 'bg-accent-steel/22 text-accent-steel border border-accent-steel/45'
@@ -536,8 +538,8 @@ export const TeleprompterHud: React.FC = () => {
             ) : (
               <Unlock className="h-3 w-3 shrink-0" />
             )}
-            <span className="hidden sm:inline">
-              {settings.isClickThrough ? 'Pass-Through' : 'Interactive'}
+            <span className="hidden sm:inline max-w-[96px] truncate">
+              {settings.isClickThrough ? t('hud.passThrough') : t('hud.interactive')}
             </span>
           </button>
 
@@ -551,8 +553,8 @@ export const TeleprompterHud: React.FC = () => {
               setUnreadCount(0)
               setAutoScrollState(true)
             }}
-            title="Clear Mini View text"
-            aria-label="Clear Mini View text"
+            title={t('toolbar.clearScreen')}
+            aria-label={t('toolbar.clearScreen')}
             className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/65 hover:bg-white/[0.14] hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -562,8 +564,8 @@ export const TeleprompterHud: React.FC = () => {
             ref={settingsBtnRef}
             type="button"
             onClick={() => setShowControls((prev) => !prev)}
-            title="Mini View Settings"
-            aria-label="Mini View Settings"
+            title={t('hud.settingsTitle')}
+            aria-label={t('hud.settingsTitle')}
             aria-expanded={showControls}
             className={`glass-control-hover flex h-6 w-6 items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
               showControls ? 'bg-white/[0.18] text-white' : 'text-white/70 hover:text-white'
@@ -575,8 +577,8 @@ export const TeleprompterHud: React.FC = () => {
           <button
             type="button"
             onClick={() => void window.electronAPI?.closeHud?.()}
-            title={`Close Mini View (${formatPlatformShortcut('CommandOrControl+Shift+H')})`}
-            aria-label="Close Mini View"
+            title={`${t('toolbar.closeMiniView')} (${formatPlatformShortcut('CommandOrControl+Shift+H')})`}
+            aria-label={t('toolbar.closeMiniView')}
             className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/60 hover:bg-accent-crimson/25 hover:text-accent-crimson focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
           >
             <X className="h-3.5 w-3.5" strokeWidth={1.85} />
@@ -589,7 +591,7 @@ export const TeleprompterHud: React.FC = () => {
         <div
           ref={submenuRef}
           role="dialog"
-          aria-label="Mini View Settings Submenu"
+          aria-label={t('hud.settingsTitle')}
           onMouseEnter={handleControlStripEnter}
           onMouseLeave={handleControlStripLeave}
           className="glass-sheet animate-glass-pop absolute right-3 top-11 z-30 w-[264px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-54px)] overflow-y-auto rounded-[18px] p-3 text-[11px] space-y-2.5"
@@ -600,8 +602,10 @@ export const TeleprompterHud: React.FC = () => {
         >
           {/* 1. Text Color Swatches + Custom Color Picker */}
           <div className="glass-grouped-card rounded-xl px-2.5 py-2 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-medium text-white/60">Text Color</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-medium text-white/60 truncate">
+                {t('workspace.textColors')}
+              </span>
               <label className="flex items-center space-x-1 cursor-pointer font-mono text-[9px] text-white/50 hover:text-white">
                 <span>{activeTextColor}</span>
                 <input
@@ -639,9 +643,9 @@ export const TeleprompterHud: React.FC = () => {
           {/* 2. Compact Opacity & Font Size Sliders */}
           <div className="glass-grouped-card rounded-xl px-2.5 py-2 space-y-2">
             <div className="space-y-1">
-              <div className="flex justify-between text-[10px]">
-                <span className="text-white/60">Glass</span>
-                <span className="font-mono tabular-nums text-white">
+              <div className="flex justify-between gap-2 text-[10px]">
+                <span className="text-white/60 truncate">{t('hud.glassOpacity')}</span>
+                <span className="font-mono tabular-nums text-white shrink-0">
                   {Math.round(settings.opacity * 100)}%
                 </span>
               </div>
@@ -652,15 +656,17 @@ export const TeleprompterHud: React.FC = () => {
                 step="0.05"
                 value={settings.opacity}
                 onChange={(e) => updateSettings({ opacity: parseFloat(e.target.value) })}
-                aria-label="Mini View background opacity"
+                aria-label={t('hud.glassOpacity')}
                 className="apple-slider w-full"
               />
             </div>
 
             <div className="space-y-1">
-              <div className="flex justify-between text-[10px]">
-                <span className="text-white/60">Size</span>
-                <span className="font-mono tabular-nums text-white">{settings.fontSizePx}px</span>
+              <div className="flex justify-between gap-2 text-[10px]">
+                <span className="text-white/60 truncate">{t('workspace.textSize')}</span>
+                <span className="font-mono tabular-nums text-white shrink-0">
+                  {settings.fontSizePx}px
+                </span>
               </div>
               <input
                 type="range"
@@ -669,7 +675,7 @@ export const TeleprompterHud: React.FC = () => {
                 step="1"
                 value={settings.fontSizePx}
                 onChange={(e) => updateSettings({ fontSizePx: parseInt(e.target.value, 10) })}
-                aria-label="Mini View font size"
+                aria-label={t('workspace.textSize')}
                 className="apple-slider w-full"
               />
             </div>
@@ -677,15 +683,15 @@ export const TeleprompterHud: React.FC = () => {
 
           {/* 3. Compact Focus Lines & Spacing Pills */}
           <div className="glass-grouped-card rounded-xl px-2.5 py-2 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] text-white/60">Focus Lines</span>
-              <div className="flex items-center space-x-0.5 rounded-full bg-white/[0.07] p-0.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-white/60 truncate">{t('hud.focusLines')}</span>
+              <div className="flex items-center space-x-0.5 rounded-full bg-white/[0.07] p-0.5 shrink-0">
                 {([2, 4, 6] as const).map((limit) => (
                   <button
                     key={limit}
                     type="button"
                     onClick={() => updateSettings({ lineLimit: limit })}
-                    aria-label={`Highlight latest ${limit} lines`}
+                    aria-label={`${t('hud.focusLines')} ${limit}`}
                     aria-pressed={settings.lineLimit === limit}
                     className={`h-5 w-6 rounded-full text-[10px] font-medium transition ${
                       settings.lineLimit === limit
@@ -699,23 +705,25 @@ export const TeleprompterHud: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] text-white/60">Spacing</span>
-              <div className="flex items-center space-x-0.5 rounded-full bg-white/[0.07] p-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="min-w-0 text-[10px] text-white/60 truncate">
+                {t('hud.spacing')}
+              </span>
+              <div className="flex min-w-0 max-w-full items-center space-x-0.5 rounded-full bg-white/[0.07] p-0.5">
                 {(['compact', 'standard', 'relaxed'] as WorkspaceLineSpacing[]).map((key) => (
                   <button
                     key={key}
                     type="button"
                     onClick={() => updateSettings({ lineSpacing: key })}
-                    aria-label={`Line spacing ${key}`}
+                    aria-label={t(SPACING_KEY_MAP[key])}
                     aria-pressed={(settings.lineSpacing || 'standard') === key}
-                    className={`h-5 rounded-full px-2 text-[10px] font-medium transition ${
+                    className={`h-5 max-w-[54px] truncate rounded-full px-1.5 text-[10px] font-medium transition ${
                       (settings.lineSpacing || 'standard') === key
                         ? 'bg-white/[0.2] text-white'
                         : 'text-white/55 hover:text-white'
                     }`}
                   >
-                    {SHORT_SPACING_LABELS[key]}
+                    {t(SPACING_KEY_MAP[key])}
                   </button>
                 ))}
               </div>
@@ -748,28 +756,28 @@ export const TeleprompterHud: React.FC = () => {
 
           {/* 5. Compact Switches */}
           <div className="glass-grouped-card rounded-xl divide-y divide-white/[0.06] px-2.5">
-            <div className="flex items-center justify-between py-1.5">
-              <span className="text-[10px] text-white/80">Click-Through</span>
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <span className="text-[10px] text-white/80 truncate">{t('hud.clickThrough')}</span>
               <AppleSwitch
                 checked={settings.isClickThrough}
                 onChange={(next) => updateSettings({ isClickThrough: next })}
-                ariaLabel="Toggle Click-Through"
+                ariaLabel={t('hud.clickThrough')}
               />
             </div>
-            <div className="flex items-center justify-between py-1.5">
-              <span className="text-[10px] text-white/80">Speaker Tags</span>
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <span className="text-[10px] text-white/80 truncate">{t('hud.speakerTags')}</span>
               <AppleSwitch
                 checked={showSpeakers}
                 onChange={(next) => updateSettings({ showSpeakerLabels: next })}
-                ariaLabel="Toggle Speaker Tags"
+                ariaLabel={t('hud.speakerTags')}
               />
             </div>
-            <div className="flex items-center justify-between py-1.5">
-              <span className="text-[10px] text-white/80">Timestamps</span>
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <span className="text-[10px] text-white/80 truncate">{t('hud.timestamps')}</span>
               <AppleSwitch
                 checked={showTimes}
                 onChange={(next) => updateSettings({ showTimestamps: next })}
-                ariaLabel="Toggle Timestamps"
+                ariaLabel={t('hud.timestamps')}
               />
             </div>
           </div>
@@ -807,10 +815,10 @@ export const TeleprompterHud: React.FC = () => {
                   fontSize: `${Math.min(22, Math.max(13, settings.fontSizePx))}px`
                 }}
               >
-                Mini View ready
+                {t('hud.readyTitle')}
               </p>
               <p className="mt-1 text-xs text-white/45 max-w-[280px] leading-snug">
-                Original speech appears above and translation right below. Scroll up anytime to review full session history.
+                {t('hud.readyDesc')}
               </p>
             </div>
           </div>
@@ -897,10 +905,12 @@ export const TeleprompterHud: React.FC = () => {
                         {highlightCriticalEntities(line.translatedText)}
                       </div>
                     ) : line.isInterim ? (
-                      <div className="text-[0.82em] italic text-white/35">Listening...</div>
+                      <div className="text-[0.82em] italic text-white/35">
+                        {t('status.listening')}...
+                      </div>
                     ) : (
                       <div className="text-[0.82em] italic text-white/30">
-                        Translation unavailable
+                        {t('workspace.translationUnavailable')}
                       </div>
                     )}
                   </div>
@@ -925,12 +935,14 @@ export const TeleprompterHud: React.FC = () => {
             onClick={scrollToLatest}
             onMouseEnter={handleControlStripEnter}
             onMouseLeave={handleControlStripLeave}
-            aria-label="Jump to latest translation"
+            aria-label={t('workspace.jumpToLatest')}
             className="glass-capsule glass-control-hover flex items-center space-x-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium text-white shadow-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
           >
             <ArrowDownCircle className="h-3.5 w-3.5 text-accent-steel shrink-0" />
             <span className="whitespace-nowrap">
-              Jump to latest{unreadCount > 0 ? ` (${unreadCount} new)` : ''}
+              {unreadCount > 0
+                ? t('workspace.jumpToLatestNew', { count: unreadCount })
+                : t('workspace.jumpToLatest')}
             </span>
           </button>
         </div>

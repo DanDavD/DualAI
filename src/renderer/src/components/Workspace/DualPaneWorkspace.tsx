@@ -21,9 +21,10 @@ import {
   Search
 } from 'lucide-react'
 import { AudioRouteMode, OperatingMode } from '../../../../types/audio'
-import { DOMAIN_PRESETS } from '../../../../types/domain'
+import { DomainId } from '../../../../types/domain'
 import { SUPPORTED_LANGUAGES, SupportedLanguage } from '../../../../types/language'
 import { useSession } from '../../context/SessionContext'
+import { useI18n, UiMessageKey } from '../../i18n'
 
 import { SplitDivider } from './SplitDivider'
 import { UtteranceCard } from './UtteranceCard'
@@ -47,23 +48,31 @@ const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 36
 
 const EMPTY_STATE_ROUTES: Array<{
   id: AudioRouteMode
-  title: string
-  subtitle: string
+  titleKey: UiMessageKey
+  subtitleKey: UiMessageKey
   icon: React.ComponentType<{ className?: string; strokeWidth?: number }>
 }> = [
   {
     id: 'system',
-    title: 'System Audio',
-    subtitle: 'All meetings & calls',
+    titleKey: 'audio.systemLabel',
+    subtitleKey: 'audio.systemDetail',
     icon: Volume2
   },
   {
     id: 'app',
-    title: 'Single App',
-    subtitle: 'One call window',
+    titleKey: 'audio.appLabel',
+    subtitleKey: 'audio.appDetail',
     icon: AppWindow
   }
 ]
+
+const DOMAIN_SHORT_KEYS: Record<DomainId, UiMessageKey> = {
+  general: 'domain.generalShort',
+  medical: 'domain.medicalShort',
+  legal: 'domain.legalShort',
+  technical: 'domain.technicalShort',
+  business: 'domain.businessShort'
+}
 
 function getLanguageDisplay(code: string): string {
   const found = SUPPORTED_LANGUAGES.find((l) => l.code === code)
@@ -71,6 +80,7 @@ function getLanguageDisplay(code: string): string {
 }
 
 export const DualPaneWorkspace: React.FC = () => {
+  const { t } = useI18n()
   const {
     isAudioActive,
     isInitializingAudio,
@@ -600,17 +610,15 @@ export const DualPaneWorkspace: React.FC = () => {
       <button
         type="button"
         onClick={() => setFilterFlaggedOnly(!filterFlaggedOnly)}
-        className={`glass-control-hover flex items-center space-x-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+        className={`glass-control-hover flex items-center space-x-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-medium shrink-0 ${
           filterFlaggedOnly
             ? 'border-accent-amber/55 bg-accent-amber/20 text-accent-amber'
             : 'border-white/[0.1] bg-white/[0.05] text-white/65 hover:text-white'
         }`}
-        title="Filter feed to show only flagged items"
+        title={t('workspace.flagged')}
       >
-        <Filter className="h-3 w-3" />
-        <span>
-          {filterFlaggedOnly ? `Showing ${flaggedIds.size} Flagged` : `Flagged (${flaggedIds.size})`}
-        </span>
+        <Filter className="h-3 w-3 shrink-0" />
+        <span className="truncate">{t('workspace.flaggedCount', { count: flaggedIds.size })}</span>
       </button>
     ) : null
 
@@ -623,10 +631,12 @@ export const DualPaneWorkspace: React.FC = () => {
       {(pipelineErrorMessage || loopbackStatus === 'unavailable') && (
         <div
           role="alert"
-          className="mx-4 mt-3 flex items-center justify-between rounded-2xl border border-accent-crimson/35 bg-accent-crimson/12 backdrop-blur-xl px-4 py-2.5 text-xs text-white shrink-0 animate-glass-pop"
+          className="mx-4 mt-3 flex items-center justify-between gap-2 rounded-2xl border border-accent-crimson/35 bg-accent-crimson/12 backdrop-blur-xl px-4 py-2.5 text-xs text-white shrink-0 animate-glass-pop"
         >
-          <span className="truncate pr-3">
-            <strong className="text-accent-crimson font-semibold mr-2">Audio Notice:</strong>
+          <span className="truncate pr-3 min-w-0">
+            <strong className="text-accent-crimson font-semibold mr-2">
+              {t('workspace.audioNotice')}
+            </strong>
             {pipelineErrorMessage || loopbackStatusMessage}
           </span>
           <button
@@ -634,7 +644,7 @@ export const DualPaneWorkspace: React.FC = () => {
             onClick={openSettingsModal}
             className="glass-control-hover shrink-0 rounded-full border border-accent-crimson/45 bg-white/[0.08] px-3 py-1 text-[11px] font-medium text-white"
           >
-            Audio Settings
+            {t('workspace.audioSettings')}
           </button>
         </div>
       )}
@@ -646,32 +656,32 @@ export const DualPaneWorkspace: React.FC = () => {
             <>
               <div
                 style={{ width: `${splitRatio}%` }}
-                className={`flex h-full items-center space-x-2 border-r ${dividerBorderClass} px-6`}
+                className={`flex h-full items-center space-x-2 border-r ${dividerBorderClass} px-6 min-w-0`}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-accent-steel shrink-0" />
                 <span className="text-[11px] font-medium text-white/50 tracking-wide truncate">
-                  Original
+                  {t('workspace.original')}
                 </span>
               </div>
               <div
                 style={{ width: `${100 - splitRatio}%` }}
-                className="flex h-full items-center justify-between px-6"
+                className="flex h-full items-center justify-between gap-2 px-6 min-w-0"
               >
                 <div className="flex items-center space-x-2 min-w-0">
                   <span className="h-1.5 w-1.5 rounded-full bg-accent-emerald shrink-0" />
                   <span className="text-[11px] font-medium text-white/50 tracking-wide truncate">
-                    Translation
+                    {t('workspace.translation')}
                   </span>
                 </div>
                 {renderFlagFilterPill()}
               </div>
             </>
           ) : (
-            <div className="flex h-full w-full items-center justify-between px-5 sm:px-6">
+            <div className="flex h-full w-full items-center justify-between gap-2 px-5 sm:px-6 min-w-0">
               <div className="flex items-center space-x-2 min-w-0">
                 <span className="h-1.5 w-1.5 rounded-full bg-accent-steel shrink-0" />
                 <span className="text-[11px] font-medium text-white/50 tracking-wide truncate">
-                  Original {'->'} Translation
+                  {t('workspace.original')} {'->'} {t('workspace.translation')}
                 </span>
               </div>
               {renderFlagFilterPill()}
@@ -719,14 +729,14 @@ export const DualPaneWorkspace: React.FC = () => {
                         />
                         <span className="font-medium tracking-tight">
                           {isInitializingAudio
-                            ? 'Connecting...'
+                            ? t('status.initializing')
                             : isSystemAudioMuted
-                              ? 'Call Audio Paused'
-                              : 'Listening...'}
+                              ? t('workspace.callAudioPaused')
+                              : `${t('status.listening')}...`}
                         </span>
                       </div>
                       <p className="mt-3 max-w-sm text-xs leading-relaxed text-white/38">
-                        Spoken paragraphs appear here separated automatically by speaker.
+                        {t('workspace.listeningPrompt')}
                       </p>
                     </div>
 
@@ -736,11 +746,8 @@ export const DualPaneWorkspace: React.FC = () => {
                     >
                       <div className="inline-flex w-fit items-center space-x-2 rounded-full border border-white/[0.06] bg-white/[0.025] px-3.5 py-2 text-xs text-white/45">
                         <span className="h-1.5 w-1.5 rounded-full bg-accent-emerald/75 animate-pulse" />
-                        <span>Translation ready</span>
+                        <span>{t('workspace.translationReady')}</span>
                       </div>
-                      <p className="mt-3 max-w-sm text-xs leading-relaxed text-white/32">
-                        Real-time translations stream alongside each speaker turn.
-                      </p>
                     </div>
                   </div>
                 ) : (
@@ -758,14 +765,14 @@ export const DualPaneWorkspace: React.FC = () => {
                       />
                       <span className="font-medium tracking-tight">
                         {isInitializingAudio
-                          ? 'Connecting...'
+                          ? t('status.initializing')
                           : isSystemAudioMuted
-                            ? 'Call Audio Paused'
-                            : 'Listening...'}
+                            ? t('workspace.callAudioPaused')
+                            : `${t('status.listening')}...`}
                       </span>
                     </div>
                     <p className="mt-3 max-w-sm text-xs leading-relaxed text-white/38">
-                      Original speech and translations will stack here separated by speaker.
+                      {t('workspace.listeningPrompt')}
                     </p>
                   </div>
                 )
@@ -1193,8 +1200,8 @@ export const DualPaneWorkspace: React.FC = () => {
                     <div className="glass-capsule-subtle inline-flex items-center space-x-1 rounded-full p-1 text-[11px] font-medium text-white/75 shadow-sm">
                       {/* Source Language Picker Trigger */}
                       <GlassTooltip
-                        label="Source Language"
-                        description="Click to select source spoken language"
+                        label={t('language.source')}
+                        description={t('language.currently', { language: sourceDisplayName })}
                         disabled={Boolean(heroPicker)}
                       >
                         <button
@@ -1217,8 +1224,7 @@ export const DualPaneWorkspace: React.FC = () => {
 
                       {/* Symmetrical Language Swap Button */}
                       <GlassTooltip
-                        label="Swap Languages"
-                        description="Reverse source and target languages"
+                        label={t('language.swap')}
                         shortcut="Cmd+Shift+S"
                         disabled={Boolean(heroPicker)}
                       >
@@ -1228,7 +1234,7 @@ export const DualPaneWorkspace: React.FC = () => {
                             setSwapRotation((prev) => prev + 180)
                             swapLanguages()
                           }}
-                          aria-label="Swap active languages"
+                          aria-label={t('language.swap')}
                           className="glass-control-hover flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-accent-steel hover:bg-white/[0.08] hover:text-white focus:outline-none"
                         >
                           {operatingMode === 'conversation' ? (
@@ -1255,8 +1261,8 @@ export const DualPaneWorkspace: React.FC = () => {
 
                       {/* Target Language Picker Trigger */}
                       <GlassTooltip
-                        label="Target Language"
-                        description="Click to select target translation language"
+                        label={t('language.target')}
+                        description={t('language.currently', { language: targetDisplayName })}
                         disabled={Boolean(heroPicker)}
                       >
                         <button
@@ -1281,16 +1287,18 @@ export const DualPaneWorkspace: React.FC = () => {
 
                       {/* Domain Topic Trigger -> Opens Settings to Interpretation Tab */}
                       <GlassTooltip
-                        label="Specialized Domain"
-                        description="Click to open Settings and tune specialized vocabulary"
+                        label={t('mode.topicLabel')}
+                        description={t('settings.specializedField')}
                         disabled={Boolean(heroPicker)}
                       >
                         <button
                           type="button"
                           onClick={() => openSettingsModal('interpretation')}
-                          className="glass-control-hover flex items-center space-x-1 rounded-full px-2.5 py-1 text-white/60 hover:text-white hover:bg-white/[0.08] focus:outline-none"
+                          className="glass-control-hover flex max-w-[110px] items-center space-x-1 rounded-full px-2.5 py-1 text-white/60 hover:text-white hover:bg-white/[0.08] focus:outline-none"
                         >
-                          <span>{(DOMAIN_PRESETS[domainId]?.label || 'General').split('/')[0].trim()}</span>
+                          <span className="truncate">
+                            {t(DOMAIN_SHORT_KEYS[domainId] ?? 'domain.generalShort')}
+                          </span>
                         </button>
                       </GlassTooltip>
                     </div>
@@ -1312,9 +1320,9 @@ export const DualPaneWorkspace: React.FC = () => {
                             type="text"
                             value={heroSearch}
                             onChange={(e) => setHeroSearch(e.target.value)}
-                            placeholder={`Search ${SUPPORTED_LANGUAGES.length} ${
-                              heroPicker === 'source' ? 'source' : 'target'
-                            } languages...`}
+                            placeholder={t('language.searchPlaceholder', {
+                              count: SUPPORTED_LANGUAGES.length
+                            })}
                             className="h-8 w-full rounded-full border border-white/[0.09] bg-white/[0.06] pl-8 pr-3 text-xs text-white placeholder:text-white/35 focus:border-accent-steel/70 focus:bg-white/[0.09] focus:outline-none transition"
                           />
                         </div>
@@ -1322,7 +1330,7 @@ export const DualPaneWorkspace: React.FC = () => {
                         <div className="max-h-60 overflow-y-auto space-y-0.5 pr-1">
                           {filteredHeroLanguages.length === 0 ? (
                             <div className="py-5 text-center text-xs text-white/40">
-                              No languages found
+                              {t('language.noResults')}
                             </div>
                           ) : (
                             filteredHeroLanguages.map((lang: SupportedLanguage) => {
@@ -1372,35 +1380,41 @@ export const DualPaneWorkspace: React.FC = () => {
                   </div>
 
                   <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-white">
-                    Ready to interpret
+                    {t('workspace.readyTitle')}
                   </h1>
 
                   <p className="mx-auto max-w-md text-xs leading-relaxed text-white/50">
                     {operatingMode === 'conversation'
-                      ? `Listening to both ${sourceDisplayName} and ${targetDisplayName}. Choose your call audio source below and press Start.`
-                      : `Translating spoken ${sourceDisplayName} into ${targetDisplayName} in real time. Choose your call audio source below and press Start.`}
+                      ? t('workspace.readyDescTwoWay', {
+                          source: sourceDisplayName,
+                          target: targetDisplayName
+                        })
+                      : t('workspace.readyDescOneWay', {
+                          source: sourceDisplayName,
+                          target: targetDisplayName
+                        })}
                   </p>
                 </div>
 
                 {/* 2. Sliding Liquid Glass Mode Switcher */}
                 <div data-tour-id="hero-mode">
                   <GlassSegmentedControl<OperatingMode>
-                    ariaLabel="Interpretation Mode"
+                    ariaLabel={t('settings.interpretationMode')}
                     value={operatingMode}
                     onChange={setOperatingMode}
                     size="md"
                     options={[
                       {
                         id: 'translate',
-                        label: 'One-Way Translate',
+                        label: t('mode.oneWayFull'),
                         icon: ArrowRight,
-                        title: 'Translate one spoken language into your target language'
+                        title: t('mode.oneWayFull')
                       },
                       {
                         id: 'conversation',
-                        label: 'Two-Way Conversation',
+                        label: t('mode.twoWayFull'),
                         icon: ArrowRightLeft,
-                        title: 'Automatically translate back and forth between two speakers'
+                        title: t('mode.twoWayFull')
                       }
                     ]}
                   />
@@ -1410,7 +1424,7 @@ export const DualPaneWorkspace: React.FC = () => {
                 <div
                   data-tour-id="hero-audio-source"
                   role="radiogroup"
-                  aria-label="Choose your call audio source"
+                  aria-label={t('audio.sourceTitle')}
                   className="grid w-full max-w-md grid-cols-2 gap-3"
                 >
                   {EMPTY_STATE_ROUTES.map((option, idx) => {
@@ -1462,12 +1476,12 @@ export const DualPaneWorkspace: React.FC = () => {
                           )}
                         </div>
 
-                        <div className="mt-4 space-y-0.5">
-                          <div className="text-[13px] font-semibold tracking-tight text-white leading-tight">
-                            {option.title}
+                        <div className="mt-4 space-y-0.5 min-w-0 w-full">
+                          <div className="text-[13px] font-semibold tracking-tight text-white leading-tight truncate">
+                            {t(option.titleKey)}
                           </div>
-                          <div className="text-[11px] text-white/45 leading-snug">
-                            {option.subtitle}
+                          <div className="text-[11px] text-white/45 leading-snug truncate">
+                            {t(option.subtitleKey)}
                           </div>
                         </div>
                       </button>
@@ -1481,19 +1495,19 @@ export const DualPaneWorkspace: React.FC = () => {
                     <kbd className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-white/60">
                       SPACE
                     </kbd>
-                    <span>Mute Mic</span>
+                    <span>{t('toolbar.muteMic')}</span>
                   </span>
                   <span className="flex items-center space-x-1.5">
                     <kbd className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-white/60">
                       {formatPlatformShortcut('CommandOrControl+Shift+S')}
                     </kbd>
-                    <span>Swap languages</span>
+                    <span>{t('language.swap')}</span>
                   </span>
                   <span className="flex items-center space-x-1.5">
                     <kbd className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-white/60">
                       {formatPlatformShortcut('CommandOrControl+Shift+H')}
                     </kbd>
-                    <span>Mini View</span>
+                    <span>{t('toolbar.miniView')}</span>
                   </span>
                 </div>
               </div>
@@ -1534,7 +1548,9 @@ export const DualPaneWorkspace: React.FC = () => {
                 <ArrowDownCircle className="h-3.5 w-3.5 text-accent-steel" strokeWidth={1.85} />
               )}
               <span>
-                Jump to latest{unreadCount > 0 ? ` (${unreadCount} new)` : ''}
+                {unreadCount > 0
+                  ? t('workspace.jumpToLatestNew', { count: unreadCount })
+                  : t('workspace.jumpToLatest')}
               </span>
             </button>
           </div>

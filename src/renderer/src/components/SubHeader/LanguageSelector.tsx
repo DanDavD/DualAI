@@ -1,10 +1,11 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react'
 import { ChevronDown, Search, Check } from 'lucide-react'
 import { SUPPORTED_LANGUAGES, SupportedLanguage } from '../../../../types/language'
+import { useI18n } from '../../i18n'
 import { GlassTooltip } from '../UI/GlassTooltip'
 
 interface LanguageSelectorProps {
-  label: 'Source Language' | 'Target Language'
+  label: string
   selectedCode: string
   onSelectLanguage: (code: string) => void
   compact?: boolean
@@ -16,6 +17,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
   onSelectLanguage,
   compact = false
 }) => {
+  const { t } = useI18n()
   const [isOpen, setIsOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [focusedIndex, setFocusedIndex] = useState(0)
@@ -101,7 +103,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
     <div className="relative" ref={dropdownRef}>
       <GlassTooltip
         label={label}
-        description={`Currently ${currentLanguage.displayName}`}
+        description={t('language.currently', { language: currentLanguage.displayName })}
         disabled={isOpen}
       >
         <button
@@ -144,7 +146,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
           role="listbox"
           tabIndex={-1}
           className={`glass-sheet animate-glass-pop absolute top-10 z-50 w-[292px] max-w-[calc(100vw-24px)] rounded-[20px] p-2 outline-none ${
-            label === 'Source Language'
+            label === 'Source Language' || label === t('language.source')
               ? 'left-0 xl:left-1/2 xl:-translate-x-1/2'
               : 'right-0 sm:left-1/2 sm:right-auto sm:-translate-x-1/2'
           }`}
@@ -164,7 +166,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
                 setFocusedIndex(0)
               }}
               onKeyDown={handleKeyDown}
-              placeholder={`Search ${SUPPORTED_LANGUAGES.length} languages...`}
+              placeholder={t('language.searchPlaceholder', { count: SUPPORTED_LANGUAGES.length })}
               className="h-8 w-full rounded-full border border-white/[0.09] bg-white/[0.06] pl-8 pr-3 text-xs text-white placeholder:text-white/35 focus:border-accent-steel/70 focus:bg-white/[0.09] focus:outline-none transition"
             />
           </div>
@@ -172,7 +174,7 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
           {/* Scrollable 2-Line Language List (Zero Truncation Overlap) */}
           <div ref={listContainerRef} className="max-h-64 overflow-y-auto space-y-0.5 pr-1">
             {filteredLanguages.length === 0 ? (
-              <div className="py-5 text-center text-xs text-white/40">No languages found</div>
+              <div className="py-5 text-center text-xs text-white/40">{t('language.noResults')}</div>
             ) : (
               filteredLanguages.map((lang: SupportedLanguage, idx: number) => {
                 const isSelected = lang.code === selectedCode

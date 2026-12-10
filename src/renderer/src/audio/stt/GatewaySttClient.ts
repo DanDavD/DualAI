@@ -370,8 +370,12 @@ export class GatewaySttClient {
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null
   private speechStartTimestamp: number = 0
   private currentUtteranceId: string = ''
+  private static readonly CONCURRENCY_RETRY_DELAYS_MS: readonly number[] = [250, 500]
   private isManuallyClosed: boolean = false
-  private allowConcurrencyRetryOnce: boolean = false
+  private concurrencyRetriesRemaining: number = 0
+  private concurrencyRetryAttempt: number = 0
+  private shouldSendReplaceParam: boolean = false
+  private concurrencyErrorEmittedForSocket: boolean = false
   private reconnectAudioQueue: ArrayBuffer[] = []
   private pendingFinalizeOnOpen: boolean = false
   private pendingPauseOnOpen: boolean = false
@@ -431,7 +435,9 @@ export class GatewaySttClient {
     }
 
     if (options?.isReplacingSession) {
-      this.allowConcurrencyRetryOnce = true
+      this.shouldSendReplaceParam = true
+      this.concurrencyRetriesRemaining = GatewaySttClient.CONCURRENCY_RETRY_DELAYS_MS.length
+      this.concurrencyRetryAttempt = 0
     }
 
     if (!this.accessToken) {
@@ -441,6 +447,7 @@ export class GatewaySttClient {
     }
 
     this.isManuallyClosed = false
+    this.concurrencyErrorEmittedForSocket = false
     this.updateState(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting')
 
     try {
@@ -456,7 +463,7 @@ export class GatewaySttClient {
         channel: this.channelId,
         route: this.channelId === 'channel_a' ? 'mic' : 'system'
       })
-      if (this.allowConcurrencyRetryOnce || this.reconnectAttempts > 0) {
+      if (this.shouldSendReplaceParam || this.reconnectAttempts > 0) {
         queryParams.set('replace', '1')
       }
       if (this.config.glossaryTerms && this.config.glossaryTerms.length > 0) {
@@ -470,7 +477,10 @@ export class GatewaySttClient {
 
       this.socket.onopen = () => {
         this.reconnectAttempts = 0
-        this.allowConcurrencyRetryOnce = false
+        // Do NOT clear concurrencyRetriesRemaining or shouldSendReplaceParam here:
+        // onopen fires immediately on HTTP 101 before the Gateway finishes async quota
+        // lookup & slot acquisition, so any 4003 close frame arrives AFTER onopen.
+        // They are cleared once the authoritative dualai_quota handshake arrives.
         this.updateState('connected')
         this.startKeepalive()
         this.flushPendingReconnectAudioAndControl()
@@ -512,23 +522,37 @@ export class GatewaySttClient {
           return
         }
         if (event.code === 4003) {
-          // During intentional mid-session reconnects (language/mode/domain switch), the new WS
-          // upgrade can beat the prior socket's close frame across the network — retry once after 350ms.
-          if (this.allowConcurrencyRetryOnce) {
-            this.allowConcurrencyRetryOnce = false
+          // During rapid Stop -> Start or intentional mid-session reconnects (language/mode/domain switch),
+          // the new WS upgrade can briefly race a closing socket across the network — retry with replace=1
+          // (250ms, then 500ms) and suppress false errors until retries are exhausted.
+          if (this.concurrencyRetriesRemaining > 0) {
+            const delayMs =
+              GatewaySttClient.CONCURRENCY_RETRY_DELAYS_MS[this.concurrencyRetryAttempt] ?? 500
+            this.concurrencyRetriesRemaining -= 1
+            this.concurrencyRetryAttempt += 1
+            this.shouldSendReplaceParam = true
             this.updateState('reconnecting', 'Switching session...')
             this.clearReconnectTimer()
-            this.reconnectTimer = setTimeout(() => this.connect(), 350)
+            this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null
+              if (!this.isManuallyClosed) {
+                this.connect()
+              }
+            }, delayMs)
             return
           }
+          this.shouldSendReplaceParam = false
           this.clearPendingReconnectQueue()
-          this.updateState('error', 'Concurrent session limit reached')
-          this.callbacks.onConcurrencyLimit?.(
-            'Maximum concurrent sessions active on your account.'
-          )
-          this.callbacks.onError(
-            new Error('Maximum concurrent sessions active on your account.')
-          )
+          if (!this.concurrencyErrorEmittedForSocket) {
+            this.concurrencyErrorEmittedForSocket = true
+            this.updateState('error', 'Concurrent session limit reached')
+            this.callbacks.onConcurrencyLimit?.(
+              'Maximum concurrent sessions active on your account.'
+            )
+            this.callbacks.onError(
+              new Error('Maximum concurrent sessions active on your account.')
+            )
+          }
           return
         }
 
@@ -672,6 +696,10 @@ export class GatewaySttClient {
       }
 
       if (data.type === 'dualai_quota') {
+        // Authoritative Gateway confirmation that this connection acquired the active session slot.
+        this.concurrencyRetriesRemaining = 0
+        this.concurrencyRetryAttempt = 0
+        this.shouldSendReplaceParam = false
         if (data.provider === 'soniox-stt') {
           this.activeProvider = 'soniox-stt'
           this.sonioxAssembler.updateConfig({ translationMode: 'none' })
@@ -706,18 +734,21 @@ export class GatewaySttClient {
           return
         }
         if (data.code === 'CONCURRENCY_LIMIT') {
-          // P0-4: During intentional mid-session reconnects (Translate <-> Two-Way Conversation,
-          // language, or domain switch), the server sends this text frame just before closing
-          // with 4003. Suppress the false error so onclose(4003) runs its seamless 350ms retry.
-          if (this.allowConcurrencyRetryOnce) {
+          // During rapid Stop -> Start or intentional mid-session reconnects (Translate <-> Two-Way
+          // Conversation, language, or domain switch), the server sends this text frame just before
+          // closing with 4003. Suppress the false error while concurrency retries remain.
+          if (this.concurrencyRetriesRemaining > 0) {
             this.updateState('reconnecting', 'Switching session...')
             return
           }
-          this.updateState('error', 'Concurrent session limit reached')
-          this.callbacks.onConcurrencyLimit?.(
-            data.message || 'Maximum concurrent sessions active on your account.'
-          )
-          this.callbacks.onError(new Error(data.message || 'Concurrent session limit reached'))
+          if (!this.concurrencyErrorEmittedForSocket) {
+            this.concurrencyErrorEmittedForSocket = true
+            this.updateState('error', 'Concurrent session limit reached')
+            this.callbacks.onConcurrencyLimit?.(
+              data.message || 'Maximum concurrent sessions active on your account.'
+            )
+            this.callbacks.onError(new Error(data.message || 'Concurrent session limit reached'))
+          }
           return
         }
         if (data.code === 'QUOTA_EXHAUSTED') {
@@ -876,6 +907,9 @@ export class GatewaySttClient {
     if (this.isManuallyClosed) return
 
     this.reconnectAttempts++
+    this.shouldSendReplaceParam = true
+    this.concurrencyRetriesRemaining = GatewaySttClient.CONCURRENCY_RETRY_DELAYS_MS.length
+    this.concurrencyRetryAttempt = 0
     // Never permanently give up on transient network/Supabase outages during an active live session:
     // drop stale buffered audio once past reconnectMaxAttempts to bound memory, then continue capped 5s retries.
     if (this.reconnectAttempts > this.config.reconnectMaxAttempts) {
@@ -958,6 +992,10 @@ export class GatewaySttClient {
 
   public disconnect(options?: { flushActiveTurn?: boolean }): void {
     this.isManuallyClosed = true
+    this.concurrencyRetriesRemaining = 0
+    this.concurrencyRetryAttempt = 0
+    this.shouldSendReplaceParam = false
+    this.concurrencyErrorEmittedForSocket = false
     this.clearReconnectTimer()
     this.stopKeepalive()
     this.clearPendingReconnectQueue()

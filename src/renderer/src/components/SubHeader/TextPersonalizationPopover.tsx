@@ -13,6 +13,7 @@ import { Type, RotateCcw, Minus, Plus } from 'lucide-react'
 import { SUPPORTED_LANGUAGES } from '../../../../types/language'
 import { WorkspaceLineSpacing } from '../../../../types/settings'
 import { useSession } from '../../context/SessionContext'
+import { useI18n, UiMessageKey } from '../../i18n'
 import {
   CONVERSATION_COLOR_PRESETS,
   LINE_SPACING_METRICS,
@@ -28,7 +29,14 @@ function getNativeLanguageLabel(code: string): string {
   return found ? found.nativeName : code.toUpperCase()
 }
 
+const SPACING_KEY_MAP: Record<WorkspaceLineSpacing, UiMessageKey> = {
+  compact: 'workspace.spacingCompact',
+  standard: 'workspace.spacingStandard',
+  relaxed: 'workspace.spacingRelaxed'
+}
+
 export const TextPersonalizationPopover: React.FC = () => {
+  const { t } = useI18n()
   const {
     sourceLang,
     targetLang,
@@ -72,8 +80,8 @@ export const TextPersonalizationPopover: React.FC = () => {
   return (
     <div ref={containerRef} className="relative" data-tour-id="typography">
       <GlassTooltip
-        label="Text & Colors"
-        description={`Font, size (${fontSizePx}px), spacing & language colors`}
+        label={t('workspace.textColors')}
+        description={`${t('workspace.textSize')}: ${fontSizePx}px`}
         disabled={isOpen}
       >
         <button
@@ -82,7 +90,7 @@ export const TextPersonalizationPopover: React.FC = () => {
           onClick={() => setIsOpen((prev) => !prev)}
           aria-expanded={isOpen}
           aria-haspopup="dialog"
-          aria-label="Text and Color Personalization"
+          aria-label={t('workspace.textColors')}
           className={`glass-control-hover flex h-7 items-center space-x-1 rounded-full px-2 text-[11px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 ${
             isOpen ? 'bg-white/[0.15] text-white' : 'text-white/75 hover:text-white'
           }`}
@@ -97,31 +105,33 @@ export const TextPersonalizationPopover: React.FC = () => {
       {isOpen && (
         <div
           role="dialog"
-          aria-label="Typography and Conversation Colors"
+          aria-label={t('workspace.textColors')}
           className="glass-sheet animate-glass-pop absolute right-0 top-10 z-50 w-[318px] rounded-[22px] p-4 text-xs text-text-primary space-y-4"
         >
           {/* Header */}
-          <div className="flex items-center justify-between pb-1">
-            <div>
-              <h3 className="text-[13px] font-semibold tracking-tight text-white">
-                Typography & Colors
+          <div className="flex items-center justify-between gap-2 pb-1">
+            <div className="min-w-0">
+              <h3 className="text-[13px] font-semibold tracking-tight text-white truncate">
+                {t('workspace.textColors')}
               </h3>
-              <p className="text-[10px] text-white/45">Synced live with workspace and HUD</p>
+              <p className="text-[10px] text-white/45 truncate">
+                {t('settings.readingTitle')}
+              </p>
             </div>
             <button
               type="button"
               onClick={resetWorkspaceDisplaySettings}
-              className="glass-control-hover flex items-center space-x-1 rounded-full bg-white/[0.07] border border-white/[0.09] px-2.5 py-1 text-[10px] font-medium text-white/75 hover:text-white"
-              title="Reset text and color defaults"
+              className="glass-control-hover shrink-0 flex items-center space-x-1 rounded-full bg-white/[0.07] border border-white/[0.09] px-2.5 py-1 text-[10px] font-medium text-white/75 hover:text-white"
+              title={t('common.resetDefaults')}
             >
-              <RotateCcw className="h-3 w-3" />
-              <span>Reset</span>
+              <RotateCcw className="h-3 w-3 shrink-0" />
+              <span>{t('common.reset')}</span>
             </button>
           </div>
 
           {/* 1. Font Family */}
           <div className="space-y-1.5">
-            <div className="text-[11px] font-medium text-white/55">Font Family</div>
+            <div className="text-[11px] font-medium text-white/55">{t('workspace.fontFamily')}</div>
             <div className="grid grid-cols-2 gap-1.5">
               {WORKSPACE_FONT_OPTIONS.map((opt) => {
                 const active = fontFamily === opt.id
@@ -156,9 +166,11 @@ export const TextPersonalizationPopover: React.FC = () => {
 
           {/* 2. Font Size */}
           <div className="glass-grouped-card rounded-2xl p-3 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-white/70">Text Size</span>
-              <div className="flex items-center space-x-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-white/70 truncate">
+                {t('workspace.textSize')}
+              </span>
+              <div className="flex items-center space-x-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() =>
@@ -167,7 +179,7 @@ export const TextPersonalizationPopover: React.FC = () => {
                     })
                   }
                   disabled={fontSizePx <= MIN_WORKSPACE_FONT_SIZE_PX}
-                  aria-label="Decrease font size"
+                  aria-label={`${t('workspace.textSize')} -`}
                   className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full bg-white/[0.08] text-white/80 disabled:opacity-30"
                 >
                   <Minus className="h-3 w-3" />
@@ -183,7 +195,7 @@ export const TextPersonalizationPopover: React.FC = () => {
                     })
                   }
                   disabled={fontSizePx >= MAX_WORKSPACE_FONT_SIZE_PX}
-                  aria-label="Increase font size"
+                  aria-label={`${t('workspace.textSize')} +`}
                   className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full bg-white/[0.08] text-white/80 disabled:opacity-30"
                 >
                   <Plus className="h-3 w-3" />
@@ -199,30 +211,33 @@ export const TextPersonalizationPopover: React.FC = () => {
               onChange={(e) =>
                 updateWorkspaceDisplaySettings({ fontSizePx: parseInt(e.target.value, 10) })
               }
-              aria-label="Workspace font size slider"
+              aria-label={t('workspace.textSize')}
               className="apple-slider w-full"
             />
           </div>
 
           {/* 3. Line Spacing */}
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-white/55">Line Spacing</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 text-[11px] font-medium text-white/55 truncate">
+              {t('workspace.lineSpacing')}
+            </span>
             <GlassSegmentedControl<WorkspaceLineSpacing>
-              ariaLabel="Line Spacing"
+              ariaLabel={t('workspace.lineSpacing')}
               value={lineSpacing}
               onChange={(val) => updateWorkspaceDisplaySettings({ lineSpacing: val })}
               options={(Object.keys(LINE_SPACING_METRICS) as WorkspaceLineSpacing[]).map((key) => ({
                 id: key,
-                label: LINE_SPACING_METRICS[key].label
+                label: t(SPACING_KEY_MAP[key])
               }))}
             />
           </div>
 
           {/* 4. Conversation Colors per Language */}
           <div className="glass-grouped-card rounded-2xl p-3 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-white/75">Conversation Colors</span>
-              <span className="text-[10px] text-white/40">1 color per language</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-white/75 truncate">
+                {t('workspace.conversationColors')}
+              </span>
             </div>
 
             {/* Source Language Color */}

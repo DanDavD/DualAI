@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client'
 import './assets/main.css'
 import App from './App'
 import { TeleprompterHud } from './components/Hud/TeleprompterHud'
+import { I18nProvider } from './i18n'
 
 const isHudView =
   typeof window !== 'undefined' &&
@@ -11,6 +12,6 @@ const isHudView =
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
-    {isHudView ? <TeleprompterHud /> : <App />}
+    <I18nProvider>{isHudView ? <TeleprompterHud /> : <App />}</I18nProvider>
   </React.StrictMode>
 )

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import { BillingPlan, PlanId } from '../../../../types/account'
 import { useSession } from '../../context/SessionContext'
+import { useI18n } from '../../i18n'
 import {
   cancelActiveOAuthSignIn,
   isSupabaseAuthEnabled,
@@ -70,9 +71,12 @@ function getInitials(email?: string): string {
 }
 
 export const AccountPlanModal: React.FC = () => {
+  const { t } = useI18n()
   const {
     isAccountModalOpen,
     closeAccountModal,
+    isAuthHydrating,
+    authDisplayHint,
     authSession,
     accountQuota,
     accountSubscription,
@@ -233,6 +237,8 @@ export const AccountPlanModal: React.FC = () => {
   if (!isAccountModalOpen) return null
 
   const supabaseEnabled = isSupabaseAuthEnabled()
+  const isRestoringSession = isAuthHydrating && !authSession
+  const displayEmail = authSession?.user?.email ?? (isAuthHydrating ? authDisplayHint?.email : undefined)
   const isHydratingQuota = Boolean(authSession && !accountQuota)
   const remainingSec = accountQuota?.remainingSeconds ?? 0
   const activePlanMeta = availablePlans.find((p) => p.id === accountQuota?.planId)
@@ -246,7 +252,7 @@ export const AccountPlanModal: React.FC = () => {
     ? 0
     : Math.min(100, Math.max(0, Math.round((remainingSec / allocatedSec) * 100)))
   const isUnverifiedSession = Boolean(authSession && authSession.user.emailVerified === false)
-  const initials = getInitials(authSession?.user?.email)
+  const initials = getInitials(displayEmail)
 
   const switchAuthView = (nextMode: AccountAuthView) => {
     setAuthMode(nextMode)
@@ -331,6 +337,10 @@ export const AccountPlanModal: React.FC = () => {
     setCheckoutError(null)
     setCheckoutNotice(null)
 
+    if (isRestoringSession) {
+      setCheckoutError('Restoring your account session. Please wait a moment.')
+      return
+    }
     if (!authSession) {
       setSection('account')
       setErrorMessage('Sign in or create a free account first to choose a plan.')
@@ -588,9 +598,9 @@ export const AccountPlanModal: React.FC = () => {
         }`}
       >
         {/* Clean Top Navigation Bar */}
-        <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
+        <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-5 py-3.5">
           <GlassSegmentedControl<ModalSection>
-            ariaLabel="Account or Plans view"
+            ariaLabel={t('header.account')}
             value={section}
             onChange={(next) => {
               setSection(next)
@@ -599,16 +609,20 @@ export const AccountPlanModal: React.FC = () => {
               setCheckoutError(null)
             }}
             options={[
-              { id: 'account', label: authSession ? 'Account' : 'Sign In' },
-              { id: 'plans', label: 'Plans & Pricing' }
+              {
+                id: 'account',
+                label:
+                  authSession || isRestoringSession ? t('header.account') : t('header.signIn')
+              },
+              { id: 'plans', label: t('account.tabPlans') }
             ]}
           />
 
           <button
             type="button"
             onClick={handleCloseModal}
-            aria-label="Close Account Modal"
-            className="glass-control-hover flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.07] text-white/60 hover:text-white"
+            aria-label={t('common.close')}
+            className="glass-control-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-white/60 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
           >
             <X className="h-4 w-4" />
           </button>
@@ -617,23 +631,19 @@ export const AccountPlanModal: React.FC = () => {
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6">
           {/* Status Alerts */}
-          {isQuotaExhausted && (
+          {!isRestoringSession && isQuotaExhausted && (
             <div
               role="alert"
               className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-accent-crimson/40 bg-accent-crimson/12 px-4 py-3 text-xs text-accent-crimson"
             >
-              <span>
-                {accountQuota?.subscriptionStatus === 'canceled'
-                  ? 'Your subscription has ended. Upgrade to continue interpreting.'
-                  : 'You have used all your available hours for this cycle.'}
-              </span>
+              <span>{t('account.quotaExhausted')}</span>
               {!isPlansView && (
                 <button
                   type="button"
                   onClick={() => setSection('plans')}
                   className="shrink-0 rounded-full bg-accent-crimson px-3 py-1 text-[11px] font-semibold text-white"
                 >
-                  Upgrade
+                  {t('account.upgrade')}
                 </button>
               )}
             </div>
@@ -646,7 +656,7 @@ export const AccountPlanModal: React.FC = () => {
             >
               <span className="flex items-center space-x-2">
                 <MailCheck className="h-4 w-4 shrink-0" />
-                <span>Verify your email to activate your free hour.</span>
+                <span>{t('account.verifyEmail')}</span>
               </span>
               <button
                 type="button"
@@ -654,7 +664,7 @@ export const AccountPlanModal: React.FC = () => {
                 onClick={() => void handleResendVerification(authSession.user.email)}
                 className="glass-control-hover rounded-full border border-accent-amber/50 bg-white/[0.08] px-3 py-1 text-[11px] font-medium text-white disabled:opacity-50"
               >
-                Resend Verification
+                {t('common.refresh')}
               </button>
             </div>
           )}
@@ -663,37 +673,84 @@ export const AccountPlanModal: React.FC = () => {
            * VIEW 1: CLEAN APPLE-STYLE SIGN IN / ACCOUNT PROFILE
            * ================================================================ */}
           {!isPlansView ? (
-            !authSession ? (
+            isRestoringSession ? (
+              <div
+                role="status"
+                aria-live="polite"
+                aria-busy={true}
+                aria-label="Restoring account session"
+                className="space-y-5 py-6"
+              >
+                <div className="flex flex-col items-center text-center space-y-3">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-800/80 text-lg font-semibold text-zinc-200">
+                    {initials ? (
+                      initials
+                    ) : (
+                      <RefreshCw className="h-5 w-5 animate-spin text-zinc-400" aria-hidden="true" />
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-center space-x-2">
+                      {initials && (
+                        <RefreshCw
+                          className="h-3.5 w-3.5 animate-spin text-zinc-400"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <h2 className="text-sm font-semibold tracking-tight text-zinc-100">
+                        {t('status.restoringSession')}
+                      </h2>
+                    </div>
+                    <p className="text-xs text-zinc-400">
+                      {displayEmail
+                        ? `Verifying session for ${displayEmail}`
+                        : 'Checking your encrypted session'}
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  aria-hidden="true"
+                  className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="h-2.5 w-24 rounded-full bg-zinc-800 animate-pulse" />
+                    <span className="h-3.5 w-14 rounded-full bg-zinc-800 animate-pulse" />
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-zinc-800 animate-pulse" />
+                  <div className="flex items-center justify-between">
+                    <span className="h-2 w-32 rounded-full bg-zinc-800 animate-pulse" />
+                    <span className="h-2 w-12 rounded-full bg-zinc-800 animate-pulse" />
+                  </div>
+                </div>
+              </div>
+            ) : !authSession ? (
               <div className="space-y-5 py-1">
                 {/* Clean Editorial Heading (Zero Logo Clutter) */}
                 <div className="text-center space-y-1">
                   <h2 className="text-[20px] font-semibold tracking-tight text-white">
                     {authMode === 'signup'
-                      ? 'Create your account'
+                      ? t('account.signUpTitle')
                       : authMode === 'reset'
-                        ? 'Reset your password'
-                        : 'Sign in to DualAI'}
+                        ? t('account.resetTitle')
+                        : t('account.signInTitle')}
                   </h2>
                   <p className="text-xs text-white/50">
-                    {authMode === 'signup'
-                      ? 'Includes 1 free hour of live translation right away.'
-                      : authMode === 'reset'
-                        ? 'We will send a password reset link to your inbox.'
-                        : 'Sync your translation hours and settings automatically.'}
+                    {t('header.signInTrialDesc')}
                   </p>
                 </div>
 
                 {/* Top Liquid Glass Sign In / Sign Up Switcher */}
                 {authMode !== 'reset' && (
                   <GlassSegmentedControl<'signin' | 'signup'>
-                    ariaLabel="Sign in or sign up"
+                    ariaLabel={t('header.signIn')}
                     value={authMode}
                     onChange={switchAuthView}
                     size="md"
                     fullWidth
                     options={[
-                      { id: 'signin', label: 'Sign In' },
-                      { id: 'signup', label: 'Sign Up' }
+                      { id: 'signin', label: t('header.signIn') },
+                      { id: 'signup', label: t('account.signUp') }
                     ]}
                   />
                 )}
@@ -705,15 +762,13 @@ export const AccountPlanModal: React.FC = () => {
                       type="button"
                       disabled={isSubmitting || Boolean(oauthLoading)}
                       onClick={() => void handleOAuthSignIn('google')}
-                      className="glass-control-hover flex h-11 w-full items-center justify-center space-x-2.5 rounded-full border border-white/[0.12] bg-white/[0.06] text-[13px] font-medium tracking-tight text-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] hover:border-white/[0.18] hover:bg-white/[0.1] disabled:opacity-55"
+                      className="glass-control-hover flex h-11 w-full items-center justify-center space-x-2.5 rounded-full border border-white/[0.12] bg-white/[0.06] px-4 text-[13px] font-medium tracking-tight text-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] hover:border-white/[0.18] hover:bg-white/[0.1] disabled:opacity-55"
                     >
                       <GoogleGlyph className="h-4 w-4 shrink-0" />
-                      <span>
+                      <span className="truncate">
                         {oauthLoading === 'google'
-                          ? 'Continue in browser...'
-                          : authMode === 'signup'
-                            ? 'Sign up with Google'
-                            : 'Sign in with Google'}
+                          ? t('account.pleaseWait')
+                          : t('account.continueWithGoogle')}
                       </span>
                     </button>
 
@@ -727,7 +782,7 @@ export const AccountPlanModal: React.FC = () => {
                           }}
                           className="text-[11px] font-medium text-white/45 hover:text-white transition"
                         >
-                          Cancel browser sign-in
+                          {t('common.cancel')}
                         </button>
                       </div>
                     )}
@@ -735,7 +790,9 @@ export const AccountPlanModal: React.FC = () => {
                     {/* Hairline Separator */}
                     <div className="flex items-center gap-3 pt-1.5">
                       <div className="h-px flex-1 bg-white/[0.08]" />
-                      <span className="text-[11px] font-medium text-white/40">or</span>
+                      <span className="text-[11px] font-medium text-white/40">
+                        {t('account.or')}
+                      </span>
                       <div className="h-px flex-1 bg-white/[0.08]" />
                     </div>
                   </div>
@@ -753,10 +810,10 @@ export const AccountPlanModal: React.FC = () => {
                         type="email"
                         required
                         autoComplete="email"
-                        aria-label="Email"
+                        aria-label={t('account.email')}
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="Email"
+                        placeholder={t('account.email')}
                         className="h-11 w-full rounded-2xl border border-white/[0.1] bg-white/[0.055] pl-10 pr-3.5 text-sm text-white placeholder:text-white/35 outline-none focus:border-accent-steel/80 focus:bg-white/[0.09] transition"
                       />
                     </div>
@@ -771,17 +828,17 @@ export const AccountPlanModal: React.FC = () => {
                           type={showPassword ? 'text' : 'password'}
                           required={supabaseEnabled}
                           autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
-                          aria-label="Password"
+                          aria-label={t('account.password')}
                           minLength={supabaseEnabled ? 8 : undefined}
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
-                          placeholder={authMode === 'signup' ? 'Password (min. 8 characters)' : 'Password'}
+                          placeholder={t('account.password')}
                           className="h-11 w-full rounded-2xl border border-white/[0.1] bg-white/[0.055] pl-10 pr-10 text-sm text-white placeholder:text-white/35 outline-none focus:border-accent-steel/80 focus:bg-white/[0.09] transition"
                         />
                         <button
                           type="button"
                           onClick={() => setShowPassword((prev) => !prev)}
-                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          aria-label={t('account.password')}
                           className="absolute right-2.5 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full text-white/40 hover:bg-white/[0.08] hover:text-white/80 transition"
                         >
                           {showPassword ? (
@@ -801,7 +858,7 @@ export const AccountPlanModal: React.FC = () => {
                         onClick={() => switchAuthView('reset')}
                         className="text-[11px] font-medium text-white/50 hover:text-white transition"
                       >
-                        Forgot password?
+                        {t('account.forgotPassword')}
                       </button>
                     </div>
                   )}
@@ -819,7 +876,7 @@ export const AccountPlanModal: React.FC = () => {
                           onClick={() => void handleResendVerification(pendingVerificationEmail)}
                           className="rounded-full bg-white/[0.1] px-3 py-1 text-[11px] font-medium text-white"
                         >
-                          Resend
+                          {t('common.refresh')}
                         </button>
                       )}
                     </div>
@@ -837,41 +894,41 @@ export const AccountPlanModal: React.FC = () => {
                   <button
                     type="submit"
                     disabled={isSubmitting || Boolean(oauthLoading)}
-                    className="glass-cta-start h-11 w-full rounded-full text-sm font-semibold disabled:opacity-45"
+                    className="glass-cta-start h-11 w-full rounded-full px-4 text-sm font-semibold truncate disabled:opacity-45"
                   >
                     {isSubmitting
-                      ? 'Please wait...'
+                      ? t('account.pleaseWait')
                       : authMode === 'signup'
-                        ? 'Create Free Account'
+                        ? t('account.createFreeAccount')
                         : authMode === 'reset'
-                          ? 'Send Reset Link'
-                          : 'Sign In'}
+                          ? t('account.sendResetLink')
+                          : t('header.signIn')}
                   </button>
                 </form>
 
                 {/* Subtle Bottom Navigation */}
-                <div className="flex items-center justify-between border-t border-white/[0.07] pt-3.5 text-xs">
+                <div className="flex items-center justify-between gap-2 border-t border-white/[0.07] pt-3.5 text-xs">
                   {authMode === 'reset' ? (
                     <button
                       type="button"
                       onClick={() => switchAuthView('signin')}
-                      className="text-white/50 hover:text-white transition"
+                      className="text-white/50 hover:text-white transition truncate"
                     >
-                      Back to Sign In
+                      {t('account.backToSignIn')}
                     </button>
                   ) : (
-                    <span className="text-[11px] text-white/40">
-                      {authMode === 'signup' ? '1-hour free trial included' : 'Zero-data retention'}
+                    <span className="text-[11px] text-white/40 truncate">
+                      {t('settings.tabPrivacy')}
                     </span>
                   )}
 
                   <button
                     type="button"
                     onClick={() => setSection('plans')}
-                    className="flex items-center space-x-1 font-medium text-accent-steel hover:text-blue-400 transition"
+                    className="flex shrink-0 items-center space-x-1 font-medium text-accent-steel hover:text-blue-400 transition"
                   >
-                    <span>See plans</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <span>{t('account.tabPlans')}</span>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0" />
                   </button>
                 </div>
               </div>
@@ -949,7 +1006,7 @@ export const AccountPlanModal: React.FC = () => {
                       onClick={() => void handleUndoCancelSubscription()}
                       className="glass-control-hover shrink-0 rounded-full border border-accent-amber/45 bg-white/[0.1] px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50"
                     >
-                      {isUpdatingSubscription ? 'Saving...' : 'Keep Subscription'}
+                      {isUpdatingSubscription ? t('account.pleaseWait') : t('account.keepSubscription')}
                     </button>
                   </div>
                 )}
@@ -977,9 +1034,11 @@ export const AccountPlanModal: React.FC = () => {
 
                 {/* Clean Remaining Time Card */}
                 <div className="glass-grouped-card rounded-2xl p-4 space-y-2.5">
-                  <div className="flex items-baseline justify-between">
-                    <span className="text-xs text-white/55">Time remaining</span>
-                    <span className="text-base font-semibold tabular-nums text-white">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-xs text-white/55 truncate">
+                      {t('account.timeRemaining')}
+                    </span>
+                    <span className="text-base font-semibold tabular-nums text-white shrink-0">
                       {isHydratingQuota
                         ? '--'
                         : remainingHours > 0
@@ -995,24 +1054,24 @@ export const AccountPlanModal: React.FC = () => {
                       style={{ width: `${remainingPct}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-white/40">
-                    <span>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-white/40">
+                    <span className="truncate">
                       {isScheduledToCancel && formattedScheduledDate
-                        ? `${remainingPct}% left · Ends ${formattedScheduledDate}`
+                        ? `${remainingPct}% · ${formattedScheduledDate}`
                         : formattedNextBilledDate && !isScheduledToCancel
-                          ? `${remainingPct}% left · Renews ${formattedNextBilledDate}`
-                          : `${remainingPct}% left in current cycle`}
+                          ? `${remainingPct}% · ${formattedNextBilledDate}`
+                          : `${remainingPct}%`}
                     </span>
                     <button
                       type="button"
                       disabled={isRefreshingAccount}
                       onClick={() => void handleManualRefreshAccount()}
-                      className="flex items-center space-x-1 text-white/65 hover:text-white transition disabled:opacity-50"
+                      className="flex shrink-0 items-center space-x-1 text-white/65 hover:text-white transition disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${isRefreshingAccount ? 'animate-spin' : ''}`}
                       />
-                      <span>{isRefreshingAccount ? 'Syncing...' : 'Refresh'}</span>
+                      <span>{t('common.refresh')}</span>
                     </button>
                   </div>
                 </div>
@@ -1052,7 +1111,7 @@ export const AccountPlanModal: React.FC = () => {
                         onClick={() => setShowCancelConfirm(false)}
                         className="glass-control-hover rounded-full border border-white/[0.1] bg-white/[0.06] px-3.5 py-1.5 text-[11px] font-medium text-white/80 hover:text-white"
                       >
-                        Keep Plan
+                        {t('account.keepSubscription')}
                       </button>
                       <button
                         type="button"
@@ -1060,7 +1119,9 @@ export const AccountPlanModal: React.FC = () => {
                         onClick={() => void handleConfirmCancelSubscription()}
                         className="glass-cta-stop rounded-full px-3.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
                       >
-                        {isUpdatingSubscription ? 'Canceling...' : 'Confirm Cancellation'}
+                        {isUpdatingSubscription
+                          ? t('account.pleaseWait')
+                          : t('account.cancelSubscription')}
                       </button>
                     </div>
                   </div>
@@ -1070,20 +1131,22 @@ export const AccountPlanModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setSection('plans')}
-                    className="glass-cta-start flex h-10 w-full items-center justify-center space-x-2 rounded-full text-sm font-semibold"
+                    className="glass-cta-start flex h-10 w-full items-center justify-center space-x-2 rounded-full px-4 text-sm font-semibold"
                   >
-                    <Sparkles className="h-4 w-4" />
-                    <span>Upgrade or Add Hours</span>
+                    <Sparkles className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{t('account.upgradeAddHours')}</span>
                   </button>
 
                   <button
                     type="button"
                     disabled={isOpeningPortal}
                     onClick={() => void handleOpenCustomerPortal()}
-                    className="glass-control-hover flex h-9 w-full items-center justify-center space-x-1.5 rounded-full border border-white/[0.09] bg-white/[0.04] text-xs font-medium text-white/80 hover:text-white disabled:opacity-50"
+                    className="glass-control-hover flex h-9 w-full items-center justify-center space-x-1.5 rounded-full border border-white/[0.09] bg-white/[0.04] px-4 text-xs font-medium text-white/80 hover:text-white disabled:opacity-50"
                   >
-                    <CreditCard className="h-3.5 w-3.5" />
-                    <span>{isOpeningPortal ? 'Opening Portal...' : 'Manage Billing & Invoices'}</span>
+                    <CreditCard className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      {isOpeningPortal ? t('account.pleaseWait') : t('account.manageBilling')}
+                    </span>
                   </button>
 
                   {hasActiveSubscription && !isScheduledToCancel && !showCancelConfirm && (
@@ -1094,19 +1157,19 @@ export const AccountPlanModal: React.FC = () => {
                         setStatusNotice(null)
                         setShowCancelConfirm(true)
                       }}
-                      className="glass-control-hover flex h-9 w-full items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.03] text-xs font-medium text-white/55 hover:border-accent-crimson/35 hover:text-accent-crimson"
+                      className="glass-control-hover flex h-9 w-full items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.03] px-4 text-xs font-medium text-white/55 hover:border-accent-crimson/35 hover:text-accent-crimson"
                     >
-                      Cancel Subscription
+                      <span className="truncate">{t('account.cancelSubscription')}</span>
                     </button>
                   )}
 
                   <button
                     type="button"
                     onClick={() => void signOutAccount()}
-                    className="glass-control-hover flex h-9 w-full items-center justify-center space-x-1.5 rounded-full border border-white/[0.09] bg-white/[0.04] text-xs font-medium text-white/65 hover:text-accent-crimson"
+                    className="glass-control-hover flex h-9 w-full items-center justify-center space-x-1.5 rounded-full border border-white/[0.09] bg-white/[0.04] px-4 text-xs font-medium text-white/65 hover:text-accent-crimson"
                   >
-                    <LogOut className="h-3.5 w-3.5" />
-                    <span>Sign Out</span>
+                    <LogOut className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{t('account.signOut')}</span>
                   </button>
                 </div>
               </div>
@@ -1161,11 +1224,9 @@ export const AccountPlanModal: React.FC = () => {
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <div>
                   <h2 className="text-lg font-semibold tracking-tight text-white">
-                    Simple, transparent plans
+                    {t('account.plansTitle')}
                   </h2>
-                  <p className="mt-0.5 text-xs text-white/50">
-                    Every plan includes 60+ languages, speaker detection, and the floating teleprompter.
-                  </p>
+                  <p className="mt-0.5 text-xs text-white/50">{t('account.plansSubtitle')}</p>
                 </div>
               </div>
 
@@ -1199,15 +1260,17 @@ export const AccountPlanModal: React.FC = () => {
                       }`}
                     >
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-semibold text-white">{cleanName}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-white truncate">
+                            {cleanName}
+                          </span>
                           {isPopular ? (
-                            <span className="rounded-full bg-accent-steel px-2 py-0.5 text-[10px] font-semibold text-white">
-                              Popular
+                            <span className="shrink-0 rounded-full bg-accent-steel px-2 py-0.5 text-[10px] font-semibold text-white">
+                              {t('account.popular')}
                             </span>
                           ) : isCurrent ? (
-                            <span className="rounded-full bg-accent-emerald/20 px-2 py-0.5 text-[10px] font-medium text-accent-emerald">
-                              Current
+                            <span className="shrink-0 rounded-full bg-accent-emerald/20 px-2 py-0.5 text-[10px] font-medium text-accent-emerald">
+                              {t('account.currentPlan')}
                             </span>
                           ) : null}
                         </div>
@@ -1220,7 +1283,9 @@ export const AccountPlanModal: React.FC = () => {
                               : `$${plan.monthlyPriceUsd.toFixed(2)}`}
                           </span>
                           {plan.monthlyPriceUsd > 0 && (
-                            <span className="text-[11px] text-white/45">/ month</span>
+                            <span className="text-[11px] text-white/45">
+                              {t('account.perMonth')}
+                            </span>
                           )}
                         </div>
 
@@ -1232,47 +1297,45 @@ export const AccountPlanModal: React.FC = () => {
                             <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
                             <span className="font-medium text-white">
                               {plan.isUnlimitedFairUse
-                                ? 'Unlimited hours*'
-                                : plan.id === 'free_tier'
-                                  ? '1 hour included'
-                                  : `${hours} hours / month`}
+                                ? t('account.unlimitedHours')
+                                : t('account.hoursPerMonth', { hours })}
                             </span>
                           </li>
                           <li className="flex items-center space-x-2">
                             <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
-                            <span>60+ live languages</span>
+                            <span>60+ languages</span>
                           </li>
                           <li className="flex items-center space-x-2">
                             <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
-                            <span>Multi-speaker & HUD</span>
+                            <span>{t('settings.floatingTeleprompter')}</span>
                           </li>
                         </ul>
                       </div>
 
                       <div className="pt-5">
                         {plan.id === 'free_tier' ? (
-                          <div className="flex h-9 w-full items-center justify-center rounded-full border border-white/[0.09] bg-white/[0.04] text-[11px] font-medium text-white/50">
-                            {isCurrent ? 'Active Plan' : 'Included Free'}
+                          <div className="flex h-9 w-full items-center justify-center rounded-full border border-white/[0.09] bg-white/[0.04] px-3 text-[11px] font-medium text-white/50 truncate">
+                            {isCurrent ? t('account.currentPlan') : 'Free'}
                           </div>
                         ) : hasActiveSubscription &&
                           !isScheduledToCancel &&
                           accountSubscription?.planId === plan.id ? (
-                          <div className="flex h-9 w-full items-center justify-center rounded-full border border-accent-emerald/35 bg-accent-emerald/12 text-[11px] font-semibold text-accent-emerald">
-                            Current Plan
+                          <div className="flex h-9 w-full items-center justify-center rounded-full border border-accent-emerald/35 bg-accent-emerald/12 px-3 text-[11px] font-semibold text-accent-emerald truncate">
+                            {t('account.currentPlan')}
                           </div>
                         ) : (
                           <button
                             type="button"
-                            disabled={isCheckoutLoading}
+                            disabled={isCheckoutLoading || isRestoringSession}
                             onClick={() => handleOpenPlanCheckoutStep(plan.id)}
-                            className={`flex h-9 w-full items-center justify-center space-x-1.5 rounded-full text-xs font-semibold disabled:opacity-50 ${
+                            className={`flex h-9 w-full items-center justify-center space-x-1.5 rounded-full px-3 text-xs font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70 disabled:opacity-50 ${
                               isPopular
                                 ? 'glass-cta-start'
                                 : 'glass-control-hover border border-white/[0.14] bg-white/[0.1] text-white hover:bg-white/[0.18]'
                             }`}
                           >
-                            <span>Upgrade</span>
-                            <ArrowRight className="h-3.5 w-3.5 opacity-80" />
+                            <span className="truncate">{t('account.upgrade')}</span>
+                            <ArrowRight className="h-3.5 w-3.5 shrink-0 opacity-80" />
                           </button>
                         )}
                       </div>
@@ -1293,7 +1356,7 @@ export const AccountPlanModal: React.FC = () => {
                     onClick={() => void refreshAccountQuota({ syncBilling: true })}
                     className="rounded-full bg-white/[0.1] px-3 py-1 text-[11px] font-medium text-white"
                   >
-                    Refresh Balance
+                    {t('common.refresh')}
                   </button>
                 </div>
               )}
@@ -1308,7 +1371,7 @@ export const AccountPlanModal: React.FC = () => {
               )}
 
               <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] text-white/40 pt-2">
-                <span>* Unlimited covers fair-use single-user interpretation.</span>
+                <span>* {t('account.unlimitedHours')}</span>
                 <span className="opacity-40">•</span>
                 <a
                   href="https://dualai.universalaisync.com/terms"
@@ -1316,7 +1379,7 @@ export const AccountPlanModal: React.FC = () => {
                   rel="noreferrer"
                   className="hover:text-white/80 transition-colors underline"
                 >
-                  Terms
+                  {t('account.terms')}
                 </a>
                 <span className="opacity-40">•</span>
                 <a
@@ -1325,7 +1388,7 @@ export const AccountPlanModal: React.FC = () => {
                   rel="noreferrer"
                   className="hover:text-white/80 transition-colors underline"
                 >
-                  Privacy
+                  {t('account.privacy')}
                 </a>
                 <span className="opacity-40">•</span>
                 <a
@@ -1334,7 +1397,7 @@ export const AccountPlanModal: React.FC = () => {
                   rel="noreferrer"
                   className="hover:text-white/80 transition-colors underline"
                 >
-                  Refunds
+                  {t('account.refunds')}
                 </a>
               </div>
             </div>

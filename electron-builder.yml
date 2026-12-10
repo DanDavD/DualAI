@@ -10,10 +10,13 @@ copyright: Copyright (c) 2026 Universal AI Sync
 
 directories:
   output: dist
+  buildResources: build
 
 files:
   - out/**/*
   - package.json
+  - "!build/**"
+  - "!store-assets/**"
   - "!server/**"
   - "!scripts/**"
   - "!docs/**"
@@ -37,6 +40,7 @@ publish:
   repo: DualAI
 
 mac:
+  icon: build/icon.icns
   category: public.app-category.productivity
   hardenedRuntime: true
   gatekeeperAssess: false
@@ -66,6 +70,7 @@ dmg:
       path: /Applications
 
 win:
+  icon: build/icon.ico
   artifactName: DualAI-${version}-${arch}-setup.${ext}
   requestedExecutionLevel: asInvoker
   target:

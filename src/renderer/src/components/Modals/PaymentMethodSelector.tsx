@@ -21,6 +21,7 @@ import {
   Zap
 } from 'lucide-react'
 import { BillingPlan } from '../../../../types/account'
+import { useI18n } from '../../i18n'
 
 export type PreferredPaymentMethod = 'google_pay' | 'apple_pay' | 'paypal' | 'card'
 
@@ -94,36 +95,40 @@ export const CardMark: React.FC<{ className?: string }> = ({ className = 'h-4' }
  * Compact Apple Liquid Glass trust bar displayed directly in the Plans view
  * so users immediately see Google Pay, Apple Pay, PayPal, and Card support.
  */
-export const PaymentTrustStrip: React.FC = () => (
-  <div
-    className="glass-grouped-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5"
-    aria-label="Accepted payment methods"
-  >
-    <div className="flex items-center gap-2 text-[11px] text-white/70">
-      <ShieldCheck className="h-4 w-4 shrink-0 text-accent-emerald" strokeWidth={2} />
-      <span>
-        <span className="font-medium text-white/90">Fast, encrypted checkout</span>
-        <span className="mx-1.5 text-white/30">·</span>
-        <span>Cancel anytime in 1 click</span>
-      </span>
-    </div>
+export const PaymentTrustStrip: React.FC = () => {
+  const { t } = useI18n()
+  return (
+    <div
+      role="region"
+      className="glass-grouped-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5"
+      aria-label={t('account.encryptedCheckout')}
+    >
+      <div className="flex items-center gap-2 text-[11px] text-white/70">
+        <ShieldCheck className="h-4 w-4 shrink-0 text-accent-emerald" strokeWidth={2} />
+        <span>
+          <span className="font-medium text-white/90">{t('account.encryptedCheckout')}</span>
+          <span className="mx-1.5 text-white/30">·</span>
+          <span>{t('account.cancelAnytime')}</span>
+        </span>
+      </div>
 
-    <div className="flex flex-wrap items-center gap-1.5">
-      <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
-        <GooglePayMark />
-      </span>
-      <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
-        <ApplePayMark />
-      </span>
-      <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
-        <PayPalMark />
-      </span>
-      <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
-        <CardMark />
-      </span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
+          <GooglePayMark />
+        </span>
+        <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
+          <ApplePayMark />
+        </span>
+        <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
+          <PayPalMark />
+        </span>
+        <span className="inline-flex h-6 items-center rounded-full border border-white/[0.11] bg-white/[0.06] px-2.5">
+          <CardMark />
+        </span>
+      </div>
     </div>
-  </div>
-)
+  )
+}
 
 interface PaymentMethodOption {
   id: PreferredPaymentMethod
@@ -192,6 +197,7 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
   onConfirmCheckout,
   onRefreshBalance
 }) => {
+  const { t } = useI18n()
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const hours = Math.round(plan.includedSeconds / 3600)
   const priceLabel = `$${plan.monthlyPriceUsd.toFixed(2)}`
@@ -233,12 +239,12 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
           className="glass-control-hover inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-white/80 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/80 disabled:opacity-50"
         >
           <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-          <span>Back to Plans</span>
+          <span>{t('account.backToPlans')}</span>
         </button>
 
         <div className="inline-flex items-center gap-1.5 rounded-full border border-accent-emerald/30 bg-accent-emerald/10 px-3 py-1 text-[11px] font-medium text-accent-emerald">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={2.1} />
-          <span>256-bit SSL Encrypted Checkout</span>
+          <span>{t('account.encryptedCheckout')}</span>
         </div>
       </div>
 
@@ -249,12 +255,12 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
           <div className="glass-grouped-card flex h-full flex-col justify-between rounded-[22px] p-5 space-y-4">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium uppercase tracking-wider text-white/45">
-                  Order Summary
+                <span className="text-[11px] font-medium uppercase tracking-wider text-white/45 truncate">
+                  {t('account.orderSummary')}
                 </span>
                 {plan.id === 'pro_plus_70h' && (
-                  <span className="rounded-full bg-accent-steel px-2 py-0.5 text-[10px] font-semibold text-white">
-                    Popular
+                  <span className="shrink-0 rounded-full bg-accent-steel px-2 py-0.5 text-[10px] font-semibold text-white">
+                    {t('account.popular')}
                   </span>
                 )}
               </div>
@@ -267,7 +273,7 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
                   <span className="text-3xl font-bold tracking-tight tabular-nums text-white">
                     {priceLabel}
                   </span>
-                  <span className="text-xs text-white/45">/ month</span>
+                  <span className="text-xs text-white/45">{t('account.perMonth')}</span>
                 </div>
               </div>
 
@@ -277,20 +283,14 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
                 <li className="flex items-center gap-2">
                   <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
                   <span className="font-medium text-white">
-                    {plan.isUnlimitedFairUse ? 'Unlimited monthly hours*' : `${hours} hours / month`}
+                    {plan.isUnlimitedFairUse
+                      ? t('account.unlimitedHours')
+                      : t('account.hoursPerMonth', { hours })}
                   </span>
                 </li>
                 <li className="flex items-center gap-2">
                   <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
-                  <span>Instant hour activation upon payment</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
-                  <span>60+ languages, speaker detection & HUD</span>
-                </li>
-                <li className="flex items-center gap-2">
-                  <Check className="h-3.5 w-3.5 shrink-0 text-accent-emerald" strokeWidth={2.2} />
-                  <span>Cancel anytime in 1 click from Account</span>
+                  <span>{t('account.cancelAnytime')}</span>
                 </li>
               </ul>
             </div>
@@ -321,10 +321,7 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
           ) : (
             <div className="space-y-3">
               <div className="space-y-0.5">
-                <h4 className="text-sm font-semibold text-white">Choose how you want to pay</h4>
-                <p className="text-[11px] text-white/50">
-                  Select your preferred method — no extra fees, instant activation.
-                </p>
+                <h4 className="text-sm font-semibold text-white">{t('account.choosePayment')}</h4>
               </div>
 
               <div
@@ -413,13 +410,13 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
               className="animate-glass-pop flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-accent-emerald/40 bg-accent-emerald/12 px-4 py-3 text-xs text-accent-emerald"
             >
               <span>{checkoutNotice}</span>
-              <button
-                type="button"
-                onClick={onRefreshBalance}
-                className="glass-control-hover rounded-full bg-white/[0.12] px-3 py-1 text-[11px] font-medium text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/80"
-              >
-                Refresh Balance
-              </button>
+                <button
+                  type="button"
+                  onClick={onRefreshBalance}
+                  className="glass-control-hover rounded-full bg-white/[0.12] px-3 py-1 text-[11px] font-medium text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/80"
+                >
+                  {t('common.refresh')}
+                </button>
             </div>
           )}
 
@@ -473,12 +470,10 @@ export const CheckoutPaymentStep: React.FC<CheckoutPaymentStepProps> = ({
             <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 pt-1 text-[11px] text-white/40">
               <span className="inline-flex items-center gap-1">
                 <Lock className="h-3 w-3" />
-                <span>Encrypted payment</span>
+                <span>{t('account.encryptedCheckout')}</span>
               </span>
               <span className="opacity-40">·</span>
-              <span>No card details stored by DualAI</span>
-              <span className="opacity-40">·</span>
-              <span>Cancel anytime</span>
+              <span>{t('account.cancelAnytime')}</span>
             </div>
           </div>
         </div>

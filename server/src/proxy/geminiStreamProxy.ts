@@ -39,7 +39,7 @@ export interface TranslateProxyPayload {
 }
 
 const STT_REPAIR_GUIDANCE =
-  'The input comes from live speech-to-text and may contain phonetic mishearings, stray punctuation, or spelled-out letters. Silently infer intended meaning while preserving every conditional, negation, proper name, and spelled-out letter sequence. CRITICAL: Always translate ALL surrounding words into the target language; never merely clean up or echo the source text. Output ONLY the clean plain-text translation without quotes, markdown, or labels.'
+  'The input comes from live speech-to-text and may contain phonetic mishearings, stray punctuation, or spelled-out letters. Silently infer intended meaning and render natural, idiomatic phrasing in the target language (translate meaning, not word-for-word literal calques; smoothly omit spoken filler disfluencies like um/uh/er unless clinically or legally meaningful) while preserving every conditional, negation, proper name, and spelled-out letter sequence. Translate ALL translatable words into the target language; never merely echo translatable source sentences. If the input consists solely of proper names, spelled-out letters (e.g., K-A-T-H-L-E-E-N), numbers, or codes, output it verbatim ONCE and stop immediately. Continue seamlessly from CONTEXT or RECENT DIALOGUE CONTEXT without repeating prior clauses. NEVER add meta-commentary, explanations, or prefixes such as "Se traduce como:", "La traducción es:", "Translates as:", or "Final answer:". Output ONLY the clean plain-text translation without quotes, markdown, or labels.'
 
 const LANGUAGE_DISPLAY_NAMES: Record<string, string> = {
   af: 'Afrikaans',
@@ -340,6 +340,544 @@ export function resolveEffectiveTranslationDirection(params: {
   }
 }
 
+const PROPER_NAME_PARTICLES = new Set([
+  'de', 'del', 'da', 'das', 'do', 'dos', 'di', 'du', 'la', 'las', 'le', 'les',
+  'van', 'von', 'der', 'den', 'bin', 'ibn', 'al'
+])
+
+function isCapitalizedProperNounOnly(text: string): boolean {
+  const withoutSpellings = text.replace(SPELLED_SEQUENCE_REGEX, ' ')
+  const rawWords = withoutSpellings.match(/\p{L}[\p{L}'’]*/gu) || []
+  const words = rawWords.filter((w) => w.replace(/['’]/g, '').length >= 2)
+  if (words.length === 0) return false
+  let titleCaseCount = 0
+  let particleCount = 0
+  for (const word of words) {
+    const isTitleCase = /^\p{Lu}[\p{L}'’]*\p{Ll}[\p{L}'’]*$/u.test(word)
+    const isShortCredential = /^\p{Lu}{2,3}$/u.test(word)
+    if (isTitleCase) {
+      titleCaseCount += 1
+    } else if (PROPER_NAME_PARTICLES.has(word.toLowerCase())) {
+      particleCount += 1
+    } else if (!isShortCredential) {
+      return false
+    }
+  }
+  if (particleCount > 0 && titleCaseCount <= particleCount) {
+    return false
+  }
+  return titleCaseCount >= Math.min(2, words.length)
+}
+
+const NON_LATIN_TARGET_LANGS = new Set([
+  'ar', 'be', 'bn', 'bg', 'zh', 'el', 'gu', 'he', 'hi', 'ja', 'kn', 'kk',
+  'ko', 'mk', 'ml', 'mr', 'fa', 'pa', 'ru', 'sr', 'ta', 'te', 'th', 'uk', 'ur'
+])
+
+/**
+ * Returns true when an utterance contains ONLY numbers, spelled-out hyphenated/multi-letter
+ * sequences, alphanumeric codes, and punctuation (zero translatable prose words, zero diacritic
+ * single-letter words like "É"/"È", zero isolated single-letter spoken words like "¿Y?"/"I?",
+ * and zero non-Latin script). Bypasses the LLM in 0ms for zero latency and zero hallucination risk.
+ */
+export function isPureNonTranslatableUtterance(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (NON_LATIN_SCRIPT_REGEX.test(trimmed)) return false
+
+  const withoutSpellings = trimmed.replace(SPELLED_SEQUENCE_REGEX, ' ')
+  const hasHyphenatedSpelling = withoutSpellings !== trimmed
+  const letterTokens = withoutSpellings.match(/\p{L}+/gu) || []
+
+  for (const tok of letterTokens) {
+    if (tok.length >= 2) return false
+    if (/[^\x00-\x7F]/.test(tok)) return false
+  }
+
+  const hasDigits = /\d/.test(trimmed)
+  if (letterTokens.length === 1 && !hasDigits && !hasHyphenatedSpelling) {
+    return false
+  }
+
+  return extractProseWords(trimmed).length === 0
+}
+
+/**
+ * Computes a proportional output token ceiling scaled to sourceText length and script density
+ * (for both non-Latin source text and non-Latin target languages) so short utterances cannot
+ * enter multi-hundred-token runaway degeneration loops while long or non-Latin translations
+ * retain generous output headroom.
+ */
+export function computeDynamicMaxTokens(
+  sourceText: string,
+  compactPrompt = false,
+  targetLang?: string
+): number {
+  const ceiling = compactPrompt ? 256 : 512
+  const trimmed = sourceText.trim()
+  const targetBase = normalizeBaseLangCode(targetLang)
+  const useNonLatinBudget =
+    NON_LATIN_SCRIPT_REGEX.test(trimmed) ||
+    (targetBase.length > 0 && NON_LATIN_TARGET_LANGS.has(targetBase))
+  const floor = useNonLatinBudget ? 64 : 48
+  const multiplier = useNonLatinBudget ? 2.0 : 0.75
+  const padding = useNonLatinBudget ? 48 : 32
+  const estimated = Math.ceil(trimmed.length * multiplier) + padding
+  return Math.max(floor, Math.min(ceiling, estimated))
+}
+
+export interface SanitizedTranslationResult {
+  text: string
+  modified: boolean
+  reason?: 'meta_commentary' | 'repetition_loop' | 'length_runaway'
+}
+
+// Strictly unambiguous LLM meta-translation labels that do not occur as ordinary clinical/legal prose
+const STRICT_META_COMMENTARY_CORE =
+  'se\\s+traduce(?:\\s+directamente)?\\s+como|' +
+  'la\\s+traducci[oó]n(?:\\s+(?:directa|final|literal))?\\s+es|' +
+  'traducci[oó]n\\s+(?:directa|final|literal)|' +
+  'traduce(?:\\s+directamente)?\\s+como|' +
+  'translates(?:\\s+directly)?\\s+as|' +
+  'the\\s+(?:direct\\s+|final\\s+|literal\\s+)?translation\\s+is|' +
+  '(?:direct|final|literal)\\s+translation'
+
+// Ambiguous prose phrases that can appear legitimately in clinical/legal speech with colons
+const AMBIGUOUS_META_COMMENTARY_CORE =
+  'la\\s+respuesta(?:\\s+final)?\\s+es|' +
+  'se\\s+mantiene(?:\\s+(?:igual|como))?|' +
+  'se\\s+conserva(?:\\s+(?:igual|como))?|' +
+  'se\\s+convierte(?:\\s+directamente)?\\s+en|' +
+  'final\\s+answer|' +
+  'traducci[oó]n|' +
+  'translation'
+
+const LEADING_STRICT_META_REGEX = new RegExp(
+  `^\\s*["'«“]?\\s*(?:${STRICT_META_COMMENTARY_CORE})\\s*:\\s*`,
+  'i'
+)
+const LEADING_FINAL_ANSWER_REGEX = /^\s*["'«“]?\s*final\s+answer\s*:\s*/i
+
+// Trailing meta-commentary MUST follow an explicit sentence/line boundary ([.!?\n;]) so mid-sentence
+// colons ("El diagnóstico se mantiene: hipertensión.") are never truncated.
+const TRAILING_STRICT_META_REGEX = new RegExp(
+  `([.!?\n;])[ \\t\\r\\n"'»”(\\[\\-*–—]*(?:${STRICT_META_COMMENTARY_CORE})\\s*:\\s*`,
+  'gi'
+)
+const TRAILING_AMBIGUOUS_META_REGEX = new RegExp(
+  `([.!?\n;])[ \\t\\r\\n"'»”(\\[\\-*–—]*(?:${AMBIGUOUS_META_COMMENTARY_CORE})\\s*:\\s*`,
+  'gi'
+)
+
+interface IndexedSegment {
+  raw: string
+  norm: string
+  start: number
+}
+
+interface IndexedToken {
+  norm: string
+  start: number
+}
+
+function normalizeForRepetition(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+}
+
+function extractIndexedSegments(text: string): IndexedSegment[] {
+  const segments: IndexedSegment[] = []
+  const regex = /[^.!?\n;]+(?:[.!?\n;]+|$)/g
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(text)) !== null) {
+    const raw = match[0]
+    const norm = normalizeForRepetition(raw)
+    if (norm.length > 0) {
+      segments.push({ raw, norm, start: match.index })
+    }
+  }
+  return segments
+}
+
+function extractIndexedTokens(text: string): IndexedToken[] {
+  const tokens: IndexedToken[] = []
+  const regex = /[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(text)) !== null) {
+    tokens.push({
+      norm: match[0].toLowerCase(),
+      start: match.index
+    })
+  }
+  return tokens
+}
+
+function getMaxSourceNgramRepeats(srcTokens: IndexedToken[], n: number): number {
+  if (srcTokens.length < n) return 1
+  const minGramLength = n === 1 ? 5 : 4
+  const counts = new Map<string, number>()
+  let maxCount = 1
+  for (let i = 0; i <= srcTokens.length - n; i++) {
+    let gram = srcTokens[i].norm
+    for (let j = 1; j < n; j++) {
+      gram += ` ${srcTokens[i + j].norm}`
+    }
+    if (gram.length < minGramLength) continue
+    const next = (counts.get(gram) || 0) + 1
+    counts.set(gram, next)
+    if (next > maxCount) maxCount = next
+  }
+  return maxCount
+}
+
+function isExactRepeatingCycle(
+  tokens: IndexedToken[],
+  start0: number,
+  start1: number,
+  start2: number
+): boolean {
+  const stride1 = start1 - start0
+  const stride2 = start2 - start1
+  if (stride1 <= 0 || stride1 !== stride2) return false
+  for (let offset = 0; offset < stride1; offset++) {
+    if (tokens[start0 + offset].norm !== tokens[start1 + offset].norm) {
+      return false
+    }
+  }
+  return true
+}
+
+function doesFollowingEchoPreceding(
+  sourceText: string,
+  prefix: string,
+  following: string
+): boolean {
+  const followingTokens = extractIndexedTokens(following)
+    .map((t) => t.norm)
+    .filter((t) => t.length >= 2)
+    .slice(0, 14)
+  if (followingTokens.length === 0) return false
+
+  const knownTokens = new Set<string>()
+  for (const tok of extractIndexedTokens(prefix)) {
+    if (tok.norm.length >= 2) knownTokens.add(tok.norm)
+  }
+  for (const tok of extractIndexedTokens(sourceText)) {
+    if (tok.norm.length >= 2) knownTokens.add(tok.norm)
+  }
+
+  let sharedCount = 0
+  let hasLongSharedToken = false
+  for (const tok of followingTokens) {
+    if (knownTokens.has(tok)) {
+      sharedCount += 1
+      if (tok.length >= 6 || tok.includes('-')) {
+        hasLongSharedToken = true
+      }
+    }
+  }
+
+  if (sharedCount >= 2) return true
+  if (followingTokens.length <= 2 && sharedCount >= 1 && hasLongSharedToken) return true
+  return false
+}
+
+function stripLeadingMetaPrefixes(
+  sourceText: string,
+  text: string
+): { text: string; stripped: boolean } {
+  let working = text
+  let stripped = false
+  const sourceHasColon = sourceText.includes(':')
+
+  for (let i = 0; i < 4; i++) {
+    const strictMatch = LEADING_STRICT_META_REGEX.exec(working)
+    if (strictMatch) {
+      working = working.slice(strictMatch[0].length).trimStart()
+      stripped = true
+      continue
+    }
+    if (!sourceHasColon) {
+      const finalAnswerMatch = LEADING_FINAL_ANSWER_REGEX.exec(working)
+      if (finalAnswerMatch) {
+        working = working.slice(finalAnswerMatch[0].length).trimStart()
+        stripped = true
+        continue
+      }
+    }
+    break
+  }
+
+  return { text: working, stripped }
+}
+
+function findTrailingMetaTruncateEnd(sourceText: string, working: string): number | null {
+  let bestEnd: number | null = null
+
+  // 1. Strictly unambiguous translation meta-labels after any sentence/line boundary
+  TRAILING_STRICT_META_REGEX.lastIndex = 0
+  const strictMatch = TRAILING_STRICT_META_REGEX.exec(working)
+  if (strictMatch) {
+    const boundaryChar = strictMatch[1]
+    const endIdx = strictMatch.index + (boundaryChar === '\n' ? 0 : boundaryChar.length)
+    if (endIdx > 0) {
+      bestEnd = endIdx
+    }
+  }
+
+  // 2. Ambiguous prose markers after a sentence/line boundary ONLY when sourceText has no ':'
+  //    AND the text following the marker echoes tokens from the preceding output/source
+  if (!sourceText.includes(':')) {
+    TRAILING_AMBIGUOUS_META_REGEX.lastIndex = 0
+    let ambigMatch: RegExpExecArray | null
+    while ((ambigMatch = TRAILING_AMBIGUOUS_META_REGEX.exec(working)) !== null) {
+      const boundaryChar = ambigMatch[1]
+      const endIdx = ambigMatch.index + (boundaryChar === '\n' ? 0 : boundaryChar.length)
+      if (endIdx <= 0) continue
+      if (bestEnd !== null && endIdx >= bestEnd) break
+
+      const prefix = working.slice(0, endIdx).trim()
+      const following = working.slice(ambigMatch.index + ambigMatch[0].length).trim()
+      if (prefix.length > 0 && doesFollowingEchoPreceding(sourceText, prefix, following)) {
+        bestEnd = endIdx
+        break
+      }
+    }
+  }
+
+  return bestEnd
+}
+
+function detectAndTrimRepetition(
+  sourceText: string,
+  text: string
+): { text: string; reason: 'repetition_loop' | 'length_runaway' } | null {
+  const srcSegments = extractIndexedSegments(sourceText)
+  const srcSegCounts = new Map<string, number>()
+  let maxSrcSegRepeats = 1
+  for (const seg of srcSegments) {
+    if (seg.norm.length >= 10) {
+      const next = (srcSegCounts.get(seg.norm) || 0) + 1
+      srcSegCounts.set(seg.norm, next)
+      if (next > maxSrcSegRepeats) maxSrcSegRepeats = next
+    }
+  }
+
+  const outSegments = extractIndexedSegments(text)
+  const outSegPositions = new Map<string, number[]>()
+  for (const seg of outSegments) {
+    if (seg.norm.length < 10) continue
+    const positions = outSegPositions.get(seg.norm) || []
+    positions.push(seg.start)
+    outSegPositions.set(seg.norm, positions)
+    if (positions.length >= Math.max(3, maxSrcSegRepeats + 2)) {
+      const trimmed = text.slice(0, positions[1]).trim()
+      if (trimmed.length > 0) {
+        return { text: trimmed, reason: 'repetition_loop' }
+      }
+    }
+  }
+
+  // Unpunctuated / comma-chained phrase repetition detector (O(N), zero regex backtracking)
+  const srcTokens = extractIndexedTokens(sourceText)
+  const outTokens = extractIndexedTokens(text)
+  const srcTrimLen = sourceText.trim().length
+  const isExpandedBeyondNormal = NON_LATIN_SCRIPT_REGEX.test(sourceText)
+    ? text.length > Math.max(300, srcTrimLen * 5.0)
+    : text.length > Math.max(160, srcTrimLen * 2.2)
+
+  for (const n of [3, 2, 1]) {
+    if (outTokens.length < n * 3) continue
+    const maxSrcNgramRepeats = getMaxSourceNgramRepeats(srcTokens, n)
+    const threshold = Math.max(3, maxSrcNgramRepeats + 2)
+    const gramOccurrences = new Map<string, Array<{ tokIdx: number; charStart: number }>>()
+
+    for (let i = 0; i <= outTokens.length - n; i++) {
+      let gram = outTokens[i].norm
+      for (let j = 1; j < n; j++) {
+        gram += ` ${outTokens[i + j].norm}`
+      }
+      if (gram.length < 10) continue
+      const list = gramOccurrences.get(gram) || []
+      list.push({ tokIdx: i, charStart: outTokens[i].start })
+      gramOccurrences.set(gram, list)
+
+      if (list.length >= threshold) {
+        const isExactCycle = isExactRepeatingCycle(
+          outTokens,
+          list[0].tokIdx,
+          list[1].tokIdx,
+          list[2].tokIdx
+        )
+        if (isExactCycle || isExpandedBeyondNormal) {
+          const trimmed = text
+            .slice(0, list[1].charStart)
+            .replace(/[\s,;:—–-]+$/, '')
+            .trim()
+          if (trimmed.length > 0) {
+            return { text: trimmed, reason: 'repetition_loop' }
+          }
+        }
+      }
+    }
+  }
+
+  // Extreme length runaway guard with repeated substrings
+  const maxRunawayLen = NON_LATIN_SCRIPT_REGEX.test(sourceText)
+    ? Math.max(360, srcTrimLen * 7)
+    : Math.max(220, srcTrimLen * 4)
+
+  if (text.length > maxRunawayLen) {
+    if (outSegments.length >= 2 && outSegments[0].norm.length >= 10) {
+      const firstSegPositions = outSegPositions.get(outSegments[0].norm)
+      if (firstSegPositions && firstSegPositions.length >= 2) {
+        const cleanFirst = outSegments[0].raw.trim()
+        if (cleanFirst.length > 0) {
+          return { text: cleanFirst, reason: 'length_runaway' }
+        }
+      }
+    }
+
+    let earliestSecondOccurrenceChar: number | null = null
+    for (const positions of outSegPositions.values()) {
+      if (positions.length >= 2) {
+        const candidate = positions[1]
+        if (earliestSecondOccurrenceChar === null || candidate < earliestSecondOccurrenceChar) {
+          earliestSecondOccurrenceChar = candidate
+        }
+      }
+    }
+
+    if (earliestSecondOccurrenceChar === null) {
+      for (const n of [2, 1]) {
+        const seen = new Map<string, number>()
+        for (let i = 0; i <= outTokens.length - n; i++) {
+          const gram = n === 1 ? outTokens[i].norm : `${outTokens[i].norm} ${outTokens[i + 1].norm}`
+          if (gram.length < 10) continue
+          if (seen.has(gram)) {
+            earliestSecondOccurrenceChar = outTokens[i].start
+            break
+          }
+          seen.set(gram, outTokens[i].start)
+        }
+        if (earliestSecondOccurrenceChar !== null) break
+      }
+    }
+
+    if (earliestSecondOccurrenceChar !== null && earliestSecondOccurrenceChar > 0) {
+      const trimmed = text
+        .slice(0, earliestSecondOccurrenceChar)
+        .replace(/[\s,;:—–-]+$/, '')
+        .trim()
+      if (trimmed.length > 0) {
+        return { text: trimmed, reason: 'length_runaway' }
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Deterministic post-stream and mid-stream sanitizer that strips LLM meta-commentary labels
+ * ("Se traduce como:", "La traducción es:", "Translates as:", "Final answer:", etc.) and
+ * trims runaway repetition loops back to the clean initial translation.
+ */
+export function sanitizeTranslationOutput(
+  sourceText: string,
+  rawOutput: string
+): SanitizedTranslationResult {
+  if (!rawOutput || !rawOutput.trim()) {
+    return { text: rawOutput, modified: false }
+  }
+
+  let working = rawOutput
+  let modified = false
+  let reason: SanitizedTranslationResult['reason']
+  let hadLeadingMeta = false
+
+  // 1. Strip one or more unambiguous leading meta-commentary prefixes
+  const leadingRes = stripLeadingMetaPrefixes(sourceText, working)
+  if (leadingRes.stripped) {
+    working = leadingRes.text
+    hadLeadingMeta = true
+    modified = true
+    reason = 'meta_commentary'
+  }
+
+  // 2. Truncate cleanly right before any sentence/line-bounded trailing meta-commentary marker
+  const truncateEnd = findTrailingMetaTruncateEnd(sourceText, working)
+  if (truncateEnd !== null && truncateEnd > 0) {
+    const prefix = working.slice(0, truncateEnd).trim()
+    if (prefix.length > 0) {
+      working = prefix
+      modified = true
+      reason = 'meta_commentary'
+    }
+  }
+
+  if (
+    hadLeadingMeta &&
+    working.length >= 2 &&
+    /^["«“].+["»”]$/.test(working.trim()) &&
+    !/^["«“]/.test(sourceText.trim())
+  ) {
+    working = working.trim().slice(1, -1).trim()
+  }
+
+  // 3. Detect & trim repeated-phrase loops or extreme length runaways
+  const repetitionHit = detectAndTrimRepetition(sourceText, working)
+  if (repetitionHit) {
+    working = repetitionHit.text
+    modified = true
+    if (!reason) {
+      reason = repetitionHit.reason
+    }
+  }
+
+  if (!modified) {
+    return { text: rawOutput, modified: false }
+  }
+
+  return {
+    text: working.trim(),
+    modified: true,
+    reason
+  }
+}
+
+function checkMidStreamDegeneration(
+  sourceText: string,
+  accumulated: string
+): { abort: boolean; sanitizedText?: string } {
+  if (!accumulated || accumulated.length < 16) {
+    return { abort: false }
+  }
+
+  // Strip any leading meta-label without aborting yet (the actual translation follows it)
+  const working = stripLeadingMetaPrefixes(sourceText, accumulated).text
+
+  // Trailing meta-commentary marker AFTER clean translation -> abort upstream immediately
+  const truncateEnd = findTrailingMetaTruncateEnd(sourceText, working)
+  if (truncateEnd !== null && truncateEnd > 0) {
+    const cleanPrefix = working.slice(0, truncateEnd).trim()
+    if (cleanPrefix.length > 0) {
+      const finalClean = sanitizeTranslationOutput(sourceText, cleanPrefix).text || cleanPrefix
+      return { abort: true, sanitizedText: finalClean }
+    }
+  }
+
+  // Repetition loop mid-stream -> abort upstream immediately
+  const repetitionHit = detectAndTrimRepetition(sourceText, working)
+  if (repetitionHit && repetitionHit.reason === 'repetition_loop' && repetitionHit.text.length > 0) {
+    return { abort: true, sanitizedText: repetitionHit.text }
+  }
+
+  return { abort: false }
+}
+
 /**
  * Synchronous zero-latency (<0.1ms) post-stream verifier that detects when the LLM echoed or
  * merely cleaned up the source language instead of translating into `expectedTargetLang`.
@@ -384,7 +922,13 @@ export function isLikelyUntranslatedSameLanguage(
   if (overlapRatio >= 0.65 && outSrcHits >= 1 && (!hasTargetStopwords || outTgtHits === 0)) {
     return true
   }
-  if (overlapRatio >= 0.85 && outWords.length >= 4 && hasTargetStopwords && outTgtHits === 0) {
+  if (
+    overlapRatio >= 0.85 &&
+    outWords.length >= 4 &&
+    hasTargetStopwords &&
+    outTgtHits === 0 &&
+    !isCapitalizedProperNounOnly(sourceText)
+  ) {
     return true
   }
 
@@ -406,15 +950,15 @@ const DOMAIN_INSTRUCTIONS: Record<string, string> = {
  */
 const COMPACT_DOMAIN_INSTRUCTIONS: Record<string, string> = {
   medical:
-    'Clinical medical interpreter. Preserve ICD-10 terms, dosages, vitals, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
+    'Clinical medical interpreter. Keep ICD-10, dosages, vitals, names, spellings verbatim. Translate meaning idiomatically; omit speech fillers (um/uh). Only names/numbers: echo once. Plain text; no labels/repeats.',
   legal:
-    'Courtroom legal interpreter. Preserve legal terms, statutes, dates, sums, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
+    'Courtroom legal interpreter. Keep legal terms, statutes, dates, sums, names, spellings verbatim. Translate idiomatically without softening. Only names/numbers: echo once. Plain text; no meta-labels or repeats.',
   technical:
-    'Technical engineering interpreter. Preserve acronyms, protocols, numbers, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
+    'Systems engineering interpreter. Keep acronyms, protocols, numbers, names, spellings verbatim. Translate meaning idiomatically; omit fillers (um/uh). Only names/numbers: echo once. Plain text; no labels/repeats.',
   business:
-    'Corporate business interpreter. Formal register; preserve figures, KPIs, names, and spellings verbatim. Translate all surrounding words cleanly. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.',
+    'Executive business interpreter. Formal register; keep figures, KPIs, names, spellings verbatim. Translate meaning idiomatically; omit fillers (um/uh). Only names/numbers: echo once. Plain text; no labels/repeats.',
   general:
-    'Simultaneous interpreter. Accurate, natural translation preserving numbers, names, and spellings verbatim. Plain text only; never add quotes, markdown, arrows, or parenthetical notes.'
+    'Simultaneous interpreter. Keep numbers, names, spellings verbatim. Translate meaning naturally and idiomatically; omit speech fillers (um/uh). Only names/numbers: echo once. Plain text; no labels or repeats.'
 }
 
 const OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS = 1_800
@@ -633,6 +1177,38 @@ function getGenAiClient(apiKey: string, baseUrl?: string | null): GoogleGenAI {
   return cachedGenAiClient
 }
 
+export function formatDialogueHistoryLines(
+  dialogueHistory: TranslateProxyPayload['dialogueHistory'],
+  compactPrompt: boolean
+): string[] {
+  const maxHistory = compactPrompt ? 2 : MAX_HISTORY_TURNS
+  const historySnippetMaxChars = compactPrompt ? 110 : 300
+  const formatHistorySnippet = (raw: unknown): string => {
+    const str = String(raw || '').replace(/[\r\n]+/g, ' ').trim()
+    if (str.length <= historySnippetMaxChars) return str
+    return compactPrompt
+      ? `...${str.slice(-(historySnippetMaxChars - 3)).trimStart()}`
+      : str.slice(0, historySnippetMaxChars)
+  }
+  return (Array.isArray(dialogueHistory) ? dialogueHistory : [])
+    .slice(-maxHistory)
+    .filter((turn) => Boolean(String(turn?.sourceText || '').trim()))
+    .map((turn) => {
+      const srcSnippet = formatHistorySnippet(turn.sourceText)
+      const tgtSnippet = formatHistorySnippet(turn.translatedText)
+      if (!tgtSnippet) {
+        return `In-flight prior words: "${srcSnippet}"`
+      }
+      if (compactPrompt) {
+        return `Source: "${srcSnippet}" | Translation: "${tgtSnippet}"`
+      }
+      const turnSrc = normalizeBaseLangCode(turn.sourceLang).toUpperCase()
+      const turnTgt = normalizeBaseLangCode(turn.targetLang).toUpperCase()
+      const langBadge = turnSrc && turnTgt ? ` [${turnSrc} -> ${turnTgt}]` : ''
+      return `${String(turn.speakerLabel || 'Speaker').slice(0, 40)}${langBadge}: "${srcSnippet}" -> "${tgtSnippet}"`
+    })
+}
+
 export function buildGeminiTranslationPrompt(params: {
   cleanSourceText: string
   sourceLang: string
@@ -681,21 +1257,28 @@ export function buildGeminiTranslationPrompt(params: {
   if (useAmbiguousTwoWay) {
     promptSections.push(
       `This is a live two-way bilingual conversation between ${srcName} (${srcCode}) and ${tgtName} (${tgtCode}). ` +
-        `Detect which language the utterance is spoken in: if it is in ${srcName} (${srcCode}), translate EVERY non-name word into ${tgtName} (${tgtCode}); ` +
-        `if it is in ${tgtName} (${tgtCode}), translate EVERY non-name word into ${srcName} (${srcCode}). ` +
-        `CRITICAL: NEVER output text in the same language as the input. Keep proper names and spelled-out letters intact, and translate ALL surrounding words. ` +
+        `Detect which language the utterance is spoken in: if it is in ${srcName} (${srcCode}), translate EVERY translatable non-name word into ${tgtName} (${tgtCode}); ` +
+        `if it is in ${tgtName} (${tgtCode}), translate EVERY translatable non-name word into ${srcName} (${srcCode}). ` +
+        `CRITICAL: NEVER output text in the same language as the input for translatable sentences. Keep proper names, numbers, and spelled-out letters (e.g., K-A-T-H-L-E-E-N) intact; ` +
+        `if the input consists solely of proper names, spelled-out letters, numbers, or codes, output it verbatim ONCE and stop immediately. ` +
+        `NEVER add meta-commentary, explanations, or prefixes ("Se traduce como:", "La traducción es:", "Translates as:", "Final answer:"), and NEVER repeat lines from RECENT DIALOGUE CONTEXT. ` +
         `Output ONLY the direct translation without quotes or labels:\n"${cleanSourceText}"`
     )
   } else if (compactPrompt) {
     promptSections.push(
       `Translate ${srcName} (${srcCode}) -> ${tgtName} (${tgtCode}) directly. ` +
-        `NEVER reply in ${srcName}; keep names/numbers/spellings intact. Output ONLY the ${tgtName} translation:\n${cleanSourceText}`
+        `Translate meaning idiomatically into ${tgtName} (omit spoken fillers like um/uh); keep names/numbers/spellings intact. ` +
+        `If input is ONLY names, spelled-out letters, or numbers, output it verbatim ONCE and stop. ` +
+        `Continue seamlessly from CONTEXT without repeating prior clauses or adding labels ("Se traduce como:", "La traducción es:", "Translates as:", "Final answer:"). ` +
+        `Output ONLY the ${tgtName} translation:\n${cleanSourceText}`
     )
   } else {
     promptSections.push(
-      `Translate the following ${srcName} (${srcCode}) utterance into ${tgtName} (${tgtCode}). ` +
-        `CRITICAL: Your entire output MUST be in ${tgtName}. NEVER reply in ${srcName}. ` +
-        `Keep proper names and spelled-out letters intact, and translate ALL surrounding words into ${tgtName}. ` +
+      `Translate the following ${srcName} (${srcCode}) utterance into ${tgtName} (${tgtCode}) using natural, idiomatic phrasing. ` +
+        `CRITICAL: Translate ALL translatable words into ${tgtName}; NEVER reply in ${srcName} for translatable sentences. ` +
+        `Keep proper names, numbers, and spelled-out letters (e.g., K-A-T-H-L-E-E-N) intact; ` +
+        `if the input consists solely of proper names, spelled-out letters, numbers, or codes, output it verbatim ONCE and stop immediately. ` +
+        `Continue seamlessly from RECENT DIALOGUE CONTEXT without repeating prior clauses, and NEVER add meta-commentary, explanations, or prefixes ("Se traduce como:", "La traducción es:", "Translates as:", "Final answer:"). ` +
         `Output ONLY the direct translation without quotes or labels:\n"${cleanSourceText}"`
     )
   }
@@ -749,7 +1332,8 @@ async function streamOpenRouterChat(params: {
   hedgeAbortSignal?: AbortSignal
   isAborted: () => boolean
   onToken: (text: string) => void
-}): Promise<{ text: string; servedModel: string }> {
+  shouldAbortOnOutput?: (accumulatedText: string) => { abort: boolean; sanitizedText?: string }
+}): Promise<{ text: string; servedModel: string; abortedForDegeneration: boolean }> {
   const controller = new AbortController()
   const onExternalAbort = (): void => controller.abort()
   if (params.clientSignal) {
@@ -785,6 +1369,7 @@ async function streamOpenRouterChat(params: {
       stream: true,
       temperature: params.temperature,
       max_tokens: params.maxTokens,
+      frequency_penalty: 0.2,
       provider: {
         sort: 'throughput',
         allow_fallbacks: true
@@ -820,8 +1405,10 @@ async function streamOpenRouterChat(params: {
     let sseBuffer = ''
     let fullOutput = ''
     let servedModel = params.model
+    let degenerationAborted = false
 
     const processSseLine = (rawLine: string): void => {
+      if (degenerationAborted) return
       const line = rawLine.trim()
       if (!line || line.startsWith(':')) return
       if (!line.startsWith('data:')) return
@@ -849,6 +1436,15 @@ async function streamOpenRouterChat(params: {
             clearTimeout(ttftTimer)
           }
           fullOutput += deltaText
+          if (params.shouldAbortOnOutput) {
+            const guard = params.shouldAbortOnOutput(fullOutput)
+            if (guard.abort && guard.sanitizedText && guard.sanitizedText.trim().length > 0) {
+              degenerationAborted = true
+              fullOutput = guard.sanitizedText
+              controller.abort()
+              return
+            }
+          }
           params.onToken(deltaText)
         }
       } catch (parseErr) {
@@ -861,15 +1457,21 @@ async function streamOpenRouterChat(params: {
 
     try {
       while (true) {
-        if (params.isAborted() || controller.signal.aborted) {
+        if (degenerationAborted || params.isAborted() || controller.signal.aborted) {
           await reader.cancel().catch(() => undefined)
           break
         }
         const { done, value } = await reader.read()
         if (done) {
           sseBuffer += decoder.decode()
-          if (sseBuffer.trim().length > 0 && !params.isAborted() && !controller.signal.aborted) {
+          if (
+            sseBuffer.trim().length > 0 &&
+            !degenerationAborted &&
+            !params.isAborted() &&
+            !controller.signal.aborted
+          ) {
             for (const trailingLine of sseBuffer.split(/\r?\n/)) {
+              if (degenerationAborted) break
               processSseLine(trailingLine)
             }
           }
@@ -881,14 +1483,23 @@ async function streamOpenRouterChat(params: {
         sseBuffer = lines.pop() || ''
 
         for (const rawLine of lines) {
+          if (degenerationAborted) break
           processSseLine(rawLine)
         }
+        if (degenerationAborted) {
+          await reader.cancel().catch(() => undefined)
+          break
+        }
+      }
+    } catch (readErr) {
+      if (!degenerationAborted) {
+        throw readErr
       }
     } finally {
       reader.releaseLock()
     }
 
-    return { text: fullOutput, servedModel }
+    return { text: fullOutput, servedModel, abortedForDegeneration: degenerationAborted }
   } finally {
     clearTimeout(ttftTimer)
     clearTimeout(streamTimer)
@@ -905,6 +1516,7 @@ async function callOpenRouterChatOnce(params: {
   systemInstruction: string
   prompt: string
   temperature: number
+  maxTokens: number
   clientSignal?: AbortSignal
 }): Promise<string> {
   const controller = new AbortController()
@@ -923,7 +1535,8 @@ async function callOpenRouterChatOnce(params: {
       model: params.model,
       stream: false,
       temperature: params.temperature,
-      max_tokens: 512,
+      max_tokens: params.maxTokens,
+      frequency_penalty: 0.2,
       provider: {
         sort: 'throughput',
         allow_fallbacks: true
@@ -987,13 +1600,15 @@ async function streamGeminiCandidateChain(params: {
   primaryModel: string
   systemInstruction: string
   prompt: string
+  maxOutputTokens: number
   ttftTimeoutMs?: number
   streamTimeoutMs?: number
   clientSignal?: AbortSignal
   hedgeAbortSignal?: AbortSignal
   isAborted: () => boolean
   onToken: (text: string) => void
-}): Promise<{ text: string; servedModel: string }> {
+  shouldAbortOnOutput?: (accumulatedText: string) => { abort: boolean; sanitizedText?: string }
+}): Promise<{ text: string; servedModel: string; abortedForDegeneration: boolean }> {
   const client = getGenAiClient(params.apiKey, params.baseUrl)
   const rawCandidates = Array.from(
     new Set([params.primaryModel, 'gemini-3.5-flash-lite', 'gemini-3.5-flash'])
@@ -1031,6 +1646,7 @@ async function streamGeminiCandidateChain(params: {
     )
 
     let attemptOutput = ''
+    let degenerationAborted = false
     try {
       const isGemini3 = modelName.includes('gemini-3')
       const stream = await raceWithAbort(
@@ -1040,6 +1656,7 @@ async function streamGeminiCandidateChain(params: {
           config: {
             systemInstruction: params.systemInstruction,
             temperature: 0.1,
+            maxOutputTokens: params.maxOutputTokens,
             abortSignal: attemptController.signal,
             ...(isGemini3 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {})
           }
@@ -1050,7 +1667,7 @@ async function streamGeminiCandidateChain(params: {
 
       const iterator = stream[Symbol.asyncIterator]()
       while (true) {
-        if (params.isAborted() || attemptController.signal.aborted) {
+        if (degenerationAborted || params.isAborted() || attemptController.signal.aborted) {
           break
         }
         const nextStep = await raceWithAbort(
@@ -1068,6 +1685,16 @@ async function streamGeminiCandidateChain(params: {
             clearTimeout(ttftTimer)
           }
           attemptOutput += text
+          if (params.shouldAbortOnOutput) {
+            const guard = params.shouldAbortOnOutput(attemptOutput)
+            if (guard.abort && guard.sanitizedText && guard.sanitizedText.trim().length > 0) {
+              degenerationAborted = true
+              attemptOutput = guard.sanitizedText
+              attemptController.abort()
+              await iterator.return?.(undefined).catch(() => undefined)
+              break
+            }
+          }
           params.onToken(text)
         }
       }
@@ -1075,15 +1702,23 @@ async function streamGeminiCandidateChain(params: {
       if (params.hedgeAbortSignal?.aborted) {
         throw new Error('Gemini hedge superseded by primary provider')
       }
-      if (attemptController.signal.aborted && !params.clientSignal?.aborted && attemptOutput.trim().length === 0) {
+      if (
+        !degenerationAborted &&
+        attemptController.signal.aborted &&
+        !params.clientSignal?.aborted &&
+        attemptOutput.trim().length === 0
+      ) {
         throw new Error('Gemini stream timed out')
       }
       if (attemptOutput.trim().length === 0 && !params.isAborted()) {
         throw new Error('Gemini returned empty translation stream')
       }
 
-      return { text: attemptOutput, servedModel: modelName }
+      return { text: attemptOutput, servedModel: modelName, abortedForDegeneration: degenerationAborted }
     } catch (modelErr) {
+      if (degenerationAborted && attemptOutput.trim().length > 0) {
+        return { text: attemptOutput, servedModel: modelName, abortedForDegeneration: true }
+      }
       lastModelErr = modelErr
       if (params.hedgeAbortSignal?.aborted || params.clientSignal?.aborted || params.isAborted()) {
         throw modelErr
@@ -1215,26 +1850,10 @@ export async function handleGeminiTranslateStream(params: {
     ? COMPACT_DOMAIN_INSTRUCTIONS[domainKey]
     : DOMAIN_INSTRUCTIONS[domainKey]
 
-  const maxHistory = payload.compactPrompt ? 2 : MAX_HISTORY_TURNS
-  const historySnippetMaxChars = payload.compactPrompt ? 110 : 300
-  const formatHistorySnippet = (raw: unknown): string => {
-    const str = String(raw || '').trim()
-    if (str.length <= historySnippetMaxChars) return str
-    return payload.compactPrompt
-      ? `...${str.slice(-(historySnippetMaxChars - 3)).trimStart()}`
-      : str.slice(0, historySnippetMaxChars)
-  }
-  const historyLines = (Array.isArray(payload.dialogueHistory) ? payload.dialogueHistory : [])
-    .slice(-maxHistory)
-    .map((turn) => {
-      if (payload.compactPrompt) {
-        return `Source: "${formatHistorySnippet(turn.sourceText)}" | Translation: "${formatHistorySnippet(turn.translatedText)}"`
-      }
-      const turnSrc = normalizeBaseLangCode(turn.sourceLang).toUpperCase()
-      const turnTgt = normalizeBaseLangCode(turn.targetLang).toUpperCase()
-      const langBadge = turnSrc && turnTgt ? ` [${turnSrc} -> ${turnTgt}]` : ''
-      return `${String(turn.speakerLabel || 'Speaker').slice(0, 40)}${langBadge}: "${formatHistorySnippet(turn.sourceText)}" -> "${formatHistorySnippet(turn.translatedText)}"`
-    })
+  const historyLines = formatDialogueHistoryLines(
+    payload.dialogueHistory,
+    Boolean(payload.compactPrompt)
+  )
 
   const glossaryEntries =
     payload.customGlossary && typeof payload.customGlossary === 'object'
@@ -1338,17 +1957,46 @@ export async function handleGeminiTranslateStream(params: {
   }
 
   try {
+    // 0ms pure non-translatable fast-path: numbers, spelled-out letter sequences, and punctuation
+    // with zero Latin prose words and zero non-Latin script bypass the LLM entirely.
+    if (isPureNonTranslatableUtterance(cleanSourceText)) {
+      if (!isClientDisconnected()) {
+        sendSseEvent(res, 'token', { text: cleanSourceText })
+        sendSseEvent(res, 'done', {
+          provider: 'passthrough-fastpath',
+          model: 'verbatim-non-translatable',
+          remainingSeconds,
+          detectedSourceLang: sourceLang,
+          effectiveTargetLang: targetLang
+        })
+        res.end()
+      }
+      return
+    }
+
+    const dynamicMaxTokens = computeDynamicMaxTokens(
+      cleanSourceText,
+      Boolean(payload.compactPrompt),
+      targetLang
+    )
+    const shouldAbortStreamOnDegeneration = (
+      accumulatedText: string
+    ): { abort: boolean; sanitizedText?: string } =>
+      checkMidStreamDegeneration(cleanSourceText, accumulatedText)
+
     let lastError: unknown = null
     let succeeded = false
     let usedBackend: 'openrouter' | 'gemini' = activeTranslator
     let usedModel =
       activeTranslator === 'openrouter' ? config.openRouterModel : config.geminiModel
     let fullOutput = ''
+    let streamedText = ''
+    let abortedForDegeneration = false
     let emittedAnyPriorTokens = false
 
     // Primary Path A: OpenRouter 4-Model Multi-Cloud Chain + Sub-2s Hedged Request Router
-    // - Healthy path (<1200ms TTFT): 0 Gemini calls, +0.00ms added latency.
-    // - Slow OpenRouter (>1200ms TTFT): fires parallel Gemini hedge; first valid token wins & aborts loser.
+    // - Healthy path (<750ms TTFT): 0 Gemini calls, +0.00ms added latency.
+    // - Slow OpenRouter (>750ms TTFT): fires parallel Gemini hedge; first valid token wins & aborts loser.
     // - Saturated OpenRouter pool (80/80 in flight): skips OpenRouter in 0ms directly to Gemini pool.
     // - Circuit Breaker: 2 consecutive chain failures open circuit for 45s with HALF-OPEN single-probe gate.
     const hasGeminiBackup = Boolean(config.geminiApiKey)
@@ -1381,7 +2029,7 @@ export async function handleGeminiTranslateStream(params: {
         const orHedgeAbort = new AbortController()
         const geminiHedgeAbort = new AbortController()
         type HedgeOutcome =
-          | { ok: true; text: string; model: string }
+          | { ok: true; text: string; model: string; abortedForDegeneration: boolean }
           | { ok: false; error: unknown; emittedPartial: boolean }
         const raceState: {
           winner: 'none' | 'openrouter' | 'gemini'
@@ -1416,9 +2064,11 @@ export async function handleGeminiTranslateStream(params: {
                       primaryModel: config.geminiModel,
                       systemInstruction,
                       prompt,
+                      maxOutputTokens: dynamicMaxTokens,
                       clientSignal: clientAbortController.signal,
                       hedgeAbortSignal: geminiHedgeAbort.signal,
                       isAborted: () => isClientDisconnected() || raceState.winner === 'openrouter',
+                      shouldAbortOnOutput: shouldAbortStreamOnDegeneration,
                       onToken: (text) => {
                         if (raceState.winner === 'openrouter' || emittedAnyPriorTokens) return
                         if (raceState.winner === 'none') {
@@ -1426,9 +2076,14 @@ export async function handleGeminiTranslateStream(params: {
                           orHedgeAbort.abort()
                         }
                         hedgeEmitted = true
+                        streamedText += text
                         sendSseEvent(res, 'token', { text })
                       }
                     })
+                    if (gemRes.abortedForDegeneration && raceState.winner === 'none') {
+                      raceState.winner = 'gemini'
+                      orHedgeAbort.abort()
+                    }
                     if (raceState.winner === 'openrouter' || gemRes.text.trim().length === 0) {
                       return {
                         ok: false,
@@ -1436,7 +2091,12 @@ export async function handleGeminiTranslateStream(params: {
                         emittedPartial: hedgeEmitted
                       }
                     }
-                    return { ok: true, text: gemRes.text, model: gemRes.servedModel }
+                    return {
+                      ok: true,
+                      text: gemRes.text,
+                      model: gemRes.servedModel,
+                      abortedForDegeneration: gemRes.abortedForDegeneration
+                    }
                   } catch (hedgeErr) {
                     return { ok: false, error: hedgeErr, emittedPartial: hedgeEmitted }
                   } finally {
@@ -1457,12 +2117,13 @@ export async function handleGeminiTranslateStream(params: {
                 systemInstruction,
                 prompt,
                 temperature: 0.1,
-                maxTokens: payload.compactPrompt ? 256 : 512,
+                maxTokens: dynamicMaxTokens,
                 ttftTimeoutMs: OPENROUTER_PRIMARY_TTFT_TIMEOUT_MS,
                 streamTimeoutMs: OPENROUTER_TOTAL_STREAM_TIMEOUT_MS,
                 clientSignal: clientAbortController.signal,
                 hedgeAbortSignal: orHedgeAbort.signal,
                 isAborted: () => isClientDisconnected() || raceState.winner === 'gemini',
+                shouldAbortOnOutput: shouldAbortStreamOnDegeneration,
                 onToken: (text) => {
                   if (raceState.winner === 'gemini' || emittedAnyPriorTokens) return
                   if (raceState.winner === 'none') {
@@ -1474,6 +2135,7 @@ export async function handleGeminiTranslateStream(params: {
                     geminiHedgeAbort.abort()
                   }
                   openRouterEmitted = true
+                  streamedText += text
                   sendSseEvent(res, 'token', { text })
                 }
               })
@@ -1481,6 +2143,9 @@ export async function handleGeminiTranslateStream(params: {
                 return
               }
               if (raceState.winner !== 'gemini' && attemptResult.text.trim().length > 0) {
+                if (raceState.winner === 'none') {
+                  raceState.winner = 'openrouter'
+                }
                 if (hedgeTimer) {
                   clearTimeout(hedgeTimer)
                   hedgeTimer = null
@@ -1489,6 +2154,7 @@ export async function handleGeminiTranslateStream(params: {
                 recordOpenRouterSuccess()
                 openRouterOutcomeRecorded = true
                 fullOutput = attemptResult.text
+                abortedForDegeneration = attemptResult.abortedForDegeneration
                 usedBackend = 'openrouter'
                 usedModel = attemptResult.servedModel
                 succeeded = true
@@ -1534,12 +2200,13 @@ export async function handleGeminiTranslateStream(params: {
                       systemInstruction,
                       prompt,
                       temperature: 0.1,
-                      maxTokens: payload.compactPrompt ? 256 : 512,
+                      maxTokens: dynamicMaxTokens,
                       ttftTimeoutMs: OPENROUTER_EMERGENCY_TTFT_TIMEOUT_MS,
                       streamTimeoutMs: OPENROUTER_TOTAL_STREAM_TIMEOUT_MS,
                       clientSignal: clientAbortController.signal,
                       hedgeAbortSignal: orHedgeAbort.signal,
                       isAborted: () => isClientDisconnected() || raceState.winner === 'gemini',
+                      shouldAbortOnOutput: shouldAbortStreamOnDegeneration,
                       onToken: (text) => {
                         if (raceState.winner === 'gemini' || emittedAnyPriorTokens) return
                         if (raceState.winner === 'none') {
@@ -1551,6 +2218,7 @@ export async function handleGeminiTranslateStream(params: {
                           geminiHedgeAbort.abort()
                         }
                         openRouterEmitted = true
+                        streamedText += text
                         sendSseEvent(res, 'token', { text })
                       }
                     })
@@ -1558,6 +2226,9 @@ export async function handleGeminiTranslateStream(params: {
                       return
                     }
                     if (getWinner() !== 'gemini' && emergencyResult.text.trim().length > 0) {
+                      if (raceState.winner === 'none') {
+                        raceState.winner = 'openrouter'
+                      }
                       if (hedgeTimer) {
                         clearTimeout(hedgeTimer)
                         hedgeTimer = null
@@ -1566,6 +2237,7 @@ export async function handleGeminiTranslateStream(params: {
                       recordOpenRouterSuccess()
                       openRouterOutcomeRecorded = true
                       fullOutput = emergencyResult.text
+                      abortedForDegeneration = emergencyResult.abortedForDegeneration
                       usedBackend = 'openrouter'
                       usedModel = emergencyResult.servedModel
                       succeeded = true
@@ -1597,6 +2269,7 @@ export async function handleGeminiTranslateStream(params: {
                   )
                   openRouterOutcomeRecorded = true
                   fullOutput = hedgeRes.text
+                  abortedForDegeneration = hedgeRes.abortedForDegeneration
                   usedBackend = 'gemini'
                   usedModel = hedgeRes.model
                   succeeded = true
@@ -1661,18 +2334,23 @@ export async function handleGeminiTranslateStream(params: {
           primaryModel: config.geminiModel,
           systemInstruction,
           prompt,
+          maxOutputTokens: dynamicMaxTokens,
           clientSignal: clientAbortController.signal,
           isAborted: isClientDisconnected,
+          shouldAbortOnOutput: shouldAbortStreamOnDegeneration,
           onToken: (text) => {
             if (!emittedAnyPriorTokens) {
+              streamedText += text
               sendSseEvent(res, 'token', { text })
             }
           }
         })
         if (isClientDisconnected()) return
         fullOutput = gemResult.text
-        if (emittedAnyPriorTokens && fullOutput.trim().length > 0) {
-          sendSseEvent(res, 'replace', { text: fullOutput })
+        abortedForDegeneration = gemResult.abortedForDegeneration
+        if (emittedAnyPriorTokens) {
+          // Force unified post-stream replace to overwrite partial tokens from failed primary provider
+          streamedText = ''
         }
         usedBackend = 'gemini'
         usedModel = gemResult.servedModel
@@ -1690,6 +2368,21 @@ export async function handleGeminiTranslateStream(params: {
 
     if (!succeeded) {
       throw lastError || new Error('All configured translation models unavailable.')
+    }
+
+    // Post-stream deterministic meta-commentary & repetition loop sanitizer.
+    // Emits `event: replace` before `done` whenever output was mid-stream truncated or sanitized.
+    const postSanitized = sanitizeTranslationOutput(cleanSourceText, fullOutput)
+    if (postSanitized.modified && postSanitized.text.trim().length > 0) {
+      fullOutput = postSanitized.text
+    }
+    if (
+      !isClientDisconnected() &&
+      fullOutput.trim().length > 0 &&
+      (abortedForDegeneration || fullOutput !== streamedText)
+    ) {
+      sendSseEvent(res, 'replace', { text: fullOutput })
+      streamedText = fullOutput
     }
 
     // Zero-overhead post-stream anti-echo verification (+0ms on healthy translations).
@@ -1720,6 +2413,7 @@ export async function handleGeminiTranslateStream(params: {
             systemInstruction,
             prompt: correctivePrompt,
             temperature: 0.05,
+            maxTokens: dynamicMaxTokens,
             clientSignal: clientAbortController.signal
           })
         } else if (config.geminiApiKey) {
@@ -1731,6 +2425,7 @@ export async function handleGeminiTranslateStream(params: {
             config: {
               systemInstruction,
               temperature: 0.05,
+              maxOutputTokens: dynamicMaxTokens,
               ...(isCorrectiveGemini3
                 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
                 : {})
@@ -1739,12 +2434,15 @@ export async function handleGeminiTranslateStream(params: {
           correctedText = correctiveResponse.text?.trim() || ''
         }
 
+        const sanitizedCorrected = sanitizeTranslationOutput(cleanSourceText, correctedText)
+        const finalCorrected = sanitizedCorrected.text.trim()
+
         if (
           !isClientDisconnected() &&
-          correctedText.length > 0 &&
-          !isLikelyUntranslatedSameLanguage(cleanSourceText, correctedText, sourceLang, targetLang)
+          finalCorrected.length > 0 &&
+          !isLikelyUntranslatedSameLanguage(cleanSourceText, finalCorrected, sourceLang, targetLang)
         ) {
-          sendSseEvent(res, 'replace', { text: correctedText })
+          sendSseEvent(res, 'replace', { text: finalCorrected })
         }
       } catch {
         // Keep initial streamed text if corrective call fails

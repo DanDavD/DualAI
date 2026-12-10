@@ -1,11 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { X, BookOpen, Upload, Check, AlertCircle, Trash2 } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
-import { DOMAIN_PRESETS } from '../../../../types/domain'
+import { useI18n, UiMessageKey } from '../../i18n'
+import { DomainId, DOMAIN_PRESETS } from '../../../../types/domain'
 import { GlossaryValidationResult } from '../../../../types/settings'
 import { parseGlossaryFile, SAMPLE_GLOSSARY_CSV } from '../../utils/glossaryParser'
 
+const DOMAIN_LABEL_KEYS: Record<DomainId, UiMessageKey> = {
+  general: 'domain.generalLabel',
+  medical: 'domain.medicalLabel',
+  legal: 'domain.legalLabel',
+  technical: 'domain.technicalLabel',
+  business: 'domain.businessLabel'
+}
+
 export const GlossaryModal: React.FC = () => {
+  const { t } = useI18n()
   const {
     isGlossaryModalOpen,
     closeGlossaryModal,
@@ -19,6 +29,7 @@ export const GlossaryModal: React.FC = () => {
   const [validation, setValidation] = useState<GlossaryValidationResult | null>(null)
 
   const activeDomain = DOMAIN_PRESETS[domainId] || DOMAIN_PRESETS.general
+  const activeDomainLabel = t(DOMAIN_LABEL_KEYS[domainId] ?? 'domain.generalLabel')
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -66,25 +77,29 @@ export const GlossaryModal: React.FC = () => {
         className="glass-sheet animate-glass-modal w-full max-w-xl rounded-[24px] p-5 space-y-4"
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/[0.08] pb-3.5">
-          <div className="flex items-center space-x-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-accent-steel/20 text-accent-steel">
+        <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-3.5">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-steel/20 text-accent-steel">
               <BookOpen className="h-4 w-4" strokeWidth={1.75} />
             </div>
-            <div>
-              <h2 id="glossary-modal-title" className="text-sm font-semibold tracking-tight text-white">
-                Custom Terminology & Glossaries
+            <div className="min-w-0">
+              <h2
+                id="glossary-modal-title"
+                className="text-sm font-semibold tracking-tight text-white truncate"
+              >
+                {t('glossary.title')}
               </h2>
-              <p className="text-[11px] text-white/50">
-                Active Domain: {activeDomain.label}
+              <p className="text-[11px] text-white/50 truncate">
+                {t('glossary.activeDomain', { domain: activeDomainLabel })}
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={closeGlossaryModal}
-            className="glass-control-hover flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.07] text-white/60 hover:text-white"
-            title="Close (Escape)"
+            aria-label={t('common.close')}
+            className="glass-control-hover flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-white/60 hover:text-white"
+            title={t('common.close')}
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -92,19 +107,14 @@ export const GlossaryModal: React.FC = () => {
 
         {/* Content */}
         <div className="space-y-3.5 text-xs text-white/70">
-          <p className="leading-relaxed">
-            Upload custom CSV or JSON dictionaries containing paired source and target terms. Validated
-            entries are applied immediately during live interpretation.
-          </p>
-
           {/* Upload Dropzone */}
           <div className="glass-grouped-card flex flex-col items-center justify-center rounded-2xl border-dashed border-white/[0.15] p-5 text-center space-y-2">
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-accent-steel/18 text-accent-steel">
               <Upload className="h-5 w-5" strokeWidth={1.75} />
             </div>
-            <span className="font-semibold text-white">Select terminology CSV or JSON file</span>
+            <span className="font-semibold text-white">{t('glossary.selectFile')}</span>
             <span className="font-mono text-[10px] text-white/45">
-              Format: source_term, target_term, notes (Max 2MB)
+              CSV / JSON (Max 2MB)
             </span>
             <input
               ref={fileInputRef}
@@ -113,20 +123,20 @@ export const GlossaryModal: React.FC = () => {
               onChange={(e) => void handleFileChange(e)}
               className="hidden"
             />
-            <div className="flex items-center space-x-2 pt-1.5">
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1.5">
               <button
                 type="button"
                 onClick={handleLoadSample}
                 className="glass-control-hover rounded-full border border-white/[0.1] bg-white/[0.06] px-3.5 py-1.5 text-[11px] font-medium text-white/80 hover:text-white"
               >
-                Load Sample CSV
+                {t('glossary.loadSample')}
               </button>
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 className="glass-cta-start rounded-full px-4 py-1.5 text-[11px] font-semibold"
               >
-                Choose File
+                {t('glossary.chooseFile')}
               </button>
             </div>
           </div>
@@ -177,11 +187,12 @@ export const GlossaryModal: React.FC = () => {
 
           {/* Active Preset Directive */}
           <div className="glass-grouped-card rounded-2xl p-3.5 space-y-1.5 text-[11px]">
-            <div className="flex items-center justify-between text-white/50">
-              <span>Active Directive ({customGlossaryEntries.length} custom terms)</span>
-              <span className="rounded-full bg-accent-emerald/15 px-2 py-0.5 text-[10px] font-medium text-accent-emerald flex items-center space-x-1">
+            <div className="flex items-center justify-between gap-2 text-white/50">
+              <span className="truncate">
+                {t('glossary.activeDirective', { count: customGlossaryEntries.length })}
+              </span>
+              <span className="rounded-full bg-accent-emerald/15 px-2 py-0.5 text-[10px] font-medium text-accent-emerald flex shrink-0 items-center space-x-1">
                 <Check className="h-3 w-3" strokeWidth={2} />
-                <span>Active</span>
               </span>
             </div>
             <p className="text-white/75 text-[11px] italic leading-relaxed">
@@ -197,7 +208,7 @@ export const GlossaryModal: React.FC = () => {
             onClick={closeGlossaryModal}
             className="glass-control-hover rounded-full border border-white/[0.1] bg-white/[0.07] px-4 py-1.5 text-xs font-medium text-white"
           >
-            Done
+            {t('common.done')}
           </button>
         </div>
       </div>

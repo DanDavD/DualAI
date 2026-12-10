@@ -118,6 +118,7 @@ export async function handleSttWebSocketProxy(params: {
   config: GatewayConfig
   quotaStore: QuotaStore
   rateLimiter: GatewayRateLimiter
+  isConnectionSuperseded?: () => boolean
   replaceSameSessionSocket?: () => boolean
   onSessionAcquired?: (releaseCallback: () => void) => void
 }): Promise<void> {
@@ -128,6 +129,7 @@ export async function handleSttWebSocketProxy(params: {
     config,
     quotaStore,
     rateLimiter,
+    isConnectionSuperseded,
     replaceSameSessionSocket,
     onSessionAcquired
   } = params
@@ -161,7 +163,14 @@ export async function handleSttWebSocketProxy(params: {
     clientSocket.removeListener('error', onEarlyClose)
   }
 
-  if (disconnectedEarly || clientSocket.readyState !== WebSocket.OPEN) {
+  if (disconnectedEarly || isConnectionSuperseded?.() || clientSocket.readyState !== WebSocket.OPEN) {
+    if (isConnectionSuperseded?.() && clientSocket.readyState === WebSocket.OPEN) {
+      try {
+        clientSocket.close(1000, 'Replaced by newer connection from same session')
+      } catch {
+        // ignore close error
+      }
+    }
     return
   }
 

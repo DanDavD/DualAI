@@ -21,12 +21,13 @@ import {
   Check
 } from 'lucide-react'
 import { useSession } from '../../context/SessionContext'
+import { useI18n, UiMessageKey } from '../../i18n'
 import { formatPlatformShortcut } from '../../utils/platform'
 
 interface TourStepDefinition {
   id: string
   targetId: string
-  section: string
+  sectionKey: UiMessageKey
   title: string
   description: string
   shortcut?: string
@@ -53,7 +54,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'quick-notes',
     targetId: 'quick-notes',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Quick Notes Scratchpad',
     description:
       'Toggle a compact, private side notepad to jot down addresses, phone numbers, DOBs, and confirmation codes without covering the live interpretation panes.',
@@ -66,7 +67,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'languages',
     targetId: 'languages',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Language Pair',
     description:
       'Choose the spoken language and your target translation language, or click the center arrows to swap directions instantly.',
@@ -79,7 +80,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'audio-source',
     targetId: 'audio-source',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Audio Source',
     description:
       'Switch anytime between capturing all System Audio or isolating a single call window like Zoom, Teams, or Google Meet.',
@@ -91,7 +92,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'mode-topic',
     targetId: 'mode-topic',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Mode & Vocabulary Domain',
     description:
       'Switch between One-Way and Two-Way interpretation and select specialized domains like Medical, Legal, or Business for domain-accurate terminology.',
@@ -103,7 +104,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'layout',
     targetId: 'layout',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Reading Layout',
     description:
       'Toggle between Dual-Pane 50/50 side-by-side columns or a Compact Stacked feed tailored for narrow windows.',
@@ -115,7 +116,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'typography',
     targetId: 'typography',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Text & Color Personalization',
     description:
       'Customize font family, text size, line spacing, and custom color pairs for spoken and translated text.',
@@ -127,7 +128,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'teleprompter',
     targetId: 'teleprompter',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Mini View Settings',
     description:
       'Adjust glass opacity, text size, visible line count, and click-through behavior for the floating Mini View overlay.',
@@ -140,7 +141,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'account',
     targetId: 'account',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Account & Remaining Hours',
     description:
       'Track your remaining interpretation hours in real time, manage your subscription plan, or switch accounts.',
@@ -152,7 +153,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'settings',
     targetId: 'settings',
-    section: 'Top Bar',
+    sectionKey: 'tour.sectionTopBar',
     title: 'Settings & Privacy',
     description:
       'Configure audio hardware, voice sensitivity, keyboard shortcuts, and Zero-Data Retention privacy guarantees.',
@@ -165,7 +166,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'hero-mode',
     targetId: 'hero-mode',
-    section: 'Quick Setup',
+    sectionKey: 'tour.sectionQuickSetup',
     title: 'Interpretation Mode',
     description:
       'Use One-Way Translate for a single spoken language, or Two-Way Conversation for automatic back-and-forth bilingual dialogue.',
@@ -177,7 +178,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'hero-audio-source',
     targetId: 'hero-audio-source',
-    section: 'Quick Setup',
+    sectionKey: 'tour.sectionQuickSetup',
     title: 'Call Audio Capture',
     description:
       'Select System Audio to translate all meetings and calls, or Single App to capture audio from one specific window.',
@@ -189,7 +190,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'mute',
     targetId: 'mute',
-    section: 'Session Controls',
+    sectionKey: 'tour.sectionControls',
     title: 'Call Microphone Mute',
     description:
       'Mute or unmute your system microphone across Zoom, Teams, and Meet. DualAI runs in Listen-Only mode and never listens to your mic.',
@@ -202,7 +203,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'headphones',
     targetId: 'headphones',
-    section: 'Session Controls',
+    sectionKey: 'tour.sectionControls',
     title: 'Pause Listening & Output',
     description:
       'Pause live translation without muting your speakers, or open the dropdown arrow to switch your audio output device.',
@@ -214,7 +215,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'clear',
     targetId: 'clear',
-    section: 'Session Controls',
+    sectionKey: 'tour.sectionControls',
     title: 'Clear Transcript Feed',
     description:
       'Instantly clear all transcripts from the workspace between calls for a clean, private screen.',
@@ -227,7 +228,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'mini-view',
     targetId: 'mini-view',
-    section: 'Session Controls',
+    sectionKey: 'tour.sectionControls',
     title: 'Launch Mini View',
     description:
       'Shrink into a compact floating overlay that stays above your video calls with full color and typography sync.',
@@ -240,7 +241,7 @@ const TOUR_STEPS: TourStepDefinition[] = [
   {
     id: 'start-stop',
     targetId: 'start-stop',
-    section: 'Session Controls',
+    sectionKey: 'tour.sectionControls',
     title: 'Start Interpreting',
     description:
       'Press Start whenever you are ready to begin live sub-second translation. Press again anytime to stop the session.',
@@ -273,6 +274,7 @@ function measureTarget(targetId: string): TargetGeometry | null {
 }
 
 export const InteractiveTourOverlay: React.FC = () => {
+  const { t } = useI18n()
   const { isProductTourOpen, closeProductTour } = useSession()
   const [activeSteps, setActiveSteps] = useState<TourStepDefinition[]>([])
   const [stepIndex, setStepIndex] = useState(0)
@@ -495,8 +497,8 @@ export const InteractiveTourOverlay: React.FC = () => {
               <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent-steel/18 text-accent-steel border border-accent-steel/30">
                 <Icon className="h-3.5 w-3.5" strokeWidth={1.9} />
               </div>
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-white/45">
-                {currentStep.section}
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-white/45 truncate">
+                {t(currentStep.sectionKey)}
               </span>
             </div>
 
@@ -507,7 +509,7 @@ export const InteractiveTourOverlay: React.FC = () => {
               <button
                 type="button"
                 onClick={() => closeProductTour(true)}
-                aria-label="Close guided tour"
+                aria-label={t('common.close')}
                 className="glass-control-hover flex h-6 w-6 items-center justify-center rounded-full text-white/45 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
               >
                 <X className="h-3.5 w-3.5" strokeWidth={2} />
@@ -542,24 +544,24 @@ export const InteractiveTourOverlay: React.FC = () => {
           </div>
 
           {/* Footer Navigation: Skip | Back + Next / Get Started */}
-          <div className="flex items-center justify-between pt-1.5 border-t border-white/[0.07]">
+          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.07]">
             <button
               type="button"
               onClick={() => closeProductTour(true)}
-              className="rounded-full px-2 py-1 text-[11px] font-medium text-white/45 hover:text-white/85 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
+              className="rounded-full px-2 py-1 text-[11px] font-medium text-white/45 hover:text-white/85 transition-colors truncate focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
             >
-              Skip tour
+              {t('tour.skip')}
             </button>
 
-            <div className="flex items-center space-x-1.5">
+            <div className="flex items-center space-x-1.5 shrink-0">
               {!isFirst && (
                 <button
                   type="button"
                   onClick={handleBack}
                   className="glass-control-hover flex h-7 items-center space-x-1 rounded-full border border-white/[0.1] bg-white/[0.06] px-2.5 text-[11px] font-medium text-white/80 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
                 >
-                  <ChevronLeft className="h-3.5 w-3.5" strokeWidth={2} />
-                  <span>Back</span>
+                  <ChevronLeft className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                  <span>{t('common.back')}</span>
                 </button>
               )}
 
@@ -569,11 +571,11 @@ export const InteractiveTourOverlay: React.FC = () => {
                 onClick={handleNext}
                 className="glass-cta-start flex h-7 items-center space-x-1 rounded-full px-3.5 text-[11px] font-semibold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-steel/70"
               >
-                <span>{isLast ? 'Get Started' : 'Next'}</span>
+                <span>{isLast ? t('tour.getStarted') : t('common.next')}</span>
                 {isLast ? (
-                  <Check className="h-3.5 w-3.5" strokeWidth={2.4} />
+                  <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={2.4} />
                 ) : (
-                  <ChevronRight className="h-3.5 w-3.5" strokeWidth={2.2} />
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={2.2} />
                 )}
               </button>
             </div>

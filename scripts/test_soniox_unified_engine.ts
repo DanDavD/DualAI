@@ -25,10 +25,12 @@ import {
   UnifiedTurnSnapshot
 } from '../src/renderer/src/audio/stt/sonioxStreamAssembler.ts'
 import {
+  findSafeSyntacticCutIndex,
   SonioxLiveClauseRequest,
   SonioxLiveGeminiTranslator,
   SonioxLiveUpdateSnapshot
 } from '../src/renderer/src/translation/sonioxLiveGeminiTranslator.ts'
+import { TranslationManager } from '../src/renderer/src/translation/TranslationManager.ts'
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -108,7 +110,7 @@ async function run(): Promise<void> {
       dispatchClause: (req) => liveDispatches.push(req),
       onLiveUpdate: (snap) => liveUpdates.push(snap)
     },
-    { revealMode: 'live_stream', runOnChunkWords: 6, breathPauseMs: 120 }
+    { revealMode: 'live_stream', runOnChunkWords: 6, breathPauseMs: 120, enableSentencePolish: false }
   )
 
   const sttDrafts: UnifiedTurnSnapshot[] = []
@@ -957,10 +959,13 @@ async function run(): Promise<void> {
 
   const files = [
     'server/src/proxy/sonioxWsProxy.ts',
+    'server/src/proxy/geminiStreamProxy.ts',
     'src/renderer/src/audio/pcmDownsampler.ts',
     'src/renderer/src/audio/stt/sonioxStreamAssembler.ts',
     'src/renderer/src/audio/stt/GatewaySttClient.ts',
-    'src/renderer/src/audio/stt/StreamingSttManager.ts'
+    'src/renderer/src/audio/stt/StreamingSttManager.ts',
+    'src/renderer/src/translation/sonioxLiveGeminiTranslator.ts',
+    'src/renderer/src/translation/TranslationManager.ts'
   ]
   const emojiRegex = /\p{Extended_Pictographic}/u
   const explicitAnyRegex = /(:\s*any\b|\bas\s+any\b|<any>)/
@@ -972,8 +977,920 @@ async function run(): Promise<void> {
   console.log(`  Pricing ($0/$8.99/$14.99/$24.99) + ${files.length} audited engine files (0 emojis, 0 any): VERIFIED`)
   console.log('PASS: Test 5 satisfied.\n')
 
+  // TEST 6: Syntactic Boundary Guard (findSafeSyntacticCutIndex + Live Transcript Verification)
+  console.log('[TEST 6] Verifying Syntactic Boundary Guard across Chief Architect call transcripts...')
+  // 6a. Direct unit checks on findSafeSyntacticCutIndex
+  assert.equal(
+    findSafeSyntacticCutIndex(['I', 'have', 'informed', 'the', 'office'], 4, true),
+    -1,
+    'Dangling article "the" below hardCap must defer 1 word'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['I', 'have', 'informed', 'the', 'office', 'that'], 4, true),
+    5,
+    'Natural clause break before "that" must cut cleanly at "I have informed the office"'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['just', 'so', 'you', "wouldn't", 'think'], 4, true),
+    -1,
+    'Dangling modal "wouldn\'t" below hardCap must defer'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['just', 'so', 'you', "wouldn't", 'think', 'that'], 4, true),
+    5,
+    'Must land cleanly on "think" right before conjunction "that"'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['I', 'just', 'wanted', 'to', 'let', 'you', 'know'], 4, true),
+    3,
+    'When hardCap lands on dangling "you", backward search must cut cleanly at "I just wanted"'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['around', '1', 'PM', 'today', 'to', 'make', 'sure'], 4, false),
+    4,
+    'Multi-word clause break before "to make sure" must cut cleanly at "around 1 PM today"'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['voy', 'a', 'llamar', 'a', 'la'], 4, true),
+    -1,
+    'Spanish dangling preposition "a" below hardCap must defer'
+  )
+  assert.equal(
+    findSafeSyntacticCutIndex(['voy', 'a', 'llamar', 'a', 'la', 'oficina', 'para'], 4, true),
+    6,
+    'Spanish clause break before "para" must cut cleanly at "voy a llamar a la oficina"'
+  )
+
+  const forbiddenDanglingEndings = new Set([
+    'have',
+    'be',
+    'to',
+    'wouldnt',
+    'let',
+    'just',
+    'that',
+    'um'
+  ])
+  const normalizeEndToken = (clause: string): string => {
+    const words = clause.trim().split(/\s+/).filter(Boolean)
+    const last = words[words.length - 1] || ''
+    return last
+      .toLowerCase()
+      .replace(/['’`]/g, '')
+      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+  }
+
+  const transcriptSamples = [
+    "I have informed the office that you've made several attempts to reach out to them in regards to resolving this issue.",
+    'I will be contacting that office back, um, around 1 PM today to make sure that the information that was discussed has been addressed to that doctor and a follow-up as well.',
+    "No, ma'am. You don't have to do anything. I wanted to call you back just so you wouldn't think that I have forgot about you, Ms. Sandra. I'm gonna try my best to get this resolved for you today. I just wanted to let you know that I had contacted the doctor's office, and I will be following up with them, um, in a couple of hours to make sure that they are addressing the issue that I contacted them in regards of today."
+  ]
+
+  // Deterministic virtual clock helper for zero-jitter word-by-word streaming and A/B benchmarking
+  interface ScheduledTimer {
+    id: number
+    dueMs: number
+    cb: () => void
+    cancelled: boolean
+  }
+  const withVirtualClock = <T>(fn: (clock: {
+    now: () => number
+    advanceBy: (ms: number) => void
+    drainAll: () => void
+  }) => T): T => {
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    const origDateNow = Date.now
+    let currentMs = 1_000_000
+    let nextId = 1
+    const timers: ScheduledTimer[] = []
+
+    const fakeSetTimeout = ((
+      handler: TimerHandler,
+      timeout?: number,
+      ...args: unknown[]
+    ): ReturnType<typeof setTimeout> => {
+      const id = nextId++
+      const delay = Math.max(0, Number(timeout) || 0)
+      timers.push({
+        id,
+        dueMs: currentMs + delay,
+        cb: () => {
+          if (typeof handler === 'function') {
+            ;(handler as (...a: unknown[]) => void)(...args)
+          }
+        },
+        cancelled: false
+      })
+      return id as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout
+
+    const fakeClearTimeout = ((handle?: ReturnType<typeof setTimeout>): void => {
+      const numId = Number(handle)
+      for (const t of timers) {
+        if (t.id === numId) {
+          t.cancelled = true
+          break
+        }
+      }
+    }) as typeof clearTimeout
+
+    const advanceTo = (targetMs: number): void => {
+      while (true) {
+        let earliestIdx = -1
+        for (let i = 0; i < timers.length; i++) {
+          const t = timers[i]
+          if (t.cancelled || t.dueMs > targetMs) continue
+          if (earliestIdx === -1 || t.dueMs < timers[earliestIdx].dueMs) {
+            earliestIdx = i
+          }
+        }
+        if (earliestIdx === -1) break
+        const next = timers.splice(earliestIdx, 1)[0]
+        if (next.cancelled) continue
+        currentMs = Math.max(currentMs, next.dueMs)
+        next.cb()
+      }
+      currentMs = Math.max(currentMs, targetMs)
+    }
+
+    const drainAll = (): void => {
+      while (true) {
+        let earliestIdx = -1
+        for (let i = 0; i < timers.length; i++) {
+          const t = timers[i]
+          if (t.cancelled) continue
+          if (earliestIdx === -1 || t.dueMs < timers[earliestIdx].dueMs) {
+            earliestIdx = i
+          }
+        }
+        if (earliestIdx === -1) break
+        const next = timers.splice(earliestIdx, 1)[0]
+        if (next.cancelled) continue
+        currentMs = Math.max(currentMs, next.dueMs)
+        next.cb()
+      }
+    }
+
+    globalThis.setTimeout = fakeSetTimeout
+    globalThis.clearTimeout = fakeClearTimeout
+    Date.now = () => currentMs
+
+    try {
+      return fn({
+        now: () => currentMs,
+        advanceBy: (ms: number) => advanceTo(currentMs + ms),
+        drainAll
+      })
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
+      Date.now = origDateNow
+    }
+  }
+
+  withVirtualClock((clock) => {
+    for (let sIdx = 0; sIdx < transcriptSamples.length; sIdx++) {
+      const text = transcriptSamples[sIdx]
+      const words = text.split(/\s+/).filter(Boolean)
+      const dispatchedLiveClauses: string[] = []
+      const guardTranslator = new SonioxLiveGeminiTranslator(
+        {
+          dispatchClause: (req) => {
+            if (!req.isSentencePolish) {
+              dispatchedLiveClauses.push(req.sourceClauseText)
+            }
+            req.onComplete(
+              makeTransResult(req.turnId, req.sourceClauseText, `ES(${req.sourceClauseText})`)
+            )
+          },
+          onLiveUpdate: () => {}
+        },
+        {
+          revealMode: 'live_stream',
+          runOnChunkWords: 4,
+          breathPauseMs: 130,
+          activeInterimBreathMs: 260,
+          enableSentencePolish: true
+        }
+      )
+
+      const turnId = `guard-transcript-${sIdx}`
+      for (let i = 0; i < words.length; i++) {
+        const finalized = words.slice(0, i + 1).join(' ')
+        const interim = i + 1 < words.length ? words[i + 1] : ''
+        guardTranslator.ingestDraft({
+          utterance: makeDraftUtterance(turnId, finalized, interim, 'en', '1'),
+          sourceLang: 'en',
+          targetLang: 'es',
+          operatingMode: 'conversation',
+          domainId: 'medical'
+        })
+        if (i + 1 < words.length) {
+          clock.advanceBy(375)
+        }
+      }
+      guardTranslator.ingestCommit({
+        utterance: {
+          ...makeDraftUtterance(turnId, text, '', 'en', '1'),
+          isFinal: true
+        },
+        sourceLang: 'en',
+        targetLang: 'es',
+        operatingMode: 'conversation',
+        domainId: 'medical'
+      })
+      clock.drainAll()
+      guardTranslator.reset()
+
+      assert.ok(dispatchedLiveClauses.length >= 1, `Transcript ${sIdx} must dispatch live clauses`)
+      for (const clause of dispatchedLiveClauses) {
+        const endTok = normalizeEndToken(clause)
+        assert.equal(
+          forbiddenDanglingEndings.has(endTok),
+          false,
+          `Chunk must NEVER end on dangling token "${endTok}" in transcript ${sIdx} (chunk: "${clause}")`
+        )
+      }
+      // Verify exact word-loss-free coverage
+      assert.equal(
+        dispatchedLiveClauses.join(' ').replace(/\s+/g, ' ').trim(),
+        text,
+        `Syntactic chunking must preserve 100% of words in transcript ${sIdx}`
+      )
+    }
+  })
+  console.log('  findSafeSyntacticCutIndex + zero dangling chunks across all 3 call transcripts: VERIFIED')
+  console.log('PASS: Test 6 satisfied.\n')
+
+  // TEST 7: In-Flight Context Injection + Non-Blocking Sentence Polish + TranslationManager Upsert
+  console.log('[TEST 7] Verifying in-flight prior context, non-blocking sentence polish, failure fallback & cancellation...')
+  const polishDispatches: SonioxLiveClauseRequest[] = []
+  const polishUpdates: SonioxLiveUpdateSnapshot[] = []
+  const polishCancelled: string[] = []
+  const polishTranslator = new SonioxLiveGeminiTranslator(
+    {
+      dispatchClause: (req) => polishDispatches.push(req),
+      onLiveUpdate: (snap) => polishUpdates.push(snap),
+      cancelClause: (id) => polishCancelled.push(id)
+    },
+    // Omit enableSentencePolish to verify it defaults to true in live_stream mode!
+    { revealMode: 'live_stream', runOnChunkWords: 4, breathPauseMs: 130, activeInterimBreathMs: 260 }
+  )
+
+  // 7a. Single-slot sentences ("No, ma'am.", "You don't have to do anything.") must trigger ZERO polish calls!
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-single-1', "No, ma'am.", '', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  polishTranslator.ingestCommit({
+    utterance: { ...makeDraftUtterance('turn-single-1', "No, ma'am.", '', 'en', '1'), isFinal: true },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-single-2', "You don't have to do anything.", '', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  polishTranslator.ingestCommit({
+    utterance: {
+      ...makeDraftUtterance('turn-single-2', "You don't have to do anything.", '', 'en', '1'),
+      isFinal: true
+    },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  assert.equal(
+    polishDispatches.filter((r) => r.isSentencePolish).length,
+    0,
+    'Single-slot sentences must trigger ZERO polish calls'
+  )
+
+  // 7b. Multi-slot sentence: parallel Chunk 2 receives Chunk 1's sourceText while Chunk 1 is STILL streaming,
+  //     polish dispatches ONCE for the 2-slot sentence, does NOT block isFullySettled on commit,
+  //     and seamlessly replaces fragmented slots when polish completes!
+  polishDispatches.length = 0
+  polishUpdates.length = 0
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance(
+      'turn-multi-1',
+      'I have informed the office that',
+      'you',
+      'en',
+      '1'
+    ),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.equal(polishDispatches.length, 1, 'Chunk 1 dispatched')
+  const chunk1Req = polishDispatches[0]
+  assert.equal(chunk1Req.sourceClauseText, 'I have informed the office')
+  assert.equal(chunk1Req.isSentencePolish, undefined)
+  // Chunk 1 is STILL streaming (has emitted only a partial token, NOT completed yet!)
+  chunk1Req.onToken('He informado')
+
+  // Chunk 2 arrives with period -> dispatches Chunk 2 AND background Sentence Polish!
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance(
+      'turn-multi-1',
+      'I have informed the office that you called today.',
+      '',
+      'en',
+      '1'
+    ),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  const chunk2Req = polishDispatches[1]
+  const sentencePolishReq = polishDispatches[2]
+  assert.ok(chunk2Req && !chunk2Req.isSentencePolish, 'Chunk 2 must be dispatched')
+  assert.equal(chunk2Req.sourceClauseText, 'that you called today.')
+  assert.equal(
+    chunk2Req.priorClausesHistory.length,
+    1,
+    'Parallel Chunk 2 must receive in-flight Chunk 1 in priorClausesHistory even while streaming'
+  )
+  assert.equal(chunk2Req.priorClausesHistory[0].sourceText, 'I have informed the office')
+  assert.equal(
+    chunk2Req.priorClausesHistory[0].translatedText,
+    'He informado',
+    'In-flight prior slot must include its partial streamedText when available'
+  )
+  assert.ok(sentencePolishReq && sentencePolishReq.isSentencePolish === true, 'Exactly 1 polish job must dispatch for 2-slot sentence')
+  assert.equal(
+    sentencePolishReq.sourceClauseText,
+    'I have informed the office that you called today.'
+  )
+
+  // Live slots complete while polish is STILL in flight
+  chunk1Req.onComplete(
+    makeTransResult('turn-multi-1', chunk1Req.sourceClauseText, 'He informado la oficina')
+  )
+  chunk2Req.onComplete(
+    makeTransResult('turn-multi-1', chunk2Req.sourceClauseText, 'que usted llamó hoy.')
+  )
+
+  // Commit arrives while polish is STILL in flight -> MUST settle immediately (0ms delay!)
+  polishTranslator.ingestCommit({
+    utterance: {
+      ...makeDraftUtterance(
+        'turn-multi-1',
+        'I have informed the office that you called today.',
+        '',
+        'en',
+        '1'
+      ),
+      isFinal: true
+    },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  const commitSnap = polishUpdates[polishUpdates.length - 1]
+  assert.equal(commitSnap.isCommitted, true)
+  assert.equal(
+    commitSnap.isFullySettled,
+    true,
+    'isFullySettled on ingestCommit MUST NOT wait for inFlightPolishIds'
+  )
+  assert.equal(
+    commitSnap.result.translatedText,
+    'He informado la oficina que usted llamó hoy.',
+    'Live slot translations must stay seamlessly visible while polish is in flight'
+  )
+  assert.equal(
+    polishDispatches.filter((r) => r.isSentencePolish).length,
+    1,
+    'ingestCommit must NOT duplicate an already-dispatched polish job'
+  )
+
+  // Partial tokens on polish must NOT flicker over live text
+  const updatesBeforePolishToken = polishUpdates.length
+  sentencePolishReq.onToken('Le he')
+  assert.equal(
+    polishUpdates.length,
+    updatesBeforePolishToken,
+    'Polish onToken must never cause partial flicker over live slot translation'
+  )
+
+  // Polish completes -> seamlessly replaces fragmented clauses in place!
+  sentencePolishReq.onComplete(
+    makeTransResult(
+      'turn-multi-1',
+      sentencePolishReq.sourceClauseText,
+      'Le he informado a la oficina que usted llamó hoy.'
+    )
+  )
+  const polishedSnap = polishUpdates[polishUpdates.length - 1]
+  assert.equal(polishedSnap.isCommitted, true)
+  assert.equal(polishedSnap.isFullySettled, true)
+  assert.equal(
+    polishedSnap.result.translatedText,
+    'Le he informado a la oficina que usted llamó hoy.',
+    'Completed polish must cleanly replace fragmented live slots'
+  )
+
+  // 7c. Polish failure silently falls back to live slot translations (ZERO error surfaced!)
+  polishDispatches.length = 0
+  polishUpdates.length = 0
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-polish-err', 'I will be contacting that', 'office', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  // Chunk 1 still streaming with ZERO tokens yet -> Chunk 2 still gets Chunk 1's sourceText with empty translatedText!
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance(
+      'turn-polish-err',
+      'I will be contacting that office today.',
+      '',
+      'en',
+      '1'
+    ),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  const errChunk1 = polishDispatches[0]
+  const errChunk2 = polishDispatches[1]
+  const errPolish = polishDispatches[2]
+  assert.equal(errChunk2.priorClausesHistory[0].sourceText, 'I will be contacting')
+  assert.equal(errChunk2.priorClausesHistory[0].translatedText, '')
+  errChunk1.onComplete(makeTransResult('turn-polish-err', errChunk1.sourceClauseText, 'Estaré contactando'))
+  errChunk2.onComplete(makeTransResult('turn-polish-err', errChunk2.sourceClauseText, 'a esa oficina hoy.'))
+  const updatesBeforePolishErr = polishUpdates.length
+  errPolish.onError(new Error('Upstream polish 503'))
+  assert.equal(
+    polishUpdates.length,
+    updatesBeforePolishErr,
+    'Failed optional polish must silently fall back without emitting an error update'
+  )
+  assert.equal(
+    polishTranslator.getCurrentTranslation('turn-polish-err')?.translatedText,
+    'Estaré contactando a esa oficina hoy.'
+  )
+
+  // 7d. Polish abort on discardTurn, directionFlipped, and reconcileLastSlotMutation
+  polishDispatches.length = 0
+  polishCancelled.length = 0
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-mut', 'The patient takes daily 5', 'mg', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-mut', 'The patient takes daily 5 mg.', '', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  const firstMutPolish = polishDispatches.find((r) => r.isSentencePolish)
+  assert.ok(firstMutPolish, 'Initial polish must dispatch for 2-slot sentence')
+  // BPE mutation: "5" -> "500" on last slot must abort old polish and re-run with "500 mg."!
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-mut', 'The patient takes daily 500 mg.', '', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  assert.ok(
+    polishCancelled.includes(firstMutPolish.clauseId),
+    'reconcileLastSlotMutation must abort the affected in-flight polish job'
+  )
+  const rerunPolishes = polishDispatches.filter((r) => r.isSentencePolish)
+  assert.equal(rerunPolishes.length, 2, 'Mutated slot must trigger fresh re-polish with updated text')
+  assert.equal(rerunPolishes[1].sourceClauseText, 'The patient takes daily 500 mg.')
+  // discardTurn must abort active polish job cleanly
+  polishTranslator.discardTurn('turn-mut')
+  assert.ok(
+    polishCancelled.includes(rerunPolishes[1].clauseId),
+    'discardTurn must abort in-flight polish job via cancelClause'
+  )
+
+  // directionFlipped must abort active polish job cleanly
+  polishDispatches.length = 0
+  polishCancelled.length = 0
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-flip-pol', 'I will be contacting them', 'today', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-flip-pol', 'I will be contacting them today.', '', 'en', '1'),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  const flipPol = polishDispatches.find((r) => r.isSentencePolish)
+  assert.ok(flipPol)
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance('turn-flip-pol', 'Voy a llamarlos hoy.', '', 'es', '1'),
+    sourceLang: 'es',
+    targetLang: 'en',
+    operatingMode: 'conversation',
+    domainId: 'general'
+  })
+  assert.ok(
+    polishCancelled.includes(flipPol.clauseId),
+    'directionFlipped must abort stale wrong-direction polish job'
+  )
+
+  // 7e-pre. Second ingestCommit extending an unpunctuated trailing sentence MUST abort the superseded
+  //         overlapping polish job via cancelClause and leave zero overlapping polish jobs!
+  polishDispatches.length = 0
+  polishUpdates.length = 0
+  polishCancelled.length = 0
+  polishTranslator.ingestDraft({
+    utterance: makeDraftUtterance(
+      'turn-second-commit',
+      'I will be contacting that',
+      'office',
+      'en',
+      '1'
+    ),
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  // First commit adds slot 1 ("that office") without terminal punctuation -> triggers polish for [0..1]
+  polishTranslator.ingestCommit({
+    utterance: {
+      ...makeDraftUtterance('turn-second-commit', 'I will be contacting that office', '', 'en', '1'),
+      isFinal: true
+    },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  const firstCommitPolishes = polishDispatches.filter((r) => r.isSentencePolish)
+  assert.equal(firstCommitPolishes.length, 1, 'First commit must dispatch polish for [0..1]')
+  assert.equal(firstCommitPolishes[0].sourceClauseText, 'I will be contacting that office')
+
+  // Second ingestCommit (onUnifiedCommitUpdate) extends trailing sentence with slot 2 ("back around 1 PM.")
+  polishTranslator.ingestCommit({
+    utterance: {
+      ...makeDraftUtterance(
+        'turn-second-commit',
+        'I will be contacting that office back around 1 PM.',
+        '',
+        'en',
+        '1'
+      ),
+      isFinal: true
+    },
+    sourceLang: 'en',
+    targetLang: 'es',
+    operatingMode: 'conversation',
+    domainId: 'medical'
+  })
+  const allSecondCommitPolishes = polishDispatches.filter((r) => r.isSentencePolish)
+  assert.equal(allSecondCommitPolishes.length, 2, 'Extended commit must dispatch replacement polish for [0..2]')
+  assert.equal(
+    allSecondCommitPolishes[1].sourceClauseText,
+    'I will be contacting that office back around 1 PM.'
+  )
+  assert.ok(
+    polishCancelled.includes(firstCommitPolishes[0].clauseId),
+    'Second ingestCommit extending an unpunctuated trailing sentence must abort superseded overlapping polish via cancelClause'
+  )
+  // Stale late completion of superseded polish [0..1] must be ignored cleanly
+  const updatesBeforeStalePolish = polishUpdates.length
+  firstCommitPolishes[0].onComplete(
+    makeTransResult('turn-second-commit', firstCommitPolishes[0].sourceClauseText, 'STALE POLISH')
+  )
+  assert.equal(
+    polishUpdates.length,
+    updatesBeforeStalePolish,
+    'Late completion of aborted overlapping polish must be ignored'
+  )
+  // Settle live slots and new [0..2] polish -> produces single clean full-sentence polish with zero overlap
+  for (const liveReq of polishDispatches.filter((r) => !r.isSentencePolish)) {
+    liveReq.onComplete(makeTransResult('turn-second-commit', liveReq.sourceClauseText, `RAW(${liveReq.sourceClauseText})`))
+  }
+  allSecondCommitPolishes[1].onComplete(
+    makeTransResult(
+      'turn-second-commit',
+      allSecondCommitPolishes[1].sourceClauseText,
+      'Me pondré en contacto nuevamente con esa oficina alrededor de la 1 PM.'
+    )
+  )
+  assert.equal(
+    polishUpdates[polishUpdates.length - 1].result.translatedText,
+    'Me pondré en contacto nuevamente con esa oficina alrededor de la 1 PM.',
+    'Final assembled text must come cleanly from the single non-overlapping [0..2] polish'
+  )
+
+  // 7e-valve. Stale-entry safety valve:
+  //   (a) > MAX_TRACKED_TURNS*2 recent committed turns with orphaned in-flight polishes force-abort oldest turns
+  //   (b) > 60s stale committed turns force-abort and evict down to MAX_TRACKED_TURNS
+  withVirtualClock((clock) => {
+    const valveCancelled: string[] = []
+    const valveTranslator = new SonioxLiveGeminiTranslator(
+      {
+        dispatchClause: () => {},
+        onLiveUpdate: () => {},
+        cancelClause: (id) => valveCancelled.push(id)
+      },
+      { revealMode: 'live_stream', runOnChunkWords: 4, breathPauseMs: 130, activeInterimBreathMs: 260 }
+    )
+    for (let idx = 0; idx < 85; idx++) {
+      const tid = `turn-leak-${idx}`
+      valveTranslator.ingestDraft({
+        utterance: makeDraftUtterance(tid, 'I will be contacting that', 'office', 'en', '1'),
+        sourceLang: 'en',
+        targetLang: 'es',
+        operatingMode: 'conversation',
+        domainId: 'general'
+      })
+      valveTranslator.ingestCommit({
+        utterance: {
+          ...makeDraftUtterance(tid, 'I will be contacting that office today.', '', 'en', '1'),
+          isFinal: true
+        },
+        sourceLang: 'en',
+        targetLang: 'es',
+        operatingMode: 'conversation',
+        domainId: 'general'
+      })
+    }
+    assert.ok(
+      valveCancelled.length >= 15,
+      `Hard 2x cap safety valve must force-abort oldest orphaned turns above 80 (aborted=${valveCancelled.length})`
+    )
+    // Advance clock > 60s and commit one more turn -> must force-abort & evict all stale >60s turns down to 40!
+    const cancelledBeforeAgeEvict = valveCancelled.length
+    clock.advanceBy(61_000)
+    valveTranslator.ingestCommit({
+      utterance: {
+        ...makeDraftUtterance('turn-fresh-after-61s', 'Hello doctor.', '', 'en', '1'),
+        isFinal: true
+      },
+      sourceLang: 'en',
+      targetLang: 'es',
+      operatingMode: 'conversation',
+      domainId: 'general'
+    })
+    assert.ok(
+      valveCancelled.length - cancelledBeforeAgeEvict >= 120,
+      `60s stale safety valve must force-abort orphaned requests and prune down to 40 (newly aborted=${valveCancelled.length - cancelledBeforeAgeEvict})`
+    )
+    valveTranslator.reset()
+  })
+  polishTranslator.reset()
+
+  // 7e. TranslationManager.appendDialogueTurn must upsert by turn.id in place with ZERO duplicates
+  const tm = new TranslationManager({
+    onTranslationStart: () => {},
+    onTranslationToken: () => {},
+    onTranslationComplete: () => {},
+    onTelemetry: () => {},
+    onError: () => {}
+  })
+  tm.appendDialogueTurn({
+    id: 'turn-polish-upsert-1',
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'en',
+    targetLang: 'es',
+    sourceText: 'I have informed the office that you called today.',
+    translatedText: 'He informado la oficina que usted llamó hoy.',
+    domainId: 'medical',
+    timestampMs: 1000
+  })
+  tm.appendDialogueTurn({
+    id: 'turn-polish-upsert-1',
+    channelId: 'channel_b',
+    speakerLabel: 'Speaker 1',
+    sourceLang: 'en',
+    targetLang: 'es',
+    sourceText: 'I have informed the office that you called today.',
+    translatedText: 'Le he informado a la oficina que usted llamó hoy.',
+    domainId: 'medical',
+    timestampMs: 1000
+  })
+  const historyAfterUpsert = tm.getDialogueHistory()
+  assert.equal(
+    historyAfterUpsert.length,
+    1,
+    'TranslationManager.appendDialogueTurn must update existing turn.id in place with zero duplicates'
+  )
+  assert.equal(
+    historyAfterUpsert[0].translatedText,
+    'Le he informado a la oficina que usted llamó hoy.'
+  )
+  tm.clearHistory()
+  console.log('  In-flight prior context + non-blocking polish + zero single-slot overhead + upsert dedup: VERIFIED')
+  console.log('PASS: Test 7 satisfied.\n')
+
+  // TEST 8: Empirical A/B Speed Benchmark (<= +10% Latency Regression Gate)
+  console.log('[TEST 8] Running empirical A/B speed benchmark (160 WPM = 375ms/word, 280ms LLM TTFT + 12ms/tok)...')
+  const benchmarkParagraphs = [
+    "I have informed the office that you've made several attempts to reach out to them in regards to resolving this issue. I will be contacting that office back, um, around 1 PM today to make sure that the information that was discussed has been addressed to that doctor and a follow-up as well.",
+    "No, ma'am. You don't have to do anything. I wanted to call you back just so you wouldn't think that I have forgot about you, Ms. Sandra. I'm gonna try my best to get this resolved for you today. I just wanted to let you know that I had contacted the doctor's office, and I will be following up with them, um, in a couple of hours to make sure that they are addressing the issue that I contacted them in regards of today."
+  ]
+
+  interface BenchmarkMetrics {
+    meanFirstVisibleTokenMs: number
+    meanCommitToSettledMs: number
+    totalHttpClauseRequests: number
+    liveClauseRequests: number
+    polishRequests: number
+  }
+
+  const runBenchmarkConfig = (cfg: {
+    runOnChunkWords: number
+    breathPauseMs: number
+    activeInterimBreathMs: number
+    enableSentencePolish: boolean
+    enableSyntacticGuard: boolean
+  }): BenchmarkMetrics => {
+    return withVirtualClock((clock) => {
+      const WORD_INTERVAL_MS = 375 // 160 WPM
+      const LLM_TTFT_MS = 280
+      const LLM_PER_TOKEN_MS = 12
+      const firstVisibleTokenLatencies: number[] = []
+      const commitToSettledLatencies: number[] = []
+      let liveClauseRequests = 0
+      let polishRequests = 0
+
+      for (let pIdx = 0; pIdx < benchmarkParagraphs.length; pIdx++) {
+        const paragraph = benchmarkParagraphs[pIdx]
+        const words = paragraph.split(/\s+/).filter(Boolean)
+        const turnId = `bench-p${pIdx}`
+        const turnStartMs = clock.now()
+        let firstVisibleTokenMs: number | null = null
+        let commitStartMs: number | null = null
+        let commitSettledMs: number | null = null
+
+        const translator = new SonioxLiveGeminiTranslator(
+          {
+            dispatchClause: (req) => {
+              if (req.isSentencePolish) {
+                polishRequests += 1
+              } else {
+                liveClauseRequests += 1
+              }
+              const clauseWords = req.sourceClauseText.split(/\s+/).filter(Boolean)
+              const estTokens = Math.max(2, Math.round(clauseWords.length * 1.25))
+              // Schedule realistic streaming TTFT + per-token completion
+              setTimeout(() => {
+                req.onToken(`es_${clauseWords[0]}`)
+              }, LLM_TTFT_MS)
+              setTimeout(() => {
+                req.onComplete(
+                  makeTransResult(
+                    req.turnId,
+                    req.sourceClauseText,
+                    clauseWords.map((w) => `es_${w}`).join(' ')
+                  )
+                )
+              }, LLM_TTFT_MS + estTokens * LLM_PER_TOKEN_MS)
+            },
+            onLiveUpdate: (snap) => {
+              if (firstVisibleTokenMs === null && snap.hasAnyTranslation) {
+                firstVisibleTokenMs = clock.now() - turnStartMs
+              }
+              if (
+                commitStartMs !== null &&
+                commitSettledMs === null &&
+                snap.isCommitted &&
+                snap.isFullySettled
+              ) {
+                commitSettledMs = clock.now() - commitStartMs
+              }
+            }
+          },
+          {
+            revealMode: 'live_stream',
+            runOnChunkWords: cfg.runOnChunkWords,
+            breathPauseMs: cfg.breathPauseMs,
+            activeInterimBreathMs: cfg.activeInterimBreathMs,
+            enableSentencePolish: cfg.enableSentencePolish,
+            enableSyntacticGuard: cfg.enableSyntacticGuard
+          }
+        )
+
+        for (let i = 0; i < words.length; i++) {
+          const finalized = words.slice(0, i + 1).join(' ')
+          const interim = i + 1 < words.length ? words[i + 1] : ''
+          translator.ingestDraft({
+            utterance: makeDraftUtterance(turnId, finalized, interim, 'en', '1'),
+            sourceLang: 'en',
+            targetLang: 'es',
+            operatingMode: 'conversation',
+            domainId: 'medical'
+          })
+          if (i + 1 < words.length) {
+            clock.advanceBy(WORD_INTERVAL_MS)
+          }
+        }
+
+        commitStartMs = clock.now()
+        translator.ingestCommit({
+          utterance: {
+            ...makeDraftUtterance(turnId, paragraph, '', 'en', '1'),
+            isFinal: true
+          },
+          sourceLang: 'en',
+          targetLang: 'es',
+          operatingMode: 'conversation',
+          domainId: 'medical'
+        })
+        clock.drainAll()
+        translator.reset()
+
+        assert.ok(firstVisibleTokenMs !== null, `Paragraph ${pIdx} must produce visible tokens`)
+        assert.ok(commitSettledMs !== null, `Paragraph ${pIdx} must settle commit`)
+        firstVisibleTokenLatencies.push(firstVisibleTokenMs)
+        commitToSettledLatencies.push(commitSettledMs)
+      }
+
+      const avg = (arr: number[]): number => arr.reduce((a, b) => a + b, 0) / arr.length
+      return {
+        meanFirstVisibleTokenMs: avg(firstVisibleTokenLatencies),
+        meanCommitToSettledMs: avg(commitToSettledLatencies),
+        totalHttpClauseRequests: liveClauseRequests + polishRequests,
+        liveClauseRequests,
+        polishRequests
+      }
+    })
+  }
+
+  const baselineMetrics = runBenchmarkConfig({
+    runOnChunkWords: 3,
+    breathPauseMs: 120,
+    activeInterimBreathMs: 240,
+    enableSentencePolish: false,
+    enableSyntacticGuard: false
+  })
+  const option1Metrics = runBenchmarkConfig({
+    runOnChunkWords: 4,
+    breathPauseMs: 130,
+    activeInterimBreathMs: 260,
+    enableSentencePolish: true,
+    enableSyntacticGuard: true
+  })
+
+  const ttftDeltaPct =
+    ((option1Metrics.meanFirstVisibleTokenMs - baselineMetrics.meanFirstVisibleTokenMs) /
+      baselineMetrics.meanFirstVisibleTokenMs) *
+    100
+  const commitDeltaPct =
+    baselineMetrics.meanCommitToSettledMs > 0
+      ? ((option1Metrics.meanCommitToSettledMs - baselineMetrics.meanCommitToSettledMs) /
+          baselineMetrics.meanCommitToSettledMs) *
+        100
+      : 0
+
+  console.log(
+    `  Baseline (runOn=3, breath=120/240, polish=off): Mean TTFT=${baselineMetrics.meanFirstVisibleTokenMs.toFixed(1)}ms | Mean Commit-to-Settled=${baselineMetrics.meanCommitToSettledMs.toFixed(1)}ms | Requests=${baselineMetrics.totalHttpClauseRequests} (${baselineMetrics.liveClauseRequests} live, ${baselineMetrics.polishRequests} polish)`
+  )
+  console.log(
+    `  Option 1 (runOn=4, breath=130/260, polish=on ): Mean TTFT=${option1Metrics.meanFirstVisibleTokenMs.toFixed(1)}ms | Mean Commit-to-Settled=${option1Metrics.meanCommitToSettledMs.toFixed(1)}ms | Requests=${option1Metrics.totalHttpClauseRequests} (${option1Metrics.liveClauseRequests} live, ${option1Metrics.polishRequests} polish)`
+  )
+  console.log(
+    `  Empirical Delta: TTFT ${ttftDeltaPct >= 0 ? '+' : ''}${ttftDeltaPct.toFixed(2)}% | Commit-to-Settled ${commitDeltaPct >= 0 ? '+' : ''}${commitDeltaPct.toFixed(2)}%`
+  )
+
+  assert.ok(
+    ttftDeltaPct <= 10,
+    `Option 1 live display TTFT degradation MUST be <= 10% vs baseline (got +${ttftDeltaPct.toFixed(2)}%)`
+  )
+  assert.ok(
+    commitDeltaPct <= 10,
+    `Option 1 commit-to-settled latency degradation MUST be <= 10% vs baseline (got +${commitDeltaPct.toFixed(2)}%)`
+  )
+  console.log('PASS: Test 8 satisfied (strict <= 10% latency gate verified).\n')
+
   console.log('==================================================================')
-  console.log('SONIOX UNIFIED ENGINE & STRESS AUDIT: 5/5 TESTS PASSED (100%)')
+  console.log('SONIOX UNIFIED ENGINE & STRESS AUDIT: 8/8 TESTS PASSED (100%)')
   console.log('==================================================================')
 }
 
