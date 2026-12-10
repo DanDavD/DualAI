@@ -680,9 +680,10 @@ export async function createGatewayServer(
       ? parsedUrl.searchParams.get('token') || parsedUrl.searchParams.get('access_token')
       : null
     const token = authVerifier.extractBearerToken(req.headers.authorization) || queryToken || ''
+    const isSessionClaimRequest = req.method === 'POST' && pathname === '/v1/auth/claim-session'
     let user: Awaited<ReturnType<AuthVerifier['verifyToken']>>
     try {
-      user = await authVerifier.verifyToken(token)
+      user = await authVerifier.verifyToken(token, { allowSessionClaim: isSessionClaimRequest })
     } catch (authErr) {
       if (authErr instanceof AuthServiceUnavailableError) {
         console.warn(`[DUALAI-GATEWAY] Auth 503 on ${pathname}: ${authErr.message}`)

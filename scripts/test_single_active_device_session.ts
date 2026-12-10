@@ -509,8 +509,70 @@ async function runSingleDeviceSessionTestSuite(): Promise<void> {
     }
     console.log('PASS: GatewaySttClient 4003 retry-with-replace=1 & single-emit exhaustion verified.')
 
+    // ------------------------------------------------------------------------
+    // STEP 11: External/OAuth JWT Claim-Session Over Existing Active Session
+    // Reproduces production Supabase Google OAuth / Email re-login where a brand-new
+    // JWT with a fresh session_id calls POST /v1/auth/claim-session while an older
+    // session_id is still registered in activeUserSessions.
+    // ------------------------------------------------------------------------
+    console.log('[STEP 11] Verifying fresh external/OAuth JWT can claim session over existing active session...')
+    const oauthReLogin = gw.authVerifier.mintDevSessionToken(testEmail)
+    assert.notEqual(
+      oauthReLogin.accessToken,
+      dev2Token,
+      'Fresh OAuth JWT must have a distinct token and session_id'
+    )
+    const oauthClaimRes = await fetch(`${gw.baseUrl}/v1/auth/claim-session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${oauthReLogin.accessToken}`
+      },
+      body: JSON.stringify({ deviceLabel: 'Google OAuth Fresh Login' })
+    })
+    assert.equal(
+      oauthClaimRes.status,
+      200,
+      'POST /v1/auth/claim-session must accept a valid fresh OAuth JWT even when another session is active'
+    )
+    const oauthClaimBody = (await oauthClaimRes.json()) as {
+      ok: boolean
+      active: boolean
+      supersededPrevious: boolean
+    }
+    assert.equal(oauthClaimBody.ok, true)
+    assert.equal(oauthClaimBody.active, true)
+    assert.equal(oauthClaimBody.supersededPrevious, true)
+
+    const oauthQuotaRes = await fetch(`${gw.baseUrl}/v1/account/quota`, {
+      headers: { Authorization: `Bearer ${oauthReLogin.accessToken}` }
+    })
+    assert.equal(
+      oauthQuotaRes.status,
+      200,
+      'Immediate /v1/account/quota after Google OAuth claim-session must succeed with 200'
+    )
+
+    // Superseded Device 2 token must NOT be allowed to re-claim via /v1/auth/claim-session
+    const staleReclaimRes = await fetch(`${gw.baseUrl}/v1/auth/claim-session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dev2Token}`
+      },
+      body: JSON.stringify({ deviceLabel: 'Stale Superseded Reclaim Attempt' })
+    })
+    assert.equal(
+      staleReclaimRes.status,
+      401,
+      'Already-superseded token must be rejected from re-claiming /v1/auth/claim-session'
+    )
+    const staleReclaimErr = (await staleReclaimRes.json()) as { code: string }
+    assert.equal(staleReclaimErr.code, 'SESSION_SUPERSEDED')
+    console.log('PASS: External/OAuth fresh JWT claim-session and superseded re-claim block verified.')
+
     console.log('\n==================================================================')
-    console.log('ALL 10/10 SINGLE DEVICE ACTIVE SESSION & CONCURRENCY RACE TESTS PASSED (100%)')
+    console.log('ALL 11/11 SINGLE DEVICE ACTIVE SESSION & CONCURRENCY RACE TESTS PASSED (100%)')
     console.log('==================================================================\n')
   } finally {
     await gw.close()

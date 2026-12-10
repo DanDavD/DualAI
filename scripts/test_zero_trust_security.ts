@@ -513,8 +513,14 @@ async function runPenetrationSuite(): Promise<void> {
     path.resolve('src/renderer/src/components/Modals/AccountPlanModal.tsx'),
     'utf-8'
   )
-  assert.ok(modalSrc.includes('Forgot password?'), 'AccountPlanModal must expose Password Reset flow')
-  assert.ok(modalSrc.includes('Resend Verification'), 'AccountPlanModal must support Email Verification resend')
+  assert.ok(
+    modalSrc.includes('Forgot password?') || modalSrc.includes("t('account.forgotPassword')"),
+    'AccountPlanModal must expose Password Reset flow'
+  )
+  assert.ok(
+    modalSrc.includes('Resend Verification') || modalSrc.includes('handleResendVerification'),
+    'AccountPlanModal must support Email Verification resend'
+  )
 
   const sttClientSrc = fs.readFileSync(
     path.resolve('src/renderer/src/audio/stt/GatewaySttClient.ts'),

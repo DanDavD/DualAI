@@ -1001,3 +1001,18 @@ Eliminate idle and self-voice Soniox token waste, preserve OS-wide call hold mut
   4. Calibrated `SessionContext.tsx` to `runOnChunkWords: 4`, `breathPauseMs: 130`, `activeInterimBreathMs: 260`, `enableSentencePolish: true`, and `compactPrompt: !req.isSentencePolish`.
   5. Added comprehensive regression and empirical A/B speed benchmark suites (Tests 6-8 in `scripts/test_soniox_unified_engine.ts` and Test 2b in `scripts/test_openrouter_translation.ts`).
 * **Result:** All verification gates passed 100% (`exit 0`), with Test 8 empirical A/B benchmarking confirming `+8.71%` Mean TTFT (`775.0ms -> 842.5ms`), `+1.94%` Mean Commit-to-Settled (`310.0ms -> 316.0ms`), and `-25.7%` total translation requests (`70 -> 52`; 47 live + 5 polish vs. 70 live baseline), strictly under the `<= 10%` latency budget while eliminating dangling splits and literal calques across all 3 real call transcripts.
+
+---
+
+### INCIDENT 045: Google OAuth & Re-Login Deadlock (`401 Valid Bearer authentication token required.`) on `/v1/auth/claim-session`
+
+* **Date:** 2026-12-10
+* **Severity:** Critical (Production Sign-In & Account Onboarding Blocker)
+* **Situation:** Users signing in via Google OAuth (or re-authenticating via Supabase while a prior session remained registered in the Gateway's `activeUserSessions` map) repeatedly received `HTTP 401: "Valid Bearer authentication token required."` on `POST /v1/auth/claim-session` and immediately after on `GET /v1/account/quota`, completely blocking login until a Fly.io restart wiped RAM.
+* **Task:** Diagnose the exact 401 rejection path in production Fly.io logs and permanently fix `/v1/auth/claim-session` and `revokeSessionToken` without weakening single-active-device security or allowing superseded tokens to re-claim sessions.
+* **Action:**
+  1. Root-caused the deadlock in `server/src/index.ts` and `server/src/security/authVerifier.ts`: the global Bearer middleware called `authVerifier.verifyToken(token)` before reaching `POST /v1/auth/claim-session`, and `verifyTokenUncached` rejected any valid fresh JWT whose `session_id` differed from `activeUserSessions.get(userId)` via `isSessionSuperseded()`, deadlocking the very endpoint meant to claim the new session. Additionally, `revokeSessionToken()` only matched `active.tokenDigest === digest` and missed `active.sessionId === sessionId` after silent JWT refreshes.
+  2. Added `options?: { allowSessionClaim?: boolean }` to `AuthVerifier.verifyToken()` (passed strictly for `POST /v1/auth/claim-session` in `server/src/index.ts`), allowing a cryptographically verified, non-revoked, non-previously-superseded fresh JWT to reach `claimActiveSession()` while continuing to reject any revoked or previously superseded token (`isTokenSuperseded(token)`).
+  3. Updated `revokeSessionToken()` to clear `activeUserSessions` when either `active.tokenDigest === digest` or `active.sessionId === sessionId`, and added production diagnostic logs for rejection reasons.
+  4. Added Step 11 in `scripts/test_single_active_device_session.ts` verifying fresh external/OAuth JWT claim-session over an active session (`200 OK` + immediate `/v1/account/quota` `200 OK`) and blocking stale superseded tokens from re-claiming (`401 SESSION_SUPERSEDED`).
+* **Result:** `pnpm run typecheck:server`, `pnpm run build:gateway`, `scripts/test_single_active_device_session.ts` (11/11), `scripts/test_zero_trust_security.ts`, and `scripts/test_gateway_scalability_resilience.ts` (11/11) passed 100% (`exit 0`), permanently resolving Google OAuth and multi-device re-login 401 deadlocks server-side for all desktop versions without requiring a new `.exe`.

@@ -193,8 +193,9 @@ export class AuthVerifier {
     )
     this.revokedTokens.set(digest, retainUntil)
 
+    const sessionId = this.extractSessionIdFromJwt(token)
     for (const [uid, active] of this.activeUserSessions.entries()) {
-      if (active.tokenDigest === digest) {
+      if (active.tokenDigest === digest || active.sessionId === sessionId) {
         this.activeUserSessions.delete(uid)
       }
     }
@@ -381,9 +382,13 @@ export class AuthVerifier {
     }
   }
 
-  public async verifyToken(token: string | null): Promise<AuthenticatedUser | null> {
+  public async verifyToken(
+    token: string | null,
+    options?: { allowSessionClaim?: boolean }
+  ): Promise<AuthenticatedUser | null> {
     if (!token) return null
 
+    const allowSessionClaim = Boolean(options?.allowSessionClaim)
     const tokenDigest = this.hashToken(token)
 
     // Always check server-side revocation denylist BEFORE returning cached auth entries
@@ -392,10 +397,15 @@ export class AuthVerifier {
       return null
     }
 
+    // Previously superseded tokens can NEVER re-claim or authenticate again
+    if (this.isTokenSuperseded(token)) {
+      return null
+    }
+
     const cached = this.cache.get(tokenDigest)
     const now = Date.now()
     if (cached && cached.expiresAtMs > now) {
-      if (this.isSessionSuperseded(cached.user.userId, token)) {
+      if (!allowSessionClaim && this.isSessionSuperseded(cached.user.userId, token)) {
         return null
       }
       // Proactive stale-while-revalidate: refresh quietly in the background inside the final 45s
@@ -404,7 +414,7 @@ export class AuthVerifier {
         cached.expiresAtMs - now <= this.refreshAheadMs &&
         !this.inFlightVerifications.has(tokenDigest)
       ) {
-        const bgRefresh = this.verifyTokenUncached(token, tokenDigest, cached)
+        const bgRefresh = this.verifyTokenUncached(token, tokenDigest, cached, allowSessionClaim)
           .catch(() => cached.user)
           .finally(() => {
             if (this.inFlightVerifications.get(tokenDigest) === bgRefresh) {
@@ -417,24 +427,31 @@ export class AuthVerifier {
     }
 
     // Coalesce concurrent verifications for the same token to avoid Supabase stampedes
-    const existingInFlight = this.inFlightVerifications.get(tokenDigest)
+    const flightKey = allowSessionClaim ? `claim:${tokenDigest}` : tokenDigest
+    const existingInFlight = this.inFlightVerifications.get(flightKey)
     if (existingInFlight) {
       return existingInFlight
     }
 
-    const verificationPromise = this.verifyTokenUncached(token, tokenDigest, cached).finally(() => {
-      if (this.inFlightVerifications.get(tokenDigest) === verificationPromise) {
-        this.inFlightVerifications.delete(tokenDigest)
+    const verificationPromise = this.verifyTokenUncached(
+      token,
+      tokenDigest,
+      cached,
+      allowSessionClaim
+    ).finally(() => {
+      if (this.inFlightVerifications.get(flightKey) === verificationPromise) {
+        this.inFlightVerifications.delete(flightKey)
       }
     })
-    this.inFlightVerifications.set(tokenDigest, verificationPromise)
+    this.inFlightVerifications.set(flightKey, verificationPromise)
     return verificationPromise
   }
 
   private async verifyTokenUncached(
     token: string,
     tokenDigest: string,
-    priorCached?: CachedAuthEntry
+    priorCached?: CachedAuthEntry,
+    allowSessionClaim: boolean = false
   ): Promise<AuthenticatedUser | null> {
     const sessionId = this.extractSessionIdFromJwt(token)
     const jwtExpMs = this.extractJwtExpMs(token)
@@ -477,10 +494,15 @@ export class AuthVerifier {
         }
       }
       if (supabaseUser) {
-        if (this.isSessionSuperseded(supabaseUser.userId, token)) {
+        if (!allowSessionClaim && this.isSessionSuperseded(supabaseUser.userId, token)) {
+          if (this.config.nodeEnv === 'production') {
+            console.warn(
+              '[DUALAI-GATEWAY] Verified Supabase JWT rejected because another active device session is registered'
+            )
+          }
           return null
         }
-        if (!this.activeUserSessions.has(supabaseUser.userId)) {
+        if (!allowSessionClaim && !this.activeUserSessions.has(supabaseUser.userId)) {
           this.claimActiveSession(supabaseUser.userId, token)
         }
         const now = Date.now()
@@ -505,10 +527,10 @@ export class AuthVerifier {
       const devUser = this.verifyDevToken(token)
       if (devUser) {
         devUser.sessionId = sessionId
-        if (this.isSessionSuperseded(devUser.userId, token)) {
+        if (!allowSessionClaim && this.isSessionSuperseded(devUser.userId, token)) {
           return null
         }
-        if (!this.activeUserSessions.has(devUser.userId)) {
+        if (!allowSessionClaim && !this.activeUserSessions.has(devUser.userId)) {
           this.claimActiveSession(devUser.userId, token)
         }
         const now = Date.now()
@@ -833,7 +855,14 @@ export class AuthVerifier {
           `Supabase Auth temporarily unavailable (HTTP ${response.status})`
         )
       }
-      if (!response.ok) return null
+      if (!response.ok) {
+        if (this.config.nodeEnv === 'production') {
+          console.warn(
+            `[DUALAI-GATEWAY] Supabase /auth/v1/user rejected token (HTTP ${response.status})`
+          )
+        }
+        return null
+      }
       const data = (await response.json()) as {
         id?: string
         email?: string
