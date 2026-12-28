@@ -29,6 +29,7 @@ jobs:
             artifact_glob: |
               dist/DualAI-*-setup.exe
               dist/DualAI-*-setup.exe.blockmap
+              dist/DualAI-*.appx
               dist/latest.yml
 
     steps:

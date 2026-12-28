@@ -71,14 +71,17 @@ dmg:
 
 win:
   icon: build/icon.ico
-  artifactName: DualAI-${version}-${arch}-setup.${ext}
   requestedExecutionLevel: asInvoker
   target:
     - target: nsis
       arch:
         - x64
+    - target: appx
+      arch:
+        - x64
 
 nsis:
+  artifactName: DualAI-${version}-${arch}-setup.${ext}
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
@@ -86,3 +89,13 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: DualAI
+
+appx:
+  applicationId: DualAI
+  identityName: DanDavD.DualAI-AILiveTranslator
+  publisher: CN=D71F222F-9259-4C48-B5E1-96F1D1D47A18
+  publisherDisplayName: DanDavD
+  displayName: DualAI - AI Live Translator
+  backgroundColor: "#0B0D12"
+  showNameOnTiles: false
+  artifactName: DualAI-${version}-${arch}.${ext}

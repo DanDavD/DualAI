@@ -938,11 +938,16 @@ function registerIpcHandlers(): void {
     return getOsMicrophoneMute()
   })
 
-  // Zero-PII client telemetry writer (development diagnostic mode only — works even with Fly.io Gateway)
+  // Zero-PII client telemetry writer (local dev mode, or packaged app when DUALAI_LOCAL_TELEMETRY=1)
   ipcMain.on(IPC_CHANNELS.TELEMETRY_RECORD_SESSION, (_event, payload: ClientTelemetryPayload) => {
-    if (app.isPackaged || !payload || typeof payload.sessionId !== 'string') return
+    const allowPackagedTelemetry = process.env.DUALAI_LOCAL_TELEMETRY === '1'
+    if ((app.isPackaged && !allowPackagedTelemetry) || !payload || typeof payload.sessionId !== 'string') {
+      return
+    }
     try {
-      const telemetryDir = join(app.getAppPath(), 'server', '.telemetry')
+      const telemetryDir = app.isPackaged
+        ? join(app.getPath('userData'), 'telemetry')
+        : join(app.getAppPath(), 'server', '.telemetry')
       if (!fs.existsSync(telemetryDir)) {
         fs.mkdirSync(telemetryDir, { recursive: true })
       }
@@ -1114,7 +1119,8 @@ if (!gotSingleInstanceLock) {
 let autoUpdaterInitialized = false
 
 function schedulePackagedUpdateCheck(): void {
-  if (!app.isPackaged || autoUpdaterInitialized) return
+  // Microsoft Store Policy 10.2.2: Store-packaged MSIX/AppX builds receive updates exclusively from the Store
+  if (!app.isPackaged || process.windowsStore || autoUpdaterInitialized) return
   autoUpdaterInitialized = true
 
   autoUpdater.autoDownload = true
